@@ -11,6 +11,10 @@ pub type Tags = BTreeMap<String, String>;
 pub trait Env {
     fn get(&self, key: &str) -> Option<String>;
     fn vars(&self) -> Vec<(String, String)>;
+
+    fn is_set(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
 }
 
 pub struct ProcessEnv;
@@ -22,6 +26,10 @@ impl Env for ProcessEnv {
 
     fn vars(&self) -> Vec<(String, String)> {
         std::env::vars().collect()
+    }
+
+    fn is_set(&self, key: &str) -> bool {
+        std::env::var_os(key).is_some()
     }
 }
 
@@ -743,13 +751,366 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+const HEAD_REV_PARSE: [&str; 5] = ["rev-parse", "--show-toplevel", "HEAD", "--abbrev-ref", "HEAD"];
+
+fn parse_head(output: &str) -> Option<(&str, &str, &str)> {
+    let mut lines = output.lines();
+    let head = (lines.next()?, lines.next()?, lines.next()?);
+    lines.next().is_none().then_some(head)
+}
+
+/// Environment settings that change the checkout `rev-parse` describes.
+#[cfg(unix)]
+const GIT_SETTINGS: [&str; 16] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_SHALLOW_FILE",
+    "GIT_TEST_ASSUME_DIFFERENT_OWNER",
+];
+
+#[cfg(unix)]
+const HEAD_LIMIT: u64 = 256;
+#[cfg(unix)]
+const CONFIG_LIMIT: u64 = 64 * 1024;
+#[cfg(unix)]
+const PACKED_REFS_LIMIT: u64 = 1024 * 1024;
+
+/// The `rev-parse` tuple of an ordinary checkout, next to a fingerprint of the git
+/// metadata it was read from, so that editing that metadata misses the cache.
+#[derive(Clone)]
+struct NativeHead {
+    root: String,
+    sha: String,
+    branch: String,
+    files: Value,
+}
+
+/// Reads the `rev-parse` tuple from the files of an ordinary checkout, so that a
+/// cache hit runs no git. Anything this does not read exactly returns `None`.
+#[cfg(unix)]
+fn native_head(dir: &Path, env: &dyn Env) -> Option<NativeHead> {
+    use std::os::unix::fs::MetadataExt;
+
+    if GIT_SETTINGS.iter().any(|key| env.is_set(key)) {
+        return None;
+    }
+    let cwd = dir.canonicalize().ok()?;
+    if cwd.components().any(|component| component.as_os_str() == ".git") {
+        return None;
+    }
+    let device = std::fs::metadata(&cwd).ok()?.dev();
+    let mut found = None;
+    for root in cwd.ancestors() {
+        if !std::fs::metadata(root).is_ok_and(|metadata| metadata.dev() == device) {
+            break;
+        }
+        if root.join(".git").symlink_metadata().is_ok() {
+            found = Some(root);
+            break;
+        }
+        if ["HEAD", "objects", "refs"]
+            .iter()
+            .all(|entry| root.join(entry).symlink_metadata().is_ok())
+        {
+            return None;
+        }
+    }
+    let root = found?;
+    let root_text = root.to_str()?;
+    if root_text.chars().any(char::is_control) {
+        return None;
+    }
+    let uid = unsafe { libc::geteuid() };
+    if std::fs::metadata(root).ok()?.uid() != uid {
+        return None;
+    }
+    let git_dir = root.join(".git");
+    let metadata = git_dir.symlink_metadata().ok()?;
+    if !metadata.file_type().is_dir() || metadata.uid() != uid {
+        return None;
+    }
+    if ["commondir", "shallow"]
+        .iter()
+        .any(|entry| git_dir.join(entry).symlink_metadata().is_ok())
+        || !is_file(&git_dir.join("HEAD"))
+    {
+        return None;
+    }
+    let directories = ["objects", "refs"].map(|entry| directory(&git_dir.join(entry)));
+    let [Some(objects), Some(refs)] = directories else {
+        return None;
+    };
+    let (config, config_metadata) = read_text(&git_dir.join("config"), CONFIG_LIMIT).ok()?;
+    if !config_supported(&config) {
+        return None;
+    }
+    let head = read_text(&git_dir.join("HEAD"), HEAD_LIMIT).ok()?.0;
+    let branch = head
+        .strip_suffix('\n')
+        .unwrap_or(&head)
+        .strip_prefix("ref: refs/heads/")?;
+    if !valid_branch(branch) {
+        return None;
+    }
+    let reference = git_dir.join("refs/heads").join(branch);
+    if !is_file(&reference) {
+        return None;
+    }
+    let (sha, _) = read_text(&reference, HEAD_LIMIT).ok()?;
+    let sha = sha.strip_suffix('\n').unwrap_or(&sha);
+    if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut ambiguous = [
+        format!("refs/{branch}"),
+        format!("refs/tags/{branch}"),
+        format!("refs/remotes/{branch}"),
+        format!("refs/remotes/{branch}/HEAD"),
+        branch.to_string(),
+    ]
+    .to_vec();
+    // The literal `HEAD` argument of `--abbrev-ref` is ambiguous under the same rules,
+    // except for `.git/HEAD` itself, which is the reference being resolved.
+    ambiguous.extend(
+        [
+            "refs/HEAD",
+            "refs/tags/HEAD",
+            "refs/heads/HEAD",
+            "refs/remotes/HEAD",
+            "refs/remotes/HEAD/HEAD",
+        ]
+        .map(String::from),
+    );
+    if ambiguous
+        .iter()
+        .any(|path| git_dir.join(path).symlink_metadata().is_ok())
+    {
+        return None;
+    }
+    let (packed, packed_metadata) = match read_text(&git_dir.join("packed-refs"), PACKED_REFS_LIMIT) {
+        Ok((packed, metadata)) => (packed, Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
+        Err(_) => return None,
+    };
+    if packed_collision(&packed, &ambiguous)? {
+        return None;
+    }
+    Some(NativeHead {
+        root: root_text.to_string(),
+        sha: sha.to_string(),
+        branch: branch.to_string(),
+        files: json!([
+            fingerprint(&config_metadata),
+            packed_metadata.as_ref().map_or(Value::Null, fingerprint),
+            fingerprint(&objects),
+            fingerprint(&refs),
+        ]),
+    })
+}
+
+/// The metadata a cached entry depends on, taken from the files read for the head.
+#[cfg(unix)]
+fn fingerprint(metadata: &std::fs::Metadata) -> Value {
+    use std::os::unix::fs::MetadataExt;
+
+    json!([
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ino(),
+        metadata.mode(),
+    ])
+}
+
+#[cfg(unix)]
+fn read_text(path: &Path, limit: u64) -> std::io::Result<(String, std::fs::Metadata)> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok((text, metadata))
+}
+
+#[cfg(unix)]
+fn is_file(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|metadata| metadata.is_file())
+}
+
+#[cfg(unix)]
+fn directory(path: &Path) -> Option<std::fs::Metadata> {
+    path.symlink_metadata().ok().filter(std::fs::Metadata::is_dir)
+}
+
+#[cfg(unix)]
+fn config_supported(config: &str) -> bool {
+    let mut section = String::new();
+    for line in config.lines() {
+        let line = line.trim().to_ascii_lowercase();
+        if line.is_empty() {
+            continue;
+        }
+        if line.ends_with('\\') {
+            return false;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            let Some((name, rest)) = header.split_once(']') else {
+                return false;
+            };
+            if !rest.trim().is_empty() {
+                return false;
+            }
+            section = name.split_whitespace().next().unwrap_or_default().to_string();
+            if matches!(section.as_str(), "include" | "includeif") {
+                return false;
+            }
+            continue;
+        }
+        if section.is_empty() {
+            return false;
+        }
+        let (key, value) = match line.split_once('=') {
+            Some((key, value)) => (key.trim(), Some(value.trim())),
+            None => (line.as_str(), None),
+        };
+        if section == "extensions" && key != "objectformat" {
+            return false;
+        }
+        if section == "core" {
+            match key {
+                "worktree" | "warnambiguousrefs" => return false,
+                "bare" if value != Some("false") => return false,
+                "repositoryformatversion" if !matches!(value, Some("0" | "1")) => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Refs that make `--abbrev-ref` shorten the branch name or omit the `HEAD` line.
+/// Unsupported `packed-refs` grammar returns `None`.
+#[cfg(unix)]
+fn packed_collision(packed: &str, ambiguous: &[String]) -> Option<bool> {
+    if !packed.is_empty() && !packed.ends_with('\n') {
+        return None;
+    }
+    let mut collision = false;
+    for (index, line) in packed.lines().enumerate() {
+        if line.starts_with('^') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('#') {
+            if index == 0 && header.starts_with(" pack-refs with:") {
+                continue;
+            }
+            return None;
+        }
+        let (sha, name) = line.split_once(' ')?;
+        if !matches!(sha.len(), 40 | 64)
+            || !sha.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            || name.is_empty()
+            || name.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        collision |= ambiguous.iter().any(|path| path == name);
+    }
+    Some(collision)
+}
+
+#[cfg(not(unix))]
+fn native_head(_dir: &Path, _env: &dyn Env) -> Option<NativeHead> {
+    None
+}
+
+#[cfg(unix)]
+fn valid_branch(name: &str) -> bool {
+    !name.is_empty()
+        && name != "@"
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && name
+            .chars()
+            .all(|character| !character.is_control() && !" ~^:?*[\\".contains(character))
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.to_ascii_lowercase().ends_with(".lock"))
+}
+
 /// Reads git tags from the local repository. The remote URL and the commit
 /// details are shared through `cache` by the agents that see the same checkout.
-pub fn local_git_tags(dir: &Path, cache: Option<&ReadCache>) -> Tags {
+/// A native head that misses reads the details stored for `{root, sha, branch}`,
+/// so that both keys serve the same tags for a commit.
+pub fn local_git_tags(dir: &Path, cache: Option<&ReadCache>, env: &dyn Env) -> Tags {
+    let native = cache.and_then(|_| native_head(dir, env));
+    local_git_tags_with_head(dir, cache, native)
+}
+
+fn local_git_tags_with_head(dir: &Path, cache: Option<&ReadCache>, native: Option<NativeHead>) -> Tags {
     let mut tags = Tags::new();
-    let head = git(dir, &["rev-parse", "--show-toplevel", "HEAD", "--abbrev-ref", "HEAD"]).unwrap_or_default();
-    let head: Vec<&str> = head.lines().collect();
-    let [root, sha, branch] = head[..] else {
+    let mut rev_parse = None;
+    let mut head = || rev_parse.get_or_insert_with(|| git(dir, &HEAD_REV_PARSE)).clone();
+    let details = || {
+        let mut details = remote_url(dir);
+        details.extend(commit(dir));
+        details
+    };
+    if let (
+        Some(shared),
+        Some(NativeHead {
+            root,
+            sha,
+            branch,
+            files,
+        }),
+    ) = (cache, native)
+    {
+        let key = json!({ "root": root, "sha": sha, "branch": branch, "files": files });
+        let details_key = json!({ "root": root, "sha": sha, "branch": branch });
+        let fetched = shared.get_or_fetch("git", &key, || {
+            let confirmed = head()
+                .as_deref()
+                .and_then(parse_head)
+                .is_some_and(|actual| actual == (root.as_str(), sha.as_str(), branch.as_str()));
+            if !confirmed {
+                return Err(());
+            }
+            shared.get_or_fetch("git", &details_key, || {
+                serde_json::to_value(details()).map(|value| (value, 0)).map_err(|_| ())
+            })
+        });
+        if let Ok((value, _)) = fetched {
+            tags.insert("ci.workspace_path".into(), root);
+            if branch != "HEAD" {
+                tags.insert("git.branch".into(), branch);
+            }
+            tags.extend(serde_json::from_value(value).ok().unwrap_or_else(details));
+            return tags;
+        }
+    }
+    let output = head();
+    let Some((root, sha, branch)) = output.as_deref().and_then(parse_head) else {
         if let Some(root) = git(dir, &["rev-parse", "--show-toplevel"]) {
             tags.insert("ci.workspace_path".into(), root);
             tags.extend(remote_url(dir));
@@ -760,11 +1121,6 @@ pub fn local_git_tags(dir: &Path, cache: Option<&ReadCache>) -> Tags {
     if branch != "HEAD" {
         tags.insert("git.branch".into(), branch.to_string());
     }
-    let details = || {
-        let mut details = remote_url(dir);
-        details.extend(commit(dir));
-        details
-    };
     let cached = cache
         .and_then(|cache| {
             let key = json!({ "root": root, "sha": sha, "branch": branch });
@@ -813,7 +1169,7 @@ pub fn collect(env: &dyn Env, mut tags: Tags, dir: &Path, cache: Option<&ReadCac
     let local = if complete {
         Tags::new()
     } else {
-        local_git_tags(dir, cache)
+        local_git_tags(dir, cache, env)
     };
     let same_commit = match (tags.get("git.commit.sha"), local.get("git.commit.sha")) {
         (Some(ci), Some(git)) => ci == git,
@@ -853,11 +1209,20 @@ mod tests {
         );
     }
 
+    fn git_command(dir: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new("git");
+        command
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        command
+    }
+
     fn repo(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("dd-test-git-{name}-{:x}", crate::ids::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = git_command(&dir)
                 .args([
                     "-c",
                     "user.name=A",
@@ -867,7 +1232,6 @@ mod tests {
                     "commit.gpgsign=false",
                 ])
                 .args(args)
-                .current_dir(&dir)
                 .output()
                 .unwrap()
                 .status;
@@ -879,7 +1243,7 @@ mod tests {
     }
 
     fn commit_all(dir: &Path) {
-        let output = std::process::Command::new("git")
+        let output = git_command(dir)
             .args([
                 "-c",
                 "user.name=A",
@@ -889,7 +1253,6 @@ mod tests {
                 "commit.gpgsign=false",
             ])
             .args(["commit", "-q", "--allow-empty", "-m", "first"])
-            .current_dir(dir)
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -899,54 +1262,6 @@ mod tests {
         let config = crate::config::Config::from_lookup(|_| None);
         let scope = crate::read_cache::Scope::select(&Tags::new(), None, Some(1)).unwrap();
         ReadCache::new(dir.join("cache"), &scope, &config, "0.1.0")
-    }
-
-    #[test]
-    fn reads_local_git_tags() {
-        let dir = repo("tags");
-        let empty = local_git_tags(&dir, None);
-        assert_eq!(empty["git.repository_url"], "https://example.com/DataDog/a.git");
-        assert!(empty.contains_key("ci.workspace_path"));
-        assert!(!empty.contains_key("git.commit.sha"));
-
-        commit_all(&dir);
-        let tags = local_git_tags(&dir, None);
-        assert_eq!(tags["git.repository_url"], "https://example.com/DataDog/a.git");
-        assert_eq!(tags["git.branch"], "main");
-        assert_eq!(tags["git.commit.sha"].len(), 40);
-        assert_eq!(tags["git.commit.author.email"], "a@x");
-        assert_eq!(tags["git.commit.message"], "first");
-        assert!(local_git_tags(&std::env::temp_dir().join("dd-test-git-missing"), None).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn shares_local_git_tags_per_commit() {
-        let dir = repo("shared");
-        commit_all(&dir);
-        let cache = cache(&dir);
-        let first = local_git_tags(&dir, Some(&cache));
-        assert_eq!(first, local_git_tags(&dir, None));
-
-        let set_url = |url: &str| {
-            std::process::Command::new("git")
-                .args(["remote", "set-url", "origin", url])
-                .current_dir(&dir)
-                .status()
-                .unwrap()
-        };
-        set_url("https://example.com/DataDog/b.git");
-        assert_eq!(
-            local_git_tags(&dir, Some(&cache)),
-            first,
-            "the same commit is read from the cache"
-        );
-
-        commit_all(&dir);
-        let second = local_git_tags(&dir, Some(&cache));
-        assert_ne!(second["git.commit.sha"], first["git.commit.sha"]);
-        assert_eq!(second["git.repository_url"], "https://example.com/DataDog/b.git");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct MapEnv(Tags);
@@ -959,6 +1274,65 @@ mod tests {
         fn vars(&self) -> Vec<(String, String)> {
             self.0.clone().into_iter().collect()
         }
+    }
+
+    #[test]
+    fn reads_local_git_tags() {
+        let dir = repo("tags");
+        let env = MapEnv(Tags::new());
+        let empty = local_git_tags(&dir, None, &env);
+        assert_eq!(empty["git.repository_url"], "https://example.com/DataDog/a.git");
+        assert!(empty.contains_key("ci.workspace_path"));
+        assert!(!empty.contains_key("git.commit.sha"));
+
+        commit_all(&dir);
+        let tags = local_git_tags(&dir, None, &env);
+        assert_eq!(tags["git.repository_url"], "https://example.com/DataDog/a.git");
+        assert_eq!(tags["git.branch"], "main");
+        assert_eq!(tags["git.commit.sha"].len(), 40);
+        assert_eq!(tags["git.commit.author.email"], "a@x");
+        assert_eq!(tags["git.commit.message"], "first");
+        let missing = std::env::temp_dir().join("dd-test-git-missing");
+        assert!(local_git_tags(&missing, None, &env).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shares_local_git_tags_per_commit() {
+        let dir = repo("shared");
+        commit_all(&dir);
+        let env = MapEnv(Tags::new());
+        let cache = cache(&dir);
+        let first = local_git_tags(&dir, Some(&cache), &env);
+        assert_eq!(first, local_git_tags(&dir, None, &env));
+        assert_eq!(
+            local_git_tags(&dir, Some(&cache), &env),
+            first,
+            "the unchanged checkout is read from the cache"
+        );
+
+        assert!(git_command(&dir)
+            .args(["remote", "set-url", "origin", "https://example.com/DataDog/b.git"])
+            .status()
+            .unwrap()
+            .success());
+        #[cfg(unix)]
+        assert!(
+            native_head(&dir, &env).is_some(),
+            "the miss reads the key from the checkout"
+        );
+        assert_eq!(
+            local_git_tags(&dir, Some(&cache), &env),
+            first,
+            "the same commit is read from the cache"
+        );
+
+        commit_all(&dir);
+        let second = local_git_tags(&dir, Some(&cache), &env);
+        assert_ne!(second["git.commit.sha"], first["git.commit.sha"]);
+        assert_eq!(second, local_git_tags(&dir, None, &env));
+        assert_eq!(second["git.repository_url"], "https://example.com/DataDog/b.git");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -991,5 +1365,587 @@ mod tests {
         assert_eq!(normalize_ref("refs/heads/main"), "main");
         assert_eq!(normalize_ref("origin/tags/v1"), "v1");
         assert_eq!(normalize_ref("feature/x"), "feature/x");
+    }
+
+    #[cfg(unix)]
+    mod native {
+        use super::*;
+
+        fn git_in(dir: &Path, args: &[&str]) {
+            let output = git_command(dir)
+                .args([
+                    "-c",
+                    "user.name=A",
+                    "-c",
+                    "user.email=a@x",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        }
+
+        fn rev_parse(dir: &Path) -> Option<(String, String, String)> {
+            let output = git_command(dir)
+                .args(["rev-parse", "--show-toplevel", "HEAD", "--abbrev-ref", "HEAD"])
+                .output()
+                .unwrap();
+            if !output.status.success() {
+                return None;
+            }
+            let output = String::from_utf8_lossy(&output.stdout);
+            let mut lines = output.trim().lines();
+            let tuple = (
+                lines.next()?.to_string(),
+                lines.next()?.to_string(),
+                lines.next()?.to_string(),
+            );
+            lines.next().is_none().then_some(tuple)
+        }
+
+        fn cache_files(dir: &Path) -> Vec<std::path::PathBuf> {
+            let Ok(entries) = std::fs::read_dir(dir.join("cache")) else {
+                return Vec::new();
+            };
+            let mut files: Vec<_> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+                .collect();
+            files.sort();
+            files
+        }
+
+        fn temp(name: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!("dd-test-git-{name}-{:x}", crate::ids::new_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        /// The tags the cache serves the unchanged path, without a native head.
+        fn without_native(dir: &Path, cache: &ReadCache) -> Tags {
+            local_git_tags_with_head(dir, Some(cache), None)
+        }
+
+        fn append(path: &Path, text: &str) {
+            let mut existing = std::fs::read_to_string(path).unwrap_or_default();
+            existing.push_str(text);
+            std::fs::write(path, existing).unwrap();
+        }
+
+        /// Compares the native head with git, and the cached tags with the plain ones.
+        fn check_parity(dir: &Path, env: &MapEnv, supported: bool) {
+            let native = native_head(dir, env).map(|head| (head.root, head.sha, head.branch));
+            if supported {
+                assert_eq!(native, rev_parse(dir), "native head of {}", dir.display());
+            } else {
+                assert_eq!(native, None, "native head of {}", dir.display());
+            }
+            let plain = local_git_tags(dir, None, env);
+            let cache = cache(dir);
+            assert_eq!(local_git_tags(dir, Some(&cache), env), plain, "first call");
+            assert_eq!(local_git_tags(dir, Some(&cache), env), plain, "second call");
+            if supported {
+                assert_eq!(cache_files(dir).len(), 2, "the native key and the shared details");
+            }
+        }
+
+        #[test]
+        fn reads_a_nested_checkout() {
+            let dir = repo("native-nested");
+            commit_all(&dir);
+            let nested = dir.join("a").join("b");
+            std::fs::create_dir_all(&nested).unwrap();
+            check_parity(&nested, &MapEnv(Tags::new()), true);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn reads_a_branch_with_slashes() {
+            let dir = repo("native-slash");
+            commit_all(&dir);
+            git_in(&dir, &["checkout", "-q", "-b", "topic/child"]);
+            assert_eq!(native_head(&dir, &MapEnv(Tags::new())).unwrap().branch, "topic/child");
+            check_parity(&dir, &MapEnv(Tags::new()), true);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_linked_worktree() {
+            let dir = repo("native-worktree");
+            commit_all(&dir);
+            let linked = temp("native-linked");
+            git_in(
+                &dir,
+                &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()],
+            );
+            check_parity(&linked, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&linked);
+        }
+
+        #[test]
+        fn skips_a_submodule() {
+            let origin = repo("native-submodule-origin");
+            commit_all(&origin);
+            let dir = repo("native-submodule");
+            let url = format!("file://{}", origin.display());
+            git_in(
+                &dir,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    &url,
+                    "sub",
+                ],
+            );
+            check_parity(&dir.join("sub"), &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&origin);
+        }
+
+        #[test]
+        fn skips_a_detached_head() {
+            let dir = repo("native-detached");
+            commit_all(&dir);
+            git_in(&dir, &["checkout", "-q", "--detach"]);
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_packed_refs() {
+            let dir = repo("native-packed");
+            commit_all(&dir);
+            git_in(&dir, &["pack-refs", "--all"]);
+            assert!(!dir.join(".git/refs/heads/main").exists());
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_packed_remote_head() {
+            let dir = repo("native-packed-remote");
+            commit_all(&dir);
+            let sha = rev_parse(&dir).unwrap().1;
+            let packed = dir.join(".git/packed-refs");
+            let text = std::fs::read_to_string(&packed).unwrap_or_default();
+            std::fs::write(&packed, format!("{text}{sha} refs/remotes/main/HEAD\n")).unwrap();
+            assert!(dir.join(".git/refs/heads/main").is_file());
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_shallow_clone() {
+            let origin = repo("native-shallow-origin");
+            commit_all(&origin);
+            let dir = temp("native-shallow");
+            let url = format!("file://{}", origin.display());
+            git_in(
+                &std::env::temp_dir(),
+                &["clone", "-q", "--depth", "1", &url, dir.to_str().unwrap()],
+            );
+            assert!(dir.join(".git/shallow").exists());
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&origin);
+        }
+
+        #[test]
+        fn reads_a_clone() {
+            let origin = repo("native-clone-origin");
+            commit_all(&origin);
+            let dir = temp("native-clone");
+            let url = format!("file://{}", origin.display());
+            git_in(&std::env::temp_dir(), &["clone", "-q", &url, dir.to_str().unwrap()]);
+            assert!(dir.join(".git/packed-refs").exists());
+            check_parity(&dir, &MapEnv(Tags::new()), true);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&origin);
+        }
+
+        #[test]
+        fn reads_a_checkout_without_a_remote() {
+            let dir = repo("native-remote");
+            git_in(&dir, &["remote", "remove", "origin"]);
+            commit_all(&dir);
+            check_parity(&dir, &MapEnv(Tags::new()), true);
+            assert!(!local_git_tags(&dir, None, &MapEnv(Tags::new())).contains_key("git.repository_url"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_directory_without_git() {
+            let dir = temp("native-plain");
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            assert!(local_git_tags(&dir, None, &MapEnv(Tags::new())).is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_an_unborn_branch() {
+            let dir = repo("native-unborn");
+            assert!(!dir.join(".git/refs/heads/main").exists());
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_branch_that_collides_with_a_tag() {
+            let dir = repo("native-collision");
+            commit_all(&dir);
+            git_in(&dir, &["tag", "main"]);
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            assert_eq!(
+                local_git_tags(&dir, None, &MapEnv(Tags::new()))["git.branch"],
+                "heads/main"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_remote_named_head() {
+            let dir = repo("native-head-remote");
+            commit_all(&dir);
+            git_in(&dir, &["remote", "add", "-f", "HEAD", "."]);
+            git_in(&dir, &["remote", "set-head", "HEAD", "main"]);
+            assert!(dir.join(".git/refs/remotes/HEAD/HEAD").is_file());
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let tags = local_git_tags(&dir, None, &MapEnv(Tags::new()));
+            assert!(tags.contains_key("ci.workspace_path"));
+            assert!(
+                !tags.contains_key("git.branch"),
+                "git omits the branch it cannot shorten"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_packed_remote_named_head() {
+            let dir = repo("native-packed-head");
+            commit_all(&dir);
+            let sha = rev_parse(&dir).unwrap().1;
+            append(
+                &dir.join(".git/packed-refs"),
+                &format!("{sha} refs/remotes/HEAD/HEAD\n"),
+            );
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_tag_named_head() {
+            let dir = repo("native-tag-head");
+            commit_all(&dir);
+            let sha = rev_parse(&dir).unwrap().1;
+            git_in(&dir, &["update-ref", "refs/tags/HEAD", sha.as_str()]);
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_corrupt_ref() {
+            let dir = repo("native-corrupt");
+            commit_all(&dir);
+            std::fs::write(dir.join(".git/refs/heads/main"), "garbage\n").unwrap();
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_git_settings() {
+            let dir = repo("native-settings");
+            commit_all(&dir);
+            let config = dir.join(".git/config").display().to_string();
+            for (key, value) in [
+                ("GIT_DIR", config.clone()),
+                ("GIT_WORK_TREE", dir.display().to_string()),
+                ("GIT_CEILING_DIRECTORIES", dir.display().to_string()),
+                ("GIT_CONFIG_COUNT", "1".to_string()),
+                ("GIT_SHALLOW_FILE", "/dev/null".to_string()),
+                ("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1".to_string()),
+            ] {
+                let env = MapEnv(Tags::from([(key.to_string(), value)]));
+                assert!(env.is_set(key), "{key} set in the map counts as set");
+                check_parity(&dir, &env, false);
+            }
+            assert!(!MapEnv(Tags::new()).is_set("GIT_DIR"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_unsupported_repository_config() {
+            for (name, section) in [
+                ("native-bare-quoted", "[core]\n\tbare = \"true\"\n"),
+                ("native-bare-implicit", "[core]\n\tbare\n"),
+                ("native-bare-inline", "[core] bare = true\n"),
+                ("native-version", "[core]\n\trepositoryformatversion = 99\n"),
+                ("native-extension", "[extensions]\n\tfuture = true\n"),
+                ("native-continuation", "[core]\n\tbare = fal\\\nse\n"),
+                ("native-warn-ambiguous", "[core]\n\twarnAmbiguousRefs = false\n"),
+                ("native-worktree-key", "[core]\n\tworktree = /tmp/elsewhere\n"),
+                ("native-include", "[include]\n\tpath = /tmp/extra.config\n"),
+                (
+                    "native-include-if",
+                    "[includeIf \"gitdir:/tmp/**\"]\n\tpath = /tmp/extra.config\n",
+                ),
+            ] {
+                let dir = repo(name);
+                commit_all(&dir);
+                append(&dir.join(".git/config"), section);
+                check_parity(&dir, &MapEnv(Tags::new()), false);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        #[test]
+        fn reads_a_config_that_mentions_ignored_words() {
+            let dir = repo("native-config-words");
+            commit_all(&dir);
+            git_in(
+                &dir,
+                &[
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "https://example.com/worktrees/includes.git",
+                ],
+            );
+            append(
+                &dir.join(".git/config"),
+                "[branch \"feature/includes\"]\n\tremote = origin\n\tmerge = refs/heads/feature/includes\n",
+            );
+            check_parity(&dir, &MapEnv(Tags::new()), true);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_bare_repository_inside_a_checkout() {
+            let dir = repo("native-bare");
+            commit_all(&dir);
+            let bare = dir.join("fixtures/inner.git");
+            git_in(&dir, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+            assert!(bare.join("HEAD").is_file() && bare.join("objects").is_dir());
+            check_parity(&bare, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_checkout_without_objects() {
+            let dir = repo("native-objects");
+            commit_all(&dir);
+            std::fs::rename(dir.join(".git/objects"), dir.join("objects")).unwrap();
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_root_with_a_control_character() {
+            let dir = repo("native-control\r");
+            commit_all(&dir);
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_packed_tag_at_the_raw_branch_name() {
+            let dir = repo("native-packed-raw");
+            commit_all(&dir);
+            git_in(&dir, &["switch", "-q", "-c", "refs/tags/v1"]);
+            git_in(&dir, &["tag", "v1"]);
+            git_in(&dir, &["pack-refs"]);
+            assert!(dir.join(".git/refs/heads/refs/tags/v1").is_file());
+            assert!(!dir.join(".git/refs/tags/v1").exists());
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let merged = collect(&MapEnv(Tags::new()), Tags::new(), &dir, None);
+            assert_eq!(merged["git.branch"], "heads/refs/tags/v1");
+            assert_eq!(merged["git.tag"], "heads/refs/tags/v1");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_packed_tag_that_shares_the_branch_name() {
+            let dir = repo("native-packed-unicode");
+            commit_all(&dir);
+            git_in(&dir, &["switch", "-q", "-c", "topic\u{a0}child"]);
+            git_in(&dir, &["tag", "topic\u{a0}child"]);
+            git_in(&dir, &["pack-refs"]);
+            assert!(!dir.join(".git/refs/tags/topic\u{a0}child").exists());
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let merged = collect(&MapEnv(Tags::new()), Tags::new(), &dir, None);
+            assert_eq!(merged["git.branch"], "heads/topic\u{a0}child");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_malformed_packed_refs() {
+            let dir = repo("native-packed-malformed");
+            commit_all(&dir);
+            std::fs::write(dir.join(".git/packed-refs"), "incomplete record\n").unwrap();
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_an_unterminated_packed_refs() {
+            let dir = repo("native-packed-unterminated");
+            commit_all(&dir);
+            let sha = rev_parse(&dir).unwrap().1;
+            std::fs::write(dir.join(".git/packed-refs"), format!("{sha} refs/tags/v1")).unwrap();
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_oversized_packed_refs() {
+            let dir = repo("native-packed-large");
+            commit_all(&dir);
+            let sha = rev_parse(&dir).unwrap().1;
+            let mut packed = String::from("# pack-refs with: sorted\n");
+            for index in 0..20_000 {
+                packed.push_str(&format!("{sha} refs/tags/bench/{index:07}\n"));
+            }
+            assert!(packed.len() as u64 > PACKED_REFS_LIMIT);
+            std::fs::write(dir.join(".git/packed-refs"), packed).unwrap();
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_an_unknown_packed_refs_comment() {
+            let dir = repo("native-packed-comment");
+            commit_all(&dir);
+            let sha = rev_parse(&dir).unwrap().1;
+            std::fs::write(
+                dir.join(".git/packed-refs"),
+                format!("# arbitrary\n{sha} refs/tags/v1\n"),
+            )
+            .unwrap();
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            std::fs::write(
+                dir.join(".git/packed-refs"),
+                format!("{sha} refs/tags/v1\n# pack-refs with: sorted\n"),
+            )
+            .unwrap();
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_packed_ref_without_a_name() {
+            let dir = repo("native-packed-name");
+            commit_all(&dir);
+            let sha = rev_parse(&dir).unwrap().1;
+            std::fs::write(dir.join(".git/packed-refs"), format!("{sha} \n")).unwrap();
+            check_parity(&dir, &MapEnv(Tags::new()), false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn misses_when_the_config_changes() {
+            let dir = repo("native-config-change");
+            commit_all(&dir);
+            let env = MapEnv(Tags::new());
+            let cache = cache(&dir);
+            let first = local_git_tags(&dir, Some(&cache), &env);
+            assert_eq!(first["git.repository_url"], "https://example.com/DataDog/a.git");
+            assert_eq!(cache_files(&dir).len(), 2, "the native key and the shared details");
+
+            git_in(&dir, &["config", "--local", "core.abbrev", "12"]);
+            git_in(
+                &dir,
+                &["remote", "set-url", "origin", "https://example.com/DataDog/b.git"],
+            );
+            assert!(native_head(&dir, &env).is_some());
+            let second = local_git_tags(&dir, Some(&cache), &env);
+            assert_eq!(cache_files(&dir).len(), 3, "a changed config misses the native key");
+            assert_eq!(
+                second,
+                without_native(&dir, &cache),
+                "the miss reads the details the unchanged path shares"
+            );
+            assert_eq!(second["git.repository_url"], "https://example.com/DataDog/a.git");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn misses_when_the_config_stops_git() {
+            let dir = repo("native-config-broken");
+            commit_all(&dir);
+            let env = MapEnv(Tags::new());
+            let cache = cache(&dir);
+            let first = local_git_tags(&dir, Some(&cache), &env);
+            assert_eq!(first["git.commit.sha"].len(), 40);
+            assert_eq!(cache_files(&dir).len(), 2, "the native key and the shared details");
+
+            git_in(&dir, &["config", "--local", "core.abbrev", "3"]);
+            assert!(native_head(&dir, &env).is_some());
+            let second = local_git_tags(&dir, Some(&cache), &env);
+            assert_eq!(second, without_native(&dir, &cache), "the warm tags are not served");
+            assert_eq!(cache_files(&dir).len(), 2, "nothing git did not confirm is stored");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn misses_when_packed_refs_change() {
+            let dir = repo("native-packed-change");
+            commit_all(&dir);
+            git_in(&dir, &["tag", "v1"]);
+            git_in(&dir, &["pack-refs"]);
+            let env = MapEnv(Tags::new());
+            let cache = cache(&dir);
+            let first = local_git_tags(&dir, Some(&cache), &env);
+            assert_eq!(cache_files(&dir).len(), 2, "the native key and the shared details");
+
+            git_in(&dir, &["tag", "v2"]);
+            git_in(&dir, &["pack-refs"]);
+            assert!(native_head(&dir, &env).is_some());
+            let second = local_git_tags(&dir, Some(&cache), &env);
+            assert_eq!(cache_files(&dir).len(), 3, "changed packed refs miss the native key");
+            assert_eq!(second, first, "the same commit reads the same tags");
+            assert_eq!(second, without_native(&dir, &cache));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn never_stores_a_key_git_did_not_confirm() {
+            let dir = repo("native-wrong");
+            commit_all(&dir);
+            let env = MapEnv(Tags::new());
+            let native = native_head(&dir, &env).unwrap();
+            let wrong = |sha: char| NativeHead {
+                sha: sha.to_string().repeat(40),
+                ..native.clone()
+            };
+            let plain = local_git_tags(&dir, None, &env);
+            assert_eq!(plain["git.repository_url"], "https://example.com/DataDog/a.git");
+            let cache = cache(&dir);
+            assert_eq!(local_git_tags_with_head(&dir, Some(&cache), Some(wrong('0'))), plain);
+            assert_eq!(
+                local_git_tags_with_head(&dir, Some(&cache), Some(wrong('1'))),
+                plain,
+                "another wrong head reads the key git confirmed"
+            );
+            assert_eq!(cache_files(&dir).len(), 1, "the cache holds only the key git confirmed");
+
+            git_in(
+                &dir,
+                &["remote", "set-url", "origin", "https://example.com/DataDog/b.git"],
+            );
+            assert_eq!(
+                local_git_tags_with_head(&dir, Some(&cache), Some(wrong('0'))),
+                plain,
+                "a disagreement reads the tags of the key git confirmed"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -712,12 +712,18 @@ fn reports_and_controls_the_fixture() {
         [1, 1, 1],
         "the three test binaries share the backend responses"
     );
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let plain = std::fs::symlink_metadata(root.join(".git")).is_ok_and(|git| git.file_type().is_dir());
     let entries = std::fs::read_dir(&run.read_cache)
         .unwrap()
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .count();
-    assert_eq!(entries, 4, "three backend responses and the local git tags");
+    assert_eq!(
+        entries,
+        if plain { 5 } else { 4 },
+        "three backend responses and the local git tags, plus the native git key when .git is a directory: {entries}"
+    );
 
     assert!(!recorded.session_names.is_empty());
     assert!(recorded
