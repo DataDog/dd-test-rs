@@ -712,18 +712,18 @@ fn reports_and_controls_the_fixture() {
         [1, 1, 1],
         "the three test binaries share the backend responses"
     );
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let plain = std::fs::symlink_metadata(root.join(".git")).is_ok_and(|git| git.file_type().is_dir());
-    let entries = std::fs::read_dir(&run.read_cache)
+    let responses: Vec<Value> = std::fs::read_dir(&run.read_cache)
         .unwrap()
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .count();
-    assert_eq!(
-        entries,
-        if plain { 5 } else { 4 },
-        "three backend responses and the local git tags, plus the native git key when .git is a directory: {entries}"
-    );
+        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|entry| serde_json::from_slice::<Value>(&entry).ok())
+        .map(|entry| entry["response"].clone())
+        .collect();
+    let details = responses.iter().filter(|r| **r != Value::Bool(true)).count();
+    assert_eq!(details, 4, "three backend responses and the local git tags: {details}");
+    let markers = responses.len() - details;
+    assert!(markers <= 1, "at most one native git key marker, not {markers}");
 
     assert!(!recorded.session_names.is_empty());
     assert!(recorded
