@@ -1117,12 +1117,16 @@ fn local_git_tags_with_head(dir: &Path, cache: Option<&ReadCache>, native: Optio
         if confirmed {
             // These details are shared with main, so git has to confirm them again.
             let fetch_confirmed = || confirms(&root, &sha, &branch).then(fetch_details).unwrap_or(Err(()));
-            if let Ok((value, _)) = shared.get_or_fetch("git", &details_key, fetch_confirmed) {
+            let stored = shared
+                .get_or_fetch("git", &details_key, fetch_confirmed)
+                .ok()
+                .and_then(|(value, _)| serde_json::from_value::<Tags>(value).ok());
+            if let Some(stored) = stored {
                 tags.insert("ci.workspace_path".into(), root);
                 if branch != "HEAD" {
                     tags.insert("git.branch".into(), branch);
                 }
-                tags.extend(serde_json::from_value(value).ok().unwrap_or_else(details));
+                tags.extend(stored);
                 return tags;
             }
         }
@@ -2158,6 +2162,80 @@ mod tests {
                 "the details are stored under the key git reports"
             );
             assert_eq!(cache_files(&dir).len(), 2, "the marker and the details git confirmed");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn does_not_serve_a_details_entry_it_cannot_read() {
+            let dir = repo("native-details-unread");
+            commit_all(&dir);
+            let env = MapEnv(Tags::new());
+            let cache = cache(&dir);
+            local_git_tags(&dir, Some(&cache), &env);
+            let stale = native_head(&dir, &env).unwrap();
+            assert_eq!(cache_files(&dir).len(), 2, "the native key and the shared details");
+            let (path, mut entry) = entries(&dir)
+                .into_iter()
+                .find(|(_, entry)| entry["response"] != json!(true))
+                .unwrap();
+            entry["response"] = json!(false);
+            std::fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
+
+            // The stale head carries the fingerprint the marker was stored under, so the marker hits.
+            git_in(&dir, &["config", "--local", "core.abbrev", "3"]);
+            assert!(local_git_tags(&dir, None, &env).is_empty(), "the config stops git");
+            assert_eq!(
+                local_git_tags_with_head(&dir, Some(&cache), Some(stale)),
+                without_native(&dir, &cache),
+                "an unreadable details entry is not served on the marker's word"
+            );
+            assert_eq!(
+                cache_files(&dir).len(),
+                2,
+                "nothing is stored for a head git did not confirm"
+            );
+            let unread: Vec<_> = entries(&dir)
+                .into_iter()
+                .filter(|(_, entry)| entry["response"] == json!(false))
+                .collect();
+            assert_eq!(unread.len(), 1, "the unreadable details are left alone");
+            assert_eq!(unread[0].0, path);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn refills_a_details_entry_it_cannot_read() {
+            let dir = repo("native-details-refill");
+            commit_all(&dir);
+            let env = MapEnv(Tags::new());
+            let cache = cache(&dir);
+            let first = local_git_tags(&dir, Some(&cache), &env);
+            let native = native_head(&dir, &env).unwrap();
+            let (path, mut entry) = entries(&dir)
+                .into_iter()
+                .find(|(_, entry)| entry["response"] != json!(true))
+                .unwrap();
+            entry["response"] = json!(false);
+            std::fs::write(&path, serde_json::to_vec(&entry).unwrap()).unwrap();
+
+            assert_eq!(
+                local_git_tags_with_head(&dir, Some(&cache), Some(native.clone())),
+                first,
+                "a details entry that cannot be read is read from git"
+            );
+            assert_eq!(without_native(&dir, &cache), first, "the tags are the ones main reads");
+
+            expire(&path);
+            assert_eq!(
+                local_git_tags_with_head(&dir, Some(&cache), Some(native)),
+                first,
+                "git confirming the head refills the details"
+            );
+            let (_, entry) = entries(&dir)
+                .into_iter()
+                .find(|(entry_path, _)| entry_path == &path)
+                .unwrap();
+            assert!(entry["response"].is_object(), "the unreadable details are replaced");
             let _ = std::fs::remove_dir_all(&dir);
         }
 
