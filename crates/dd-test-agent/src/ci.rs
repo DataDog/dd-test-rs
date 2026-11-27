@@ -1929,7 +1929,7 @@ mod tests {
             let env = MapEnv(Tags::new());
             let cache = cache(&dir);
             let first = local_git_tags(&dir, Some(&cache), &env);
-            local_git_tags(&dir, Some(&cache), &env);
+            assert_eq!(local_git_tags(&dir, Some(&cache), &env), first);
             let before = cache_files(&dir).len();
 
             let git_dir = dir.join(".git");
