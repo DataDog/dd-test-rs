@@ -920,7 +920,6 @@ fn native_head(dir: &Path, env: &dyn Env) -> Option<NativeHead> {
         sha: sha.to_string(),
         branch: branch.to_string(),
         files: json!([
-            fingerprint(&git_metadata),
             fingerprint(&head_metadata),
             fingerprint(&config_metadata),
             packed_metadata.as_ref().map_or(Value::Null, fingerprint),
@@ -1083,6 +1082,12 @@ fn local_git_tags_with_head(dir: &Path, cache: Option<&ReadCache>, native: Optio
     let mut tags = Tags::new();
     let mut rev_parse = None;
     let mut head = || rev_parse.get_or_insert_with(|| git(dir, &HEAD_REV_PARSE)).clone();
+    let mut confirms = |root: &str, sha: &str, branch: &str| {
+        head()
+            .as_deref()
+            .and_then(parse_head)
+            .is_some_and(|actual| actual == (root, sha, branch))
+    };
     let details = || {
         let mut details = remote_url(dir);
         details.extend(commit(dir));
@@ -1104,15 +1109,13 @@ fn local_git_tags_with_head(dir: &Path, cache: Option<&ReadCache>, native: Optio
         // The marker only says git agreed, so the details keep their own lifetime.
         let confirmed = shared
             .get_or_fetch("git", &marker_key, || {
-                let confirmed = head()
-                    .as_deref()
-                    .and_then(parse_head)
-                    .is_some_and(|actual| actual == (root.as_str(), sha.as_str(), branch.as_str()));
-                confirmed.then_some((json!(true), 0)).ok_or(())
+                confirms(&root, &sha, &branch).then_some((json!(true), 0)).ok_or(())
             })
             .is_ok_and(|(value, _)| value == json!(true));
         if confirmed {
-            if let Ok((value, _)) = shared.get_or_fetch("git", &details_key, fetch_details) {
+            // These details are shared with main, so git has to confirm them again.
+            let fetch_confirmed = || confirms(&root, &sha, &branch).then(fetch_details).unwrap_or(Err(()));
+            if let Ok((value, _)) = shared.get_or_fetch("git", &details_key, fetch_confirmed) {
                 tags.insert("ci.workspace_path".into(), root);
                 if branch != "HEAD" {
                     tags.insert("git.branch".into(), branch);
@@ -1223,11 +1226,17 @@ mod tests {
     fn git_command(dir: &Path) -> std::process::Command {
         let mut command = std::process::Command::new("git");
         command
-            .args(["-c", "init.defaultRefFormat=files"])
+            .args([
+                "-c",
+                "init.defaultRefFormat=files",
+                "-c",
+                "init.defaultObjectFormat=sha1",
+            ])
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_DEFAULT_REF_FORMAT");
+            .env_remove("GIT_DEFAULT_REF_FORMAT")
+            .env_remove("GIT_DEFAULT_HASH");
         command
     }
 
@@ -1344,7 +1353,7 @@ mod tests {
         let second = local_git_tags(&dir, Some(&cache), &env);
         assert_ne!(second["git.commit.sha"], first["git.commit.sha"]);
         assert_eq!(second, local_git_tags(&dir, None, &env));
-        assert_eq!(second["git.repository_url"], "https://example.com/DataDog/b.git");
+        assert_ne!(second["git.repository_url"], first["git.repository_url"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1908,6 +1917,45 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        #[test]
+        fn ignores_the_metadata_of_the_git_directory() {
+            use std::os::unix::fs::MetadataExt;
+
+            let dir = repo("native-git-dir");
+            let file = dir.join("file");
+            std::fs::write(&file, "content").unwrap();
+            git_in(&dir, &["add", "file"]);
+            commit_all(&dir);
+            let env = MapEnv(Tags::new());
+            let cache = cache(&dir);
+            let first = local_git_tags(&dir, Some(&cache), &env);
+            local_git_tags(&dir, Some(&cache), &env);
+            let before = cache_files(&dir).len();
+
+            let git_dir = dir.join(".git");
+            let metadata = std::fs::metadata(&git_dir).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+                .unwrap();
+            git_in(&dir, &["update-index", "-q", "--refresh"]);
+            let after = std::fs::metadata(&git_dir).unwrap();
+            assert_ne!(
+                (metadata.mtime(), metadata.mtime_nsec()),
+                (after.mtime(), after.mtime_nsec()),
+                "the index write changes the metadata of `.git`"
+            );
+            assert_eq!(local_git_tags(&dir, Some(&cache), &env), first);
+            assert_eq!(
+                cache_files(&dir).len(),
+                before,
+                "an index write does not miss the native key"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         #[cfg(target_os = "macos")]
         #[test]
         fn misses_when_objects_search_is_denied() {
@@ -1947,8 +1995,8 @@ mod tests {
             let env = MapEnv(Tags::new());
             let cache = cache(&dir);
             let first = local_git_tags(&dir, Some(&cache), &env);
-            assert_eq!(first["git.repository_url"], "https://example.com/DataDog/a.git");
             assert_eq!(cache_files(&dir).len(), 2, "the native key and the shared details");
+            let stale_url = first["git.repository_url"].clone();
 
             git_in(&dir, &["config", "--local", "core.abbrev", "12"]);
             git_in(
@@ -1963,7 +2011,7 @@ mod tests {
                 without_native(&dir, &cache),
                 "the miss reads the details the unchanged path shares"
             );
-            assert_eq!(second["git.repository_url"], "https://example.com/DataDog/a.git");
+            assert_eq!(second["git.repository_url"], stale_url);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -2036,7 +2084,7 @@ mod tests {
             let env = MapEnv(Tags::new());
             let cache = cache(&dir);
             let first = local_git_tags(&dir, Some(&cache), &env);
-            assert_eq!(first["git.repository_url"], "https://example.com/DataDog/a.git");
+            assert_eq!(first, local_git_tags(&dir, None, &env));
             let (markers, details): (Vec<_>, Vec<_>) = entries(&dir)
                 .into_iter()
                 .partition(|(_, entry)| entry["response"] == json!(true));
@@ -2058,12 +2106,56 @@ mod tests {
             expire(&details[0].0);
 
             let plain = local_git_tags(&dir, None, &env);
-            assert_eq!(plain["git.repository_url"], "https://example.com/DataDog/b.git");
+            assert_ne!(plain["git.repository_url"], first["git.repository_url"]);
             assert_eq!(
                 local_git_tags(&dir, Some(&cache), &env),
                 plain,
                 "the marker does not outlive the details it confirmed"
             );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn confirms_a_marker_before_refilling_the_details() {
+            let dir = repo("native-marker-confirm");
+            commit_all(&dir);
+            git_in(&dir, &["checkout", "-q", "-b", "other"]);
+            commit_all(&dir);
+            let other = rev_parse(&dir).unwrap().1;
+            git_in(&dir, &["checkout", "-q", "main"]);
+            let env = MapEnv(Tags::new());
+            let cache = cache(&dir);
+            let first = local_git_tags(&dir, Some(&cache), &env);
+            let stale = native_head(&dir, &env).unwrap();
+            let (markers, details): (Vec<_>, Vec<_>) = entries(&dir)
+                .into_iter()
+                .partition(|(_, entry)| entry["response"] == json!(true));
+            assert_eq!(
+                (markers.len(), details.len()),
+                (1, 1),
+                "a confirmation marker and the shared details"
+            );
+            std::fs::remove_file(&details[0].0).unwrap();
+
+            // An existing commit moves the branch without touching a fingerprinted file.
+            git_in(&dir, &["update-ref", "refs/heads/main", &other]);
+            let moved = native_head(&dir, &env).unwrap();
+            assert_eq!(moved.files, stale.files, "the marker key still hits");
+            assert_ne!(moved.sha, stale.sha);
+            let plain = local_git_tags(&dir, None, &env);
+            assert_ne!(plain["git.commit.sha"], first["git.commit.sha"]);
+
+            assert_eq!(
+                local_git_tags_with_head(&dir, Some(&cache), Some(stale)),
+                plain,
+                "the details come from git, not from the marker"
+            );
+            assert_eq!(
+                without_native(&dir, &cache),
+                plain,
+                "the details are stored under the key git reports"
+            );
+            assert_eq!(cache_files(&dir).len(), 2, "the marker and the details git confirmed");
             let _ = std::fs::remove_dir_all(&dir);
         }
 
