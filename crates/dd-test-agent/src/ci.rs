@@ -918,7 +918,7 @@ fn native_head(dir: &Path, env: &dyn Env) -> Option<NativeHead> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
         Err(_) => return None,
     };
-    if packed_collision(&packed, &ambiguous)? {
+    if packed_collision(&packed, &ambiguous) {
         return None;
     }
     let mut files = vec![
@@ -1092,47 +1092,23 @@ fn config_includes(config: &str, allow: bool) -> Option<Vec<String>> {
             }
             continue;
         }
-        let value = value.map(str::to_ascii_lowercase);
         if section == "extensions" && key != "objectformat" {
             return None;
         }
-        if section == "core" {
-            match key.as_str() {
-                "worktree" | "warnambiguousrefs" => return None,
-                "bare" if value.as_deref() != Some("false") => return None,
-                "repositoryformatversion" if !matches!(value.as_deref(), Some("0" | "1")) => return None,
-                _ => {}
-            }
+        if section == "core" && key == "worktree" {
+            return None;
         }
     }
     Some(paths)
 }
 
 /// Refs that make `--abbrev-ref` shorten the branch name or omit the `HEAD` line.
-/// Unsupported `packed-refs` grammar returns `None`.
 #[cfg(unix)]
-fn packed_collision(packed: &str, ambiguous: &[String]) -> Option<bool> {
-    if !packed.is_empty() && !packed.ends_with('\n') {
-        return None;
-    }
-    let mut collision = false;
-    for (index, line) in packed.lines().enumerate() {
-        if line.starts_with('^') {
-            continue;
-        }
-        if let Some(header) = line.strip_prefix('#') {
-            if index == 0 && header.starts_with(" pack-refs with:") {
-                continue;
-            }
-            return None;
-        }
-        let (sha, name) = line.split_once(' ')?;
-        if !object_id(sha) || name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return None;
-        }
-        collision |= ambiguous.iter().any(|path| path == name);
-    }
-    Some(collision)
+fn packed_collision(packed: &str, ambiguous: &[String]) -> bool {
+    packed.lines().any(|line| {
+        line.split_once(' ')
+            .is_some_and(|(_, name)| ambiguous.iter().any(|path| path == name))
+    })
 }
 
 #[cfg(not(unix))]
@@ -1718,6 +1694,25 @@ mod tests {
             }
         }
 
+        /// Compares a head git may not confirm, and the cached tags with the plain ones.
+        fn check_parity_any(dir: &Path, env: &MapEnv) {
+            let native = native_head(dir, env).map(|head| (head.root, head.sha, head.branch));
+            let parsed = rev_parse(dir);
+            if parsed.is_some() {
+                assert_eq!(native, parsed, "native head of {}", dir.display());
+            }
+            let plain = local_git_tags(dir, None, env);
+            let cache = cache(dir);
+            assert_eq!(local_git_tags(dir, Some(&cache), env), plain, "first call");
+            assert_eq!(local_git_tags(dir, Some(&cache), env), plain, "second call");
+            let confirmed = native.is_some() && native == parsed;
+            assert_eq!(
+                cache_files(dir).len(),
+                if confirmed { 2 } else { usize::from(parsed.is_some()) },
+                "a marker is stored only when git confirms the head"
+            );
+        }
+
         #[test]
         fn reads_a_nested_checkout() {
             let dir = repo("native-nested");
@@ -2200,13 +2195,9 @@ mod tests {
         #[test]
         fn skips_unsupported_repository_config() {
             for (name, section) in [
-                ("native-bare-quoted", "[core]\n\tbare = \"true\"\n"),
-                ("native-bare-implicit", "[core]\n\tbare\n"),
                 ("native-bare-inline", "[core] bare = true\n"),
-                ("native-version", "[core]\n\trepositoryformatversion = 99\n"),
                 ("native-extension", "[extensions]\n\tfuture = true\n"),
                 ("native-continuation", "[core]\n\tbare = fal\\\nse\n"),
-                ("native-warn-ambiguous", "[core]\n\twarnAmbiguousRefs = false\n"),
                 ("native-worktree-key", "[core]\n\tworktree = /tmp/elsewhere\n"),
                 ("native-include-quoted", "[include]\n\tpath = \"extra.config\"\n"),
                 ("native-include-prefix", "[include]\n\tpath = %(prefix)/extra.config\n"),
@@ -2216,6 +2207,22 @@ mod tests {
                 commit_all(&dir);
                 append(&dir.join(".git/config"), section);
                 check_parity(&dir, &MapEnv(Tags::new()), false);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        #[test]
+        fn confirms_repository_config_with_git() {
+            for (name, section) in [
+                ("native-bare-quoted", "[core]\n\tbare = \"true\"\n"),
+                ("native-bare-implicit", "[core]\n\tbare\n"),
+                ("native-version", "[core]\n\trepositoryformatversion = 99\n"),
+                ("native-warn-ambiguous", "[core]\n\twarnAmbiguousRefs = false\n"),
+            ] {
+                let dir = repo(name);
+                commit_all(&dir);
+                append(&dir.join(".git/config"), section);
+                check_parity_any(&dir, &MapEnv(Tags::new()));
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
@@ -2300,21 +2307,21 @@ mod tests {
         }
 
         #[test]
-        fn skips_a_malformed_packed_refs() {
+        fn falls_back_when_packed_refs_are_malformed() {
             let dir = repo("native-packed-malformed");
             commit_all(&dir);
             std::fs::write(dir.join(".git/packed-refs"), "incomplete record\n").unwrap();
-            check_parity(&dir, &MapEnv(Tags::new()), false);
+            check_parity_any(&dir, &MapEnv(Tags::new()));
             let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
-        fn skips_an_unterminated_packed_refs() {
+        fn falls_back_when_packed_refs_are_unterminated() {
             let dir = repo("native-packed-unterminated");
             commit_all(&dir);
             let sha = rev_parse(&dir).unwrap().1;
             std::fs::write(dir.join(".git/packed-refs"), format!("{sha} refs/tags/v1")).unwrap();
-            check_parity(&dir, &MapEnv(Tags::new()), false);
+            check_parity_any(&dir, &MapEnv(Tags::new()));
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -2334,7 +2341,7 @@ mod tests {
         }
 
         #[test]
-        fn skips_an_unknown_packed_refs_comment() {
+        fn falls_back_on_an_unknown_packed_refs_comment() {
             let dir = repo("native-packed-comment");
             commit_all(&dir);
             let sha = rev_parse(&dir).unwrap().1;
@@ -2343,23 +2350,23 @@ mod tests {
                 format!("# arbitrary\n{sha} refs/tags/v1\n"),
             )
             .unwrap();
-            check_parity(&dir, &MapEnv(Tags::new()), false);
+            check_parity_any(&dir, &MapEnv(Tags::new()));
             std::fs::write(
                 dir.join(".git/packed-refs"),
                 format!("{sha} refs/tags/v1\n# pack-refs with: sorted\n"),
             )
             .unwrap();
-            check_parity(&dir, &MapEnv(Tags::new()), false);
+            check_parity_any(&dir, &MapEnv(Tags::new()));
             let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
-        fn skips_a_packed_ref_without_a_name() {
+        fn falls_back_on_a_packed_ref_without_a_name() {
             let dir = repo("native-packed-name");
             commit_all(&dir);
             let sha = rev_parse(&dir).unwrap().1;
             std::fs::write(dir.join(".git/packed-refs"), format!("{sha} \n")).unwrap();
-            check_parity(&dir, &MapEnv(Tags::new()), false);
+            check_parity_any(&dir, &MapEnv(Tags::new()));
             let _ = std::fs::remove_dir_all(&dir);
         }
 
