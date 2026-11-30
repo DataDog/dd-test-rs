@@ -1589,7 +1589,7 @@ mod tests {
 
         /// The credential includes `actions/checkout` v6+ writes for the host and for
         /// the Docker container paths, of which only the host file exists.
-        fn github_includes(dir: &Path) -> std::path::PathBuf {
+        fn github_includes(dir: &Path) -> [std::path::PathBuf; 2] {
             let repo = dir.canonicalize().unwrap();
             let auth = temp("ci-github-auth").join("git-credentials.config");
             std::fs::write(
@@ -1622,14 +1622,14 @@ mod tests {
                 Some("AUTHORIZATION: basic dXNlcg=="),
                 "the host include is active"
             );
-            auth
+            [auth, container]
         }
 
         /// The shallow attached checkout `actions/checkout` leaves for a push.
-        fn github_push(name: &str, origin: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        fn github_push(name: &str, origin: &Path) -> (std::path::PathBuf, [std::path::PathBuf; 2]) {
             let sha = rev_parse(origin).unwrap().1;
             let dir = checkout(name, origin);
-            let auth = github_includes(&dir);
+            let includes = github_includes(&dir);
             let refspec = format!("+{sha}:refs/remotes/origin/main");
             git_in(
                 &dir,
@@ -1656,11 +1656,11 @@ mod tests {
                     "refs/remotes/origin/main",
                 ],
             );
-            (dir, auth)
+            (dir, includes)
         }
 
         /// The `git init --template` and detached fetch of a GitLab runner job.
-        fn gitlab_checkout(name: &str, origin: &Path) -> std::path::PathBuf {
+        fn gitlab_checkout(name: &str, origin: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
             let sha = rev_parse(origin).unwrap().1;
             let external = temp("ci-gitlab-external").join(".gitlab-runner.ext.conf");
             std::fs::write(
@@ -1700,14 +1700,16 @@ mod tests {
             );
             git_in(&dir, &["-c", "submodule.recurse=false", "checkout", "-f", "-q", &sha]);
             let _ = std::fs::remove_dir_all(&template);
-            dir
+            (dir, external)
         }
 
-        /// Removes a repository and the directory an included config was written to.
-        fn remove(dir: &Path, include: &Path) {
+        /// Removes a repository and the directories its included configs were written to.
+        fn remove(dir: &Path, includes: &[std::path::PathBuf]) {
             let _ = std::fs::remove_dir_all(dir);
-            if let Some(parent) = include.parent() {
-                let _ = std::fs::remove_dir_all(parent);
+            for include in includes {
+                if let Some(parent) = include.parent() {
+                    let _ = std::fs::remove_dir_all(parent);
+                }
             }
         }
 
@@ -2106,7 +2108,7 @@ mod tests {
             git_in(&origin, &["update-ref", "refs/pull/7/merge", sha.as_str()]);
 
             let dir = checkout("ci-github-pr", &origin);
-            let auth = github_includes(&dir);
+            let includes = github_includes(&dir);
             let refspec = format!("+{sha}:refs/remotes/pull/7/merge");
             git_in(
                 &dir,
@@ -2131,27 +2133,27 @@ mod tests {
             assert_eq!(native_head(&dir, &env).unwrap().branch, "HEAD");
             check_parity(&dir, &env, true);
             assert!(!local_git_tags(&dir, None, &env).contains_key("git.branch"));
-            remove(&dir, &auth);
+            remove(&dir, &includes);
             let _ = std::fs::remove_dir_all(&origin);
         }
 
         #[test]
         fn reads_a_github_push_checkout() {
             let origin = upstream("ci-github-push-origin", 2);
-            let (dir, auth) = github_push("ci-github-push", &origin);
+            let (dir, includes) = github_push("ci-github-push", &origin);
             assert!(dir.join(".git/shallow").is_file());
             let env = MapEnv(Tags::new());
             assert_eq!(native_head(&dir, &env).unwrap().branch, "main");
             check_parity(&dir, &env, true);
             assert_eq!(local_git_tags(&dir, None, &env)["git.branch"], "main");
-            remove(&dir, &auth);
+            remove(&dir, &includes);
             let _ = std::fs::remove_dir_all(&origin);
         }
 
         #[test]
         fn reads_a_gitlab_runner_checkout() {
             let origin = upstream("ci-gitlab-origin", 2);
-            let dir = gitlab_checkout("ci-gitlab", &origin);
+            let (dir, external) = gitlab_checkout("ci-gitlab", &origin);
             assert!(dir.join(".git/shallow").is_file());
             assert_eq!(
                 git(&dir, &["config", "--get", "http.extraheader"]).as_deref(),
@@ -2161,14 +2163,14 @@ mod tests {
             let env = MapEnv(Tags::new());
             assert_eq!(native_head(&dir, &env).unwrap().branch, "HEAD");
             check_parity(&dir, &env, true);
-            let _ = std::fs::remove_dir_all(&dir);
+            remove(&dir, &[external]);
             let _ = std::fs::remove_dir_all(&origin);
         }
 
         #[test]
         fn misses_when_an_included_file_changes() {
             let origin = upstream("ci-include-change-origin", 2);
-            let (dir, auth) = github_push("ci-include-change", &origin);
+            let (dir, [auth, container]) = github_push("ci-include-change", &origin);
             let env = MapEnv(Tags::new());
             let cache = cache(&dir);
             let first = local_git_tags(&dir, Some(&cache), &env);
@@ -2189,7 +2191,7 @@ mod tests {
                 without_native(&dir, &cache),
                 "a deleted include misses the native key"
             );
-            remove(&dir, &auth);
+            remove(&dir, &[auth, container]);
             let _ = std::fs::remove_dir_all(&origin);
         }
 
