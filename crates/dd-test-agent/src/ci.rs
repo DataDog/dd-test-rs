@@ -865,7 +865,9 @@ fn native_head(dir: &Path, env: &dyn Env) -> Option<NativeHead> {
         return None;
     };
     let (config, config_metadata) = read_text(&git_dir.join("config"), CONFIG_LIMIT).ok()?;
-    let includes = config_includes(&config, true)?
+    let includes = config_includes(&config, true)?;
+    let include_files = includes
+        .paths
         .iter()
         .map(|path| include_fingerprint(path, &git_dir, env))
         .collect::<Option<Vec<Value>>>()?;
@@ -929,7 +931,13 @@ fn native_head(dir: &Path, env: &dyn Env) -> Option<NativeHead> {
         fingerprint(&objects),
         fingerprint(&refs),
     ];
-    files.extend(includes);
+    files.extend(include_files);
+    if includes.include_if {
+        files.push(json!(["PWD", env.get("PWD")]));
+    }
+    if includes.paths.iter().any(|path| path.starts_with("~/")) {
+        files.push(json!(["HOME", env.get("HOME")]));
+    }
     Some(NativeHead {
         root: root_text.to_string(),
         sha,
@@ -960,14 +968,18 @@ fn include_fingerprint(value: &str, git_dir: &Path, env: &dyn Env) -> Option<Val
 }
 
 /// The file `include.path` names: absolute, `~/` against `HOME`, otherwise relative
-/// to the config that names it. Forms git expands itself are not read.
+/// to the config that names it. Values git strips as a comment or expands itself are
+/// not read.
 #[cfg(unix)]
 fn include_path(value: &str, git_dir: &Path, env: &dyn Env) -> Option<std::path::PathBuf> {
-    if value.is_empty() || value.contains(['"', '\\', '%']) || value.chars().any(char::is_control) {
+    if !literal_path(value) {
         return None;
     }
     if let Some(rest) = value.strip_prefix("~/") {
-        return Some(Path::new(&env.get("HOME")?).join(rest));
+        let home = env
+            .get("HOME")
+            .filter(|home| home.starts_with('/') && literal_path(home))?;
+        return Some(Path::new(&home).join(rest));
     }
     if value.starts_with('~') {
         return None;
@@ -978,6 +990,16 @@ fn include_path(value: &str, git_dir: &Path, env: &dyn Env) -> Option<std::path:
     } else {
         git_dir.join(path)
     })
+}
+
+/// Whether git reads the value exactly as written: no comment, quote, escape or
+/// `%(prefix)` for it to expand, and no path component either side would collapse.
+#[cfg(unix)]
+fn literal_path(value: &str) -> bool {
+    let rest = value.strip_prefix('/').unwrap_or(value);
+    value.bytes().all(|byte| byte.is_ascii_graphic())
+        && !value.contains(['#', ';', '"', '\\', '%'])
+        && rest.split('/').all(|component| !component.is_empty())
 }
 
 /// The metadata a cached entry depends on, taken from the files read for the head.
@@ -1030,16 +1052,23 @@ fn config_supported(config: &str) -> bool {
     config_includes(config, false).is_some()
 }
 
+#[cfg(unix)]
+struct Includes {
+    paths: Vec<String>,
+    include_if: bool,
+}
+
 /// The include files a config names, when it may name them. The condition of an
 /// `includeIf` is not evaluated: its target is read either way, so a target git does
 /// not read still misses the cache when it changes.
 #[cfg(unix)]
-fn config_includes(config: &str, allow: bool) -> Option<Vec<String>> {
+fn config_includes(config: &str, allow: bool) -> Option<Includes> {
     let mut section = String::new();
     let mut conditional = false;
     let mut paths = Vec::new();
+    let mut include_if = false;
     for line in config.lines() {
-        let line = line.trim();
+        let line = line.trim_ascii();
         if line.is_empty() {
             continue;
         }
@@ -1057,6 +1086,7 @@ fn config_includes(config: &str, allow: bool) -> Option<Vec<String>> {
                 None => (name.as_str(), None),
             };
             section = name.to_string();
+            include_if |= name == "includeif";
             conditional = match (name, condition) {
                 ("include", None) => true,
                 ("includeif", Some(condition)) => {
@@ -1064,8 +1094,12 @@ fn config_includes(config: &str, allow: bool) -> Option<Vec<String>> {
                         Some(rest) => rest.strip_suffix('"')?,
                         None => condition,
                     };
-                    !condition.contains('\\')
-                        && (condition.starts_with("gitdir:") || condition.starts_with("gitdir/i:"))
+                    // The pattern expands `~` against HOME and is matched against a
+                    // path git builds from PWD.
+                    condition
+                        .strip_prefix("gitdir:")
+                        .or_else(|| condition.strip_prefix("gitdir/i:"))
+                        .is_some_and(|pattern| literal_path(pattern) && !pattern.contains('~'))
                 }
                 _ => false,
             };
@@ -1078,7 +1112,7 @@ fn config_includes(config: &str, allow: bool) -> Option<Vec<String>> {
             return None;
         }
         let (key, value) = match line.split_once('=') {
-            Some((key, value)) => (key.trim(), Some(value.trim())),
+            Some((key, value)) => (key.trim_ascii(), Some(value.trim_ascii())),
             None => (line, None),
         };
         let key = key.to_ascii_lowercase();
@@ -1099,7 +1133,7 @@ fn config_includes(config: &str, allow: bool) -> Option<Vec<String>> {
             return None;
         }
     }
-    Some(paths)
+    Some(Includes { paths, include_if })
 }
 
 /// Refs that make `--abbrev-ref` shorten the branch name or omit the `HEAD` line.
@@ -1971,6 +2005,96 @@ mod tests {
         }
 
         #[test]
+        fn skips_an_include_if_that_git_resolves_from_its_environment() {
+            let home = temp("native-include-if-home");
+            std::fs::write(home.join("extra.config"), "[core]\n\tabbrev = 12\n").unwrap();
+            let env = MapEnv(Tags::from([("HOME".to_string(), home.to_str().unwrap().to_string())]));
+            for (name, condition) in [
+                ("native-include-if-tilde", "gitdir:~/work/.git"),
+                ("native-include-if-comment", "gitdir:/elsewhere/.git # note"),
+            ] {
+                let dir = repo(name);
+                commit_all(&dir);
+                std::fs::write(dir.join(".git/extra.config"), "[core]\n\tabbrev = 12\n").unwrap();
+                append(
+                    &dir.join(".git/config"),
+                    &format!("[includeIf \"{condition}\"]\n\tpath = extra.config\n"),
+                );
+                check_parity(&dir, &env, false);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        #[test]
+        fn reads_an_active_include_if_and_misses_on_pwd() {
+            let dir = repo("native-include-if-active");
+            commit_all(&dir);
+            std::fs::write(dir.join(".git/extra.config"), "[core]\n\tabbrev = 12\n").unwrap();
+            let real = dir.canonicalize().unwrap();
+            append(
+                &dir.join(".git/config"),
+                &format!(
+                    "[includeIf \"gitdir:{}/.git\"]\n\tpath = extra.config\n",
+                    real.display()
+                ),
+            );
+            assert_eq!(
+                git(&dir, &["config", "--get", "core.abbrev"]).as_deref(),
+                Some("12"),
+                "the include is live"
+            );
+            let env = MapEnv(Tags::from([("PWD".to_string(), real.display().to_string())]));
+            check_parity(&dir, &env, true);
+            let elsewhere = MapEnv(Tags::from([("PWD".to_string(), "/elsewhere".to_string())]));
+            assert_ne!(
+                native_head(&dir, &env).unwrap().files,
+                native_head(&dir, &elsewhere).unwrap().files,
+                "PWD is part of the native key"
+            );
+            local_git_tags(&dir, Some(&cache(&dir)), &elsewhere);
+            assert_eq!(cache_files(&dir).len(), 3, "a PWD change misses the native key");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn reads_a_tilde_include_against_home() {
+            let home = temp("native-include-tilde-home");
+            std::fs::write(home.join("extra.config"), "[core]\n\tabbrev = 12\n").unwrap();
+            let dir = repo("native-include-tilde");
+            commit_all(&dir);
+            append(&dir.join(".git/config"), "[include]\n\tpath = ~/extra.config\n");
+            let configured = git_command(&dir)
+                .env("HOME", &home)
+                .args(["config", "--get", "core.abbrev"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&configured.stdout).trim(),
+                "12",
+                "the include is live against the same HOME"
+            );
+            let env = MapEnv(Tags::from([("HOME".to_string(), home.to_str().unwrap().to_string())]));
+            let native = native_head(&dir, &env).unwrap();
+            assert_eq!(
+                (native.root, native.sha, native.branch),
+                rev_parse(&dir).unwrap(),
+                "the include is read natively"
+            );
+            let missing = temp("native-include-missing-home");
+            let other = temp("native-include-other-home");
+            let files = |home: &Path| {
+                let env = MapEnv(Tags::from([("HOME".to_string(), home.to_str().unwrap().to_string())]));
+                native_head(&dir, &env).unwrap().files
+            };
+            assert_ne!(files(&missing), files(&other), "HOME is part of the native key");
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&home);
+            let _ = std::fs::remove_dir_all(&missing);
+            let _ = std::fs::remove_dir_all(&other);
+        }
+
+        #[test]
         fn reads_a_github_pull_request_checkout() {
             let origin = upstream("ci-github-pr-origin", 1);
             git_in(&origin, &["checkout", "-q", "-b", "topic"]);
@@ -2202,6 +2326,10 @@ mod tests {
                 ("native-include-quoted", "[include]\n\tpath = \"extra.config\"\n"),
                 ("native-include-prefix", "[include]\n\tpath = %(prefix)/extra.config\n"),
                 ("native-include-user", "[include]\n\tpath = ~user/extra.config\n"),
+                ("native-include-comment", "[include]\n\tpath = extra.config # note\n"),
+                ("native-include-semicolon", "[include]\n\tpath = extra.config ; note\n"),
+                ("native-include-nbsp", "[include]\n\tpath = extra.config\u{a0}\n"),
+                ("native-include-double-slash", "[include]\n\tpath = ~//extra.config\n"),
             ] {
                 let dir = repo(name);
                 commit_all(&dir);
