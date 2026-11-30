@@ -3,9 +3,7 @@
 > [!NOTE]
 > This library is in Preview. Features, settings, and behavior may change before general availability. To report a problem or give feedback, [open an issue](https://github.com/DataDog/dd-test-rs/issues/new/choose).
 
-Datadog's Rust library for instrumenting your tests. It reports tests that run with `cargo test` or `cargo nextest` to [Datadog Test Optimization](https://docs.datadoghq.com/tests/), without changes to your tests or your `Cargo.toml`.
-
-The library ships as `dd-test-wrapper`, a `RUSTC_WORKSPACE_WRAPPER`. When Cargo compiles a test binary, the wrapper builds it with a test harness that reports every test to Datadog and applies the features enabled for your repository.
+`dd-test-wrapper` instruments your Rust tests and reports them to [Datadog Test Optimization](https://docs.datadoghq.com/tests/). It works as a `RUSTC_WORKSPACE_WRAPPER`, so `cargo test` and `cargo nextest run` report results without changes to your tests or your `Cargo.toml`.
 
 ## Features
 
@@ -14,18 +12,17 @@ The library ships as `dd-test-wrapper`, a `RUSTC_WORKSPACE_WRAPPER`. When Cargo 
 - [Auto Test Retries](https://docs.datadoghq.com/tests/flaky_tests/auto_test_retries/): retry failed tests, so a test that passes on retry does not fail your build.
 - [Early Flake Detection](https://docs.datadoghq.com/tests/flaky_tests/early_flake_detection/): run new tests several times to detect flakiness before they reach your default branch.
 
-Features are turned on and off in Datadog, in the Test Optimization settings of your repository.
+Features are turned on and off in the Test Optimization settings of your repository in Datadog.
 
 ## Requirements
 
 - Projects built with Cargo, using the standard test harness.
-- Rust 1.81 or later to build and run your tests.
-- Linux or macOS.
+- Rust 1.81 or later to build and run tests, on Linux or macOS.
 - A Datadog [API key](https://docs.datadoghq.com/account_management/api-app-keys/). Results go directly to Datadog, so the Datadog Agent is not needed.
 
 ## Installation
 
-Each [GitHub release](https://github.com/DataDog/dd-test-rs/releases) has an archive for each platform:
+Each [GitHub release](https://github.com/DataDog/dd-test-rs/releases) provides platform archives and a `SHA256SUMS` file. Each archive contains `dd-test-wrapper` and its licenses:
 
 | Platform | Archive |
 | --- | --- |
@@ -34,72 +31,50 @@ Each [GitHub release](https://github.com/DataDog/dd-test-rs/releases) has an arc
 | macOS x86-64 | `dd-test-wrapper-darwin-amd64.tar.gz` |
 | macOS ARM64 | `dd-test-wrapper-darwin-arm64.tar.gz` |
 
-Each archive contains the `dd-test-wrapper` binary and its licenses. The Linux binaries are statically linked, so they run on any distribution. `SHA256SUMS` lists the checksums of the archives.
-
-For example, with `curl` on Linux x86-64:
+The Linux binaries are statically linked. For example, on Linux x86-64:
 
 ```bash
 mkdir -p bin
 curl -fsSL https://github.com/DataDog/dd-test-rs/releases/latest/download/dd-test-wrapper-linux-amd64.tar.gz | tar -xz -C bin dd-test-wrapper
+./bin/dd-test-wrapper --version
 ```
-
-In GitHub Actions, you can download it with the `gh` command line tool instead. See [GitHub Actions](#github-actions).
-
-Run `dd-test-wrapper --version` to print the installed version.
 
 ## Setup
 
-Set these environment variables, then run your tests as usual:
+Set these environment variables, then run your tests as usual. CI and git metadata are detected automatically across major CI providers.
 
 ```bash
-export RUSTC_WORKSPACE_WRAPPER=dd-test-wrapper
-export DD_API_KEY=<your API key>
-export DD_SITE=datadoghq.com  # your Datadog site
-export DD_SERVICE=my-crate    # defaults to the repository name
-export DD_ENV=ci
-
+export RUSTC_WORKSPACE_WRAPPER="$PWD/bin/dd-test-wrapper"
+export DD_API_KEY="your-api-key"
+export DD_SITE="datadoghq.com"  # optional, default datadoghq.com
+export DD_SERVICE="my-crate"    # optional, defaults to repository name
+export DD_ENV="ci"              # optional
 cargo test
 ```
 
-`cargo nextest run` works too, and reports the whole run as one test session. See [cargo nextest](#cargo-nextest).
+`cargo nextest run` works too. See [cargo nextest](#cargo-nextest).
 
-`RUSTC_WORKSPACE_WRAPPER` accepts the name of a binary on your `PATH` or a full path. Use the [Datadog site](https://docs.datadoghq.com/getting_started/site/) of your organization for `DD_SITE`, such as `datadoghq.eu` or `us5.datadoghq.com`.
+- `RUSTC_WORKSPACE_WRAPPER` accepts the name of a binary on your `PATH` or a full path. `DD_SITE` is the [Datadog site](https://docs.datadoghq.com/getting_started/site/) of your organization.
+- When `DD_API_KEY` is missing, or Datadog cannot be reached, tests run normally and a warning is printed.
+- The first build with the wrapper recompiles your workspace crates, because Cargo includes the wrapper in its build fingerprint. Dependencies stay cached.
+- When a feature changes the outcome of a test, such as a failed test that passes on retry, the test binary prints a summary line such as `Datadog Test Optimization: 2 retried executions, 1 quarantined failures ignored`.
 
-Test output, filters, and exit codes stay the same. When a feature changes the outcome of a test, such as a failed test that passes on retry, the test binary prints a summary line at the end:
+## Auto-instrumentation
 
-```text
-Datadog Test Optimization: 2 retried executions, 1 quarantined failures ignored
-```
-
-If Datadog cannot be reached, or `DD_API_KEY` is not set, tests run normally and a warning is printed.
-
-The first build with the wrapper recompiles your workspace crates, because Cargo includes the wrapper in its build fingerprint. Dependencies stay cached.
-
-### GitHub Actions
+CI auto-instrumentation installs `dd-test-wrapper` and sets the environment for you. In GitHub Actions, run the action after checkout and your Rust setup step. Organizations not on US1 pass `site`, such as `datadoghq.eu`:
 
 ```yaml
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    env:
-      RUSTC_WORKSPACE_WRAPPER: dd-test-wrapper
-      DD_API_KEY: ${{ secrets.DD_API_KEY }}
-      DD_SITE: datadoghq.com
-      DD_SERVICE: my-crate
-      DD_ENV: ci
-    steps:
-      - uses: actions/checkout@v4
-      - name: Download dd-test-wrapper
-        run: |
-          mkdir -p bin
-          gh release download --repo DataDog/dd-test-rs --pattern dd-test-wrapper-linux-amd64.tar.gz --output - | tar -xz -C bin dd-test-wrapper
-          echo "$PWD/bin" >> "$GITHUB_PATH"
-        env:
-          GH_TOKEN: ${{ github.token }}
-      - run: cargo test
+- uses: datadog/test-visibility-github-action@v3
+  with:
+    languages: rust
+    api_key: ${{ secrets.DD_API_KEY }}
+- run: cargo test
 ```
 
-The same variables work in any CI provider. CI and git metadata are detected automatically for AppVeyor, AWS CodePipeline, Azure Pipelines, Bitbucket Pipelines, Bitrise, Buddy, Buildkite, CircleCI, Codefresh, Drone, GitHub Actions, GitLab CI, Jenkins, TeamCity, and Travis CI.
+- **GitHub Actions**: [`DataDog/test-visibility-github-action`](https://github.com/DataDog/test-visibility-github-action), with `languages: rust`.
+- **Install script**, for other CI providers or local runs: [`DataDog/test-visibility-install-script`](https://github.com/DataDog/test-visibility-install-script), with `DD_CIVISIBILITY_INSTRUMENTATION_LANGUAGES=rust`. It prints the environment variables to export.
+- **GitLab CI**: [`DataDog/test-optimization-gitlab-script`](https://github.com/DataDog/test-optimization-gitlab-script), with `LANGUAGES="rust"`.
+- **CircleCI**: [`DataDog/test-optimization-circleci-orb`](https://github.com/DataDog/test-optimization-circleci-orb), with `languages: rust`. See the [CircleCI Orb Registry](https://circleci.com/orbs/registry/orb/datadog/test-optimization-circleci-orb).
 
 ## Configuration
 
@@ -109,32 +84,31 @@ All settings are environment variables. Boolean values accept `true`, `false`, `
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DD_API_KEY` | none | Your Datadog API key. Required. |
+| `DD_API_KEY` | none | Your Datadog API key. Required to report results. |
 | `DD_SITE` | `datadoghq.com` | Your Datadog site. |
-| `DD_SERVICE` | repository name | The service your tests belong to. |
+| `DD_SERVICE` | repository name, or the test module when there is no repository URL | The service your tests belong to. |
 | `DD_ENV` | `none` | The environment, such as `ci` or `local`. |
-| `DD_TEST_SESSION_NAME` | CI job name and test command | A name that groups test sessions in Datadog. |
-| `DD_TAGS` | none | Custom tags for every test event, as `key:value` pairs separated by commas or spaces. Tags named `test.configuration.<name>` also become part of the test configuration, like the OS and Rust version. |
-| `DD_CIVISIBILITY_ENABLED` | `true` | Set to `false` to run tests without Datadog. |
+| `DD_TEST_SESSION_NAME` | CI job name and test command, or the test command | A name that groups test sessions in Datadog. |
+| `DD_TAGS` | none | Custom tags for every test event, as `key:value` pairs separated by commas or by spaces (do not mix delimiters). Tags named `test.configuration.<name>` also add test configuration. |
+| `DD_CIVISIBILITY_ENABLED` | `true` | Set to `false` to run tests without reporting to Datadog. |
 | `DD_TRACE_DEBUG` | `false` | Print debug logs. |
 
-### Features
+### Feature settings
 
-These settings can only turn off a feature that is enabled in Datadog.
+These settings only override or turn off features enabled in Datadog.
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DD_CIVISIBILITY_FLAKY_RETRY_ENABLED` | `true` | Auto Test Retries. |
-| `DD_CIVISIBILITY_FLAKY_RETRY_COUNT` | `5` | Retries for each failed test. |
-| `DD_CIVISIBILITY_TOTAL_FLAKY_RETRY_COUNT` | `1000` | Maximum number of retried tests in one test binary. |
+| `DD_CIVISIBILITY_FLAKY_RETRY_COUNT` | `5` | Additional retries for each failed test. |
+| `DD_CIVISIBILITY_TOTAL_FLAKY_RETRY_COUNT` | `1000` | Maximum failed tests retried by Auto Test Retries in one test binary process. |
 | `DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED` | `true` | Early Flake Detection. |
 | `DD_TEST_MANAGEMENT_ENABLED` | `true` | Flaky Test Management. |
-| `DD_TEST_MANAGEMENT_ATTEMPT_TO_FIX_RETRIES` | Datadog setting | Executions of an attempt-to-fix test. |
-| `DD_INSTRUMENTATION_TELEMETRY_ENABLED` | `true` | Send telemetry about the library itself. |
+| `DD_TEST_MANAGEMENT_ATTEMPT_TO_FIX_RETRIES` | Datadog setting, or `20` | Maximum retries after the first execution of an attempt-to-fix test (positive integer; stops on first failure). |
 
 ### Git metadata
 
-Git metadata comes from your CI provider and from the local checkout. Use these variables when neither is available, such as in a container without the `.git` directory.
+Git metadata is detected from your CI provider and your local checkout. These variables override detected values, or supply them when neither is available, such as in a container without `.git`.
 
 | Variable | Description |
 | --- | --- |
@@ -151,15 +125,14 @@ Git metadata comes from your CI provider and from the local checkout. Use these 
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DD_CIVISIBILITY_AGENTLESS_URL` | derived from `DD_SITE` | Send every request to this URL instead, such as a proxy. |
-| `DD_INSTRUMENTATION_TELEMETRY_URL` | derived from `DD_SITE` | Send telemetry to this URL instead. |
-| `DD_TEST_AGENT` | the installed wrapper | Path of the `dd-test-wrapper` binary that test binaries start. Set it when you run test binaries on another machine, or after moving the wrapper. |
-| `DD_TEST_MODULE` | the Cargo package | The test module of every test. Set it to the package name when you run test binaries without Cargo or nextest. |
-| `DD_TEST_READ_CACHE_DIR` | your user cache directory | Where test binaries of the same run share Datadog responses and git metadata. |
+| `DD_INSTRUMENTATION_TELEMETRY_ENABLED` | `true` | Send telemetry about the library itself, independent of the Test Optimization settings of your repository. |
+| `DD_CIVISIBILITY_AGENTLESS_URL` | derived from `DD_SITE` | Base URL for Datadog requests, such as a proxy. |
+| `DD_INSTRUMENTATION_TELEMETRY_URL` | `DD_CIVISIBILITY_AGENTLESS_URL`, or derived from `DD_SITE` | Override the telemetry URL. |
+| `DD_TEST_AGENT` | the installed wrapper | Path of the `dd-test-wrapper` binary that test binaries start. Set it when you run test binaries on another machine, or after moving the binary. |
+| `DD_TEST_MODULE` | the Cargo package name | The test module of every test. Set it when you run test binaries without Cargo or nextest. |
+| `DD_TEST_READ_CACHE_DIR` | your user cache directory | Absolute directory path where test binaries of a run share Datadog responses and git metadata. |
 
 ## What is supported
-
-With `cargo test`, each test binary is reported as a test session. With `cargo nextest run`, the whole run is reported as one test session:
 
 | Datadog | Rust | Example |
 | --- | --- | --- |
@@ -169,44 +142,32 @@ With `cargo test`, each test binary is reported as a test session. With `cargo n
 | Test | function name | `test_original_capacity_to_repr` |
 
 - Tests marked `#[ignore]` are reported as skipped, with their reason when you give one.
-- When you filter tests, such as with `cargo test my_test`, test binaries without a matching test are not reported.
-- The wrapper works together with `RUSTC_WRAPPER` tools such as sccache. sccache still caches your dependencies, but not your workspace crates.
+- When you filter tests, test binaries without a matching test are not reported.
+- The wrapper works with `RUSTC_WRAPPER` tools such as sccache. Dependencies stay cached, but workspace crates are not.
 - Retries run in the same process, right after the failed execution. A retried test shares process state, such as statics, with its earlier executions.
-- libtest times all executions of a test together. With the unstable `--ensure-time` option, each test runs once, without Auto Test Retries, Early Flake Detection or Attempt to Fix, so the time limit applies to a single execution. With `--report-time` alone, retries still run and the reported time covers all executions.
 
 ### cargo nextest
 
-nextest runs each test in its own process. A `cargo nextest run` is reported as one test session, with one test module per package and one test suite per suite name.
-
-- The agent started by one test process of the run, not necessarily the first, sends the suite, module and session results after nextest exits, usually within a second. CI systems that stop leftover processes as soon as the command ends, such as some container executors, can drop them.
-- With `--retries`, suites, modules and the session take the result of the last attempt. When nextest sets its attempt variables, the first execution of the scheduled test in each attempt after the first is reported as a retry with the `external` reason, and retries that Datadog runs inside an attempt keep their own reason. `test.final_status` is reported on the last execution of an attempt that passes, or of the last attempt nextest allows.
-- The final status is predicted from the attempt number. When nextest stops retrying early, such as with fail-fast, a timeout or a cancelled run, or retries a test because another test of the same process failed, a test can report no final status or more than one.
-- `DD_CIVISIBILITY_TOTAL_FLAKY_RETRY_COUNT` limits the retries of each test, not of the whole run.
-- Early Flake Detection does not detect runs with too many new tests.
-- nextest versions that do not set `NEXTEST_BINARY_ID` or `NEXTEST_WORKSPACE_ROOT` report each test as its own test session, and so does a machine where the harness cannot read the command of the parent process.
-- When the parent of the test process is not nextest, such as a wrapper script that does not `exec` the test binary, each attempt is reported as a first execution.
-
-With `DD_TRACE_DEBUG=true`, the run writes its debug log to `<read cache dir>/nextest/<run id>.log`.
+- A `cargo nextest run` is reported as one test session, with one module per package and one suite per suite name.
+- With `--retries`, retried attempts are reported as retries with one final status. Suites, modules, and the session use each test's last attempt. Stopping early, such as with fail-fast, a timeout, or a cancelled run, can omit the final status of a retried test.
+- `DD_CIVISIBILITY_TOTAL_FLAKY_RETRY_COUNT` applies to each test process, not to the whole run.
+- Early Flake Detection does not enforce the run-wide new-test threshold.
+- CI executors that terminate background processes right after the test command exits can drop session and suite results.
 
 ### Limitations
 
-- Test Impact Analysis and code coverage are not supported yet.
-- Only Cargo is supported. Bazel is not.
-- These tests run normally, but are not reported to Datadog:
-  - doctests;
-  - tests that use a custom harness (`harness = false` or `#![test_runner]`);
-  - test builds with `panic = "abort"`.
+- Test Impact Analysis and code coverage are not supported.
+- Only Cargo-built tests are supported (Bazel is not).
+- Windows is not supported.
+- Doctests, tests with a custom harness (`harness = false` or `#![test_runner]`), and test builds with `panic = "abort"` run normally, but are not reported.
 - Results can be lost if the test process is killed with `SIGKILL`, or if Ctrl-C reaches the whole process group.
-- Test binaries run without Cargo or nextest, such as a binary copied to another machine, report the crate name as the test module, not the package name. Their tests then look new to Early Flake Detection, and Test Management settings do not apply to them. Set `DD_TEST_MODULE` to the package name to fix this.
-- Windows is not supported yet.
+- Test binaries run without Cargo or nextest report the crate name as the test module. Set `DD_TEST_MODULE` to the package name so Early Flake Detection and Flaky Test Management match your tests.
 
 ## Troubleshooting
 
-If your tests do not appear in Datadog:
-
-1. Check that `RUSTC_WORKSPACE_WRAPPER` points to `dd-test-wrapper`, and that `DD_API_KEY` and `DD_SITE` are set where the tests run.
-2. Run with `DD_TRACE_DEBUG=true` to see what the library does, including requests to Datadog, how long they took, and their errors. Each debug line starts with the time and the process ID.
-3. Warnings starting with `[dd-test warn]` explain why results were not sent, for example `tests are not reported to Datadog: DD_API_KEY is not set`.
+1. Check that `RUSTC_WORKSPACE_WRAPPER` points to `dd-test-wrapper`, that `DD_API_KEY` is set where the tests run, and that `DD_SITE` matches your Datadog site if you do not use `datadoghq.com`.
+2. Run with `DD_TRACE_DEBUG=true` to print debug logs, including requests to Datadog, their timings, and their errors.
+3. Look for warnings starting with `[dd-test warn]`. They explain why results were not sent, for example `tests are not reported to Datadog: DD_API_KEY is not set`.
 
 ## Contributing
 
