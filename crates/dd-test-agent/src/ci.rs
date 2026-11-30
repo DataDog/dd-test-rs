@@ -793,6 +793,8 @@ const HEAD_LIMIT: u64 = 256;
 #[cfg(unix)]
 const CONFIG_LIMIT: u64 = 64 * 1024;
 #[cfg(unix)]
+const INCLUDE_LIMIT: usize = 4;
+#[cfg(unix)]
 const PACKED_REFS_LIMIT: u64 = 1024 * 1024;
 
 /// The `rev-parse` tuple of an ordinary checkout, next to a fingerprint of the git
@@ -849,58 +851,62 @@ fn native_head(dir: &Path, env: &dyn Env) -> Option<NativeHead> {
     if !git_metadata.file_type().is_dir() || git_metadata.uid() != uid {
         return None;
     }
-    if ["commondir", "shallow"]
-        .iter()
-        .any(|entry| git_dir.join(entry).symlink_metadata().is_ok())
-        || !is_file(&git_dir.join("HEAD"))
-    {
+    if git_dir.join("commondir").symlink_metadata().is_ok() || !is_file(&git_dir.join("HEAD")) {
         return None;
     }
+    let shallow = match git_dir.join("shallow").symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => Some(metadata),
+        Ok(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
     let directories = ["objects", "refs"].map(|entry| directory(&git_dir.join(entry)));
     let [Some(objects), Some(refs)] = directories else {
         return None;
     };
     let (config, config_metadata) = read_text(&git_dir.join("config"), CONFIG_LIMIT).ok()?;
-    if !config_supported(&config) {
-        return None;
-    }
+    let includes = config_includes(&config, true)?
+        .iter()
+        .map(|path| include_fingerprint(path, &git_dir, env))
+        .collect::<Option<Vec<Value>>>()?;
     let (head, head_metadata) = read_text(&git_dir.join("HEAD"), HEAD_LIMIT).ok()?;
-    let branch = head
-        .strip_suffix('\n')
-        .unwrap_or(&head)
-        .strip_prefix("ref: refs/heads/")?;
-    if !valid_branch(branch) {
-        return None;
-    }
-    let reference = git_dir.join("refs/heads").join(branch);
-    if !is_file(&reference) {
-        return None;
-    }
-    let (sha, _) = read_text(&reference, HEAD_LIMIT).ok()?;
-    let sha = sha.strip_suffix('\n').unwrap_or(&sha);
-    if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    let mut ambiguous = [
-        format!("refs/{branch}"),
-        format!("refs/tags/{branch}"),
-        format!("refs/remotes/{branch}"),
-        format!("refs/remotes/{branch}/HEAD"),
-        branch.to_string(),
-    ]
-    .to_vec();
+    let head = head.strip_suffix('\n').unwrap_or(&head);
     // The literal `HEAD` argument of `--abbrev-ref` is ambiguous under the same rules,
     // except for `.git/HEAD` itself, which is the reference being resolved.
-    ambiguous.extend(
-        [
-            "refs/HEAD",
-            "refs/tags/HEAD",
-            "refs/heads/HEAD",
-            "refs/remotes/HEAD",
-            "refs/remotes/HEAD/HEAD",
-        ]
-        .map(String::from),
-    );
+    let mut ambiguous = [
+        "refs/HEAD",
+        "refs/tags/HEAD",
+        "refs/heads/HEAD",
+        "refs/remotes/HEAD",
+        "refs/remotes/HEAD/HEAD",
+    ]
+    .map(String::from)
+    .to_vec();
+    // A detached head reads the commit it names, which `--abbrev-ref` reports as `HEAD`.
+    let (sha, branch) = match head.strip_prefix("ref: refs/heads/") {
+        Some(branch) if valid_branch(branch) => {
+            let reference = git_dir.join("refs/heads").join(branch);
+            if !is_file(&reference) {
+                return None;
+            }
+            let (sha, _) = read_text(&reference, HEAD_LIMIT).ok()?;
+            let sha = sha.strip_suffix('\n').unwrap_or(&sha);
+            if !object_id(sha) {
+                return None;
+            }
+            ambiguous.extend([
+                format!("refs/{branch}"),
+                format!("refs/tags/{branch}"),
+                format!("refs/remotes/{branch}"),
+                format!("refs/remotes/{branch}/HEAD"),
+                branch.to_string(),
+            ]);
+            (sha.to_string(), branch.to_string())
+        }
+        Some(_) => return None,
+        None if object_id(head) => (head.to_string(), "HEAD".to_string()),
+        None => return None,
+    };
     if ambiguous
         .iter()
         .any(|path| git_dir.join(path).symlink_metadata().is_ok())
@@ -915,17 +921,62 @@ fn native_head(dir: &Path, env: &dyn Env) -> Option<NativeHead> {
     if packed_collision(&packed, &ambiguous)? {
         return None;
     }
+    let mut files = vec![
+        fingerprint(&head_metadata),
+        fingerprint(&config_metadata),
+        shallow.as_ref().map_or(Value::Null, fingerprint),
+        packed_metadata.as_ref().map_or(Value::Null, fingerprint),
+        fingerprint(&objects),
+        fingerprint(&refs),
+    ];
+    files.extend(includes);
     Some(NativeHead {
         root: root_text.to_string(),
-        sha: sha.to_string(),
-        branch: branch.to_string(),
-        files: json!([
-            fingerprint(&head_metadata),
-            fingerprint(&config_metadata),
-            packed_metadata.as_ref().map_or(Value::Null, fingerprint),
-            fingerprint(&objects),
-            fingerprint(&refs),
-        ]),
+        sha,
+        branch,
+        files: json!(files),
+    })
+}
+
+/// A full object id, in the lowercase hexadecimal git writes it.
+#[cfg(unix)]
+fn object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The fingerprint of an include file `.git/config` names, or of its absence.
+#[cfg(unix)]
+fn include_fingerprint(value: &str, git_dir: &Path, env: &dyn Env) -> Option<Value> {
+    let path = include_path(value, git_dir, env)?;
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => {
+            let (text, metadata) = read_text(&path, CONFIG_LIMIT).ok()?;
+            config_supported(&text).then(|| fingerprint(&metadata))
+        }
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Value::Null),
+        Err(_) => None,
+    }
+}
+
+/// The file `include.path` names: absolute, `~/` against `HOME`, otherwise relative
+/// to the config that names it. Forms git expands itself are not read.
+#[cfg(unix)]
+fn include_path(value: &str, git_dir: &Path, env: &dyn Env) -> Option<std::path::PathBuf> {
+    if value.is_empty() || value.contains(['"', '\\', '%']) || value.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(rest) = value.strip_prefix("~/") {
+        return Some(Path::new(&env.get("HOME")?).join(rest));
+    }
+    if value.starts_with('~') {
+        return None;
+    }
+    let path = Path::new(value);
+    Some(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        git_dir.join(path)
     })
 }
 
@@ -976,48 +1027,85 @@ fn directory(path: &Path) -> Option<std::fs::Metadata> {
 
 #[cfg(unix)]
 fn config_supported(config: &str) -> bool {
+    config_includes(config, false).is_some()
+}
+
+/// The include files a config names, when it may name them. The condition of an
+/// `includeIf` is not evaluated: its target is read either way, so a target git does
+/// not read still misses the cache when it changes.
+#[cfg(unix)]
+fn config_includes(config: &str, allow: bool) -> Option<Vec<String>> {
     let mut section = String::new();
+    let mut conditional = false;
+    let mut paths = Vec::new();
     for line in config.lines() {
-        let line = line.trim().to_ascii_lowercase();
+        let line = line.trim();
         if line.is_empty() {
             continue;
         }
         if line.ends_with('\\') {
-            return false;
+            return None;
         }
         if let Some(header) = line.strip_prefix('[') {
-            let Some((name, rest)) = header.split_once(']') else {
-                return false;
-            };
+            let (name, rest) = header.split_once(']')?;
             if !rest.trim().is_empty() {
-                return false;
+                return None;
             }
-            section = name.split_whitespace().next().unwrap_or_default().to_string();
-            if matches!(section.as_str(), "include" | "includeif") {
-                return false;
+            let name = name.trim().to_ascii_lowercase();
+            let (name, condition) = match name.split_once(char::is_whitespace) {
+                Some((name, condition)) => (name, Some(condition.trim())),
+                None => (name.as_str(), None),
+            };
+            section = name.to_string();
+            conditional = match (name, condition) {
+                ("include", None) => true,
+                ("includeif", Some(condition)) => {
+                    let condition = match condition.strip_prefix('"') {
+                        Some(rest) => rest.strip_suffix('"')?,
+                        None => condition,
+                    };
+                    !condition.contains('\\')
+                        && (condition.starts_with("gitdir:") || condition.starts_with("gitdir/i:"))
+                }
+                _ => false,
+            };
+            if !allow && matches!(name, "include" | "includeif") {
+                return None;
             }
             continue;
         }
         if section.is_empty() {
-            return false;
+            return None;
         }
         let (key, value) = match line.split_once('=') {
             Some((key, value)) => (key.trim(), Some(value.trim())),
-            None => (line.as_str(), None),
+            None => (line, None),
         };
+        let key = key.to_ascii_lowercase();
+        if matches!(section.as_str(), "include" | "includeif") {
+            if key != "path" || !conditional {
+                return None;
+            }
+            paths.push(value?.to_string());
+            if paths.len() > INCLUDE_LIMIT {
+                return None;
+            }
+            continue;
+        }
+        let value = value.map(str::to_ascii_lowercase);
         if section == "extensions" && key != "objectformat" {
-            return false;
+            return None;
         }
         if section == "core" {
-            match key {
-                "worktree" | "warnambiguousrefs" => return false,
-                "bare" if value != Some("false") => return false,
-                "repositoryformatversion" if !matches!(value, Some("0" | "1")) => return false,
+            match key.as_str() {
+                "worktree" | "warnambiguousrefs" => return None,
+                "bare" if value.as_deref() != Some("false") => return None,
+                "repositoryformatversion" if !matches!(value.as_deref(), Some("0" | "1")) => return None,
                 _ => {}
             }
         }
     }
-    true
+    Some(paths)
 }
 
 /// Refs that make `--abbrev-ref` shorten the branch name or omit the `HEAD` line.
@@ -1039,11 +1127,7 @@ fn packed_collision(packed: &str, ambiguous: &[String]) -> Option<bool> {
             return None;
         }
         let (sha, name) = line.split_once(' ')?;
-        if !matches!(sha.len(), 40 | 64)
-            || !sha.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-            || name.is_empty()
-            || name.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
+        if !object_id(sha) || name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return None;
         }
         collision |= ambiguous.iter().any(|path| path == name);
@@ -1471,6 +1555,152 @@ mod tests {
             std::fs::write(path, existing).unwrap();
         }
 
+        /// A local origin with `commits` commits on `main`, fetched over `file://`.
+        fn upstream(name: &str, commits: usize) -> std::path::PathBuf {
+            let dir = repo(name);
+            for _ in 0..commits {
+                commit_all(&dir);
+            }
+            git_in(&dir, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+            dir
+        }
+
+        fn file_url(dir: &Path) -> String {
+            format!("file://{}", dir.display())
+        }
+
+        /// An empty checkout with the `file://` origin a CI provider configures.
+        fn checkout(name: &str, origin: &Path) -> std::path::PathBuf {
+            let dir = temp(name);
+            git_in(&dir, &["init", "-q"]);
+            git_in(&dir, &["remote", "add", "origin", &file_url(origin)]);
+            dir
+        }
+
+        /// The credential includes `actions/checkout` v6+ writes for the host and for
+        /// the Docker container paths, of which only the host file exists.
+        fn github_includes(dir: &Path) -> std::path::PathBuf {
+            let repo = dir.canonicalize().unwrap();
+            let auth = temp("ci-github-auth").join("git-credentials.config");
+            std::fs::write(
+                &auth,
+                "[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic dXNlcg==\n",
+            )
+            .unwrap();
+            let container = temp("ci-github-container").join("git-credentials.config");
+            let auth_text = auth.to_str().unwrap().to_string();
+            let container_text = container.to_str().unwrap().to_string();
+            for (key, path) in [
+                (format!("includeIf.gitdir:{}/.git.path", repo.display()), &auth_text),
+                (
+                    format!("includeIf.gitdir:{}/.git/worktrees/*.path", repo.display()),
+                    &auth_text,
+                ),
+                (
+                    "includeIf.gitdir:/github/workspace/.git.path".to_string(),
+                    &container_text,
+                ),
+                (
+                    "includeIf.gitdir:/github/workspace/.git/worktrees/*.path".to_string(),
+                    &container_text,
+                ),
+            ] {
+                git_in(dir, &["config", "--local", key.as_str(), path.as_str()]);
+            }
+            assert_eq!(
+                git(dir, &["config", "--get", "http.https://github.com/.extraheader"]).as_deref(),
+                Some("AUTHORIZATION: basic dXNlcg=="),
+                "the host include is active"
+            );
+            auth
+        }
+
+        /// The shallow attached checkout `actions/checkout` leaves for a push.
+        fn github_push(name: &str, origin: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+            let sha = rev_parse(origin).unwrap().1;
+            let dir = checkout(name, origin);
+            let auth = github_includes(&dir);
+            let refspec = format!("+{sha}:refs/remotes/origin/main");
+            git_in(
+                &dir,
+                &[
+                    "-c",
+                    "protocol.version=2",
+                    "fetch",
+                    "--no-tags",
+                    "--prune",
+                    "--no-recurse-submodules",
+                    "--depth=1",
+                    "origin",
+                    &refspec,
+                ],
+            );
+            git_in(
+                &dir,
+                &[
+                    "checkout",
+                    "--progress",
+                    "--force",
+                    "-B",
+                    "main",
+                    "refs/remotes/origin/main",
+                ],
+            );
+            (dir, auth)
+        }
+
+        /// The `git init --template` and detached fetch of a GitLab runner job.
+        fn gitlab_checkout(name: &str, origin: &Path) -> std::path::PathBuf {
+            let sha = rev_parse(origin).unwrap().1;
+            let external = temp("ci-gitlab-external").join(".gitlab-runner.ext.conf");
+            std::fs::write(
+                &external,
+                "[http]\n\textraHeader = X-Gitaly-Correlation-ID: 1\n[transfer]\n\tbundleURI = true\n\
+                 [url \"https://gitlab-ci-token:abc@gitlab.example.invalid/group/repo.git\"]\n\t\
+                 insteadOf = https://gitlab.example.invalid/group/repo.git\n",
+            )
+            .unwrap();
+            let template = temp("ci-gitlab-template");
+            std::fs::write(
+                template.join("config"),
+                format!(
+                    "[init]\n\tdefaultBranch = none\n[fetch]\n\trecurseSubmodules = false\n\
+                     [credential]\n\tinteractive = never\n[gc]\n\tautoDetach = false\n\
+                     [include]\n\tpath = {}\n",
+                    external.display()
+                ),
+            )
+            .unwrap();
+            let dir = temp(name);
+            git_in(&dir, &["init", "-q", "--template", template.to_str().unwrap()]);
+            git_in(&dir, &["remote", "add", "origin", &file_url(origin)]);
+            let pipeline = format!("+{sha}:refs/pipelines/42");
+            git_in(
+                &dir,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-recurse-submodules",
+                    "--depth=1",
+                    "--prune",
+                    "origin",
+                    &pipeline,
+                    "+refs/heads/main:refs/remotes/origin/main",
+                ],
+            );
+            git_in(&dir, &["-c", "submodule.recurse=false", "checkout", "-f", "-q", &sha]);
+            let _ = std::fs::remove_dir_all(&template);
+            dir
+        }
+
+        /// Removes a repository and the directory an included config was written to.
+        fn remove(dir: &Path, include: &Path) {
+            let _ = std::fs::remove_dir_all(dir);
+            if let Some(parent) = include.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+
         /// Compares the native head with git, and the cached tags with the plain ones.
         fn check_parity(dir: &Path, env: &MapEnv, supported: bool) {
             let native = native_head(dir, env).map(|head| (head.root, head.sha, head.branch));
@@ -1558,10 +1788,46 @@ mod tests {
         }
 
         #[test]
-        fn skips_a_detached_head() {
+        fn reads_a_detached_head() {
             let dir = repo("native-detached");
             commit_all(&dir);
             git_in(&dir, &["checkout", "-q", "--detach"]);
+            let env = MapEnv(Tags::new());
+            assert_eq!(native_head(&dir, &env).unwrap().branch, "HEAD");
+            check_parity(&dir, &env, true);
+            assert!(
+                !local_git_tags(&dir, None, &env).contains_key("git.branch"),
+                "a detached head reports no branch"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_malformed_detached_head() {
+            let dir = repo("native-detached-malformed");
+            commit_all(&dir);
+            git_in(&dir, &["checkout", "-q", "--detach"]);
+            let sha = rev_parse(&dir).unwrap().1;
+            for head in [
+                sha[1..].to_string(),
+                sha.to_uppercase(),
+                format!("{sha} "),
+                format!("{sha}\n\n"),
+            ] {
+                std::fs::write(dir.join(".git/HEAD"), &head).unwrap();
+                check_parity(&dir, &MapEnv(Tags::new()), false);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_a_detached_head_that_collides_with_head_references() {
+            let dir = repo("native-detached-collision");
+            commit_all(&dir);
+            git_in(&dir, &["checkout", "-q", "--detach"]);
+            let sha = rev_parse(&dir).unwrap().1;
+            git_in(&dir, &["update-ref", "refs/tags/HEAD", sha.as_str()]);
+            assert_eq!(rev_parse(&dir), None, "git no longer reports a single name");
             check_parity(&dir, &MapEnv(Tags::new()), false);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -1590,7 +1856,7 @@ mod tests {
         }
 
         #[test]
-        fn skips_a_shallow_clone() {
+        fn reads_a_shallow_clone() {
             let origin = repo("native-shallow-origin");
             commit_all(&origin);
             let dir = temp("native-shallow");
@@ -1600,8 +1866,211 @@ mod tests {
                 &["clone", "-q", "--depth", "1", &url, dir.to_str().unwrap()],
             );
             assert!(dir.join(".git/shallow").exists());
+            let env = MapEnv(Tags::new());
+            assert_eq!(native_head(&dir, &env).unwrap().branch, "main");
+            check_parity(&dir, &env, true);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&origin);
+        }
+
+        #[test]
+        fn misses_when_the_shallow_file_changes() {
+            let origin = upstream("native-shallow-change-origin", 3);
+            let dir = temp("native-shallow-change");
+            let url = file_url(&origin);
+            git_in(
+                &std::env::temp_dir(),
+                &["clone", "-q", "--depth", "1", &url, dir.to_str().unwrap()],
+            );
+            let env = MapEnv(Tags::new());
+            let before = native_head(&dir, &env).unwrap();
+            let shallow = std::fs::read(dir.join(".git/shallow")).unwrap();
+            append(&dir.join(".git/shallow"), &format!("{}\n", "0".repeat(40)));
+            let touched = native_head(&dir, &env).unwrap();
+            assert_eq!(
+                (&before.root, &before.sha, &before.branch),
+                (&touched.root, &touched.sha, &touched.branch)
+            );
+            assert_ne!(
+                before.files, touched.files,
+                "the shallow file identity alone misses the key"
+            );
+            std::fs::write(dir.join(".git/shallow"), &shallow).unwrap();
+
+            let cache = cache(&dir);
+            let first = local_git_tags(&dir, Some(&cache), &env);
+            assert_eq!(first, local_git_tags(&dir, None, &env));
+            assert_eq!(cache_files(&dir).len(), 2, "the native key and the shared details");
+
+            git_in(&dir, &["fetch", "-q", "--deepen=1", "origin"]);
+            assert!(
+                dir.join(".git/shallow").is_file(),
+                "a deepened shallow clone keeps a boundary"
+            );
+            let second = local_git_tags(&dir, Some(&cache), &env);
+            assert_eq!(
+                cache_files(&dir).len(),
+                3,
+                "a changed shallow file misses the native key"
+            );
+            assert_eq!(second, first, "the same commit reads the same tags");
+            assert_eq!(second, without_native(&dir, &cache));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&origin);
+        }
+
+        #[test]
+        fn reads_an_included_config() {
+            let dir = repo("native-include");
+            commit_all(&dir);
+            let extra = dir.join(".git/extra.config");
+            std::fs::write(&extra, "[core]\n\tabbrev = 12\n").unwrap();
+            append(&dir.join(".git/config"), "[include]\n\tpath = extra.config\n");
+            check_parity(&dir, &MapEnv(Tags::new()), true);
+
+            let home = temp("native-include-home");
+            std::fs::write(home.join("extra.config"), "[core]\n\tabbrev = 12\n").unwrap();
+            let home_text = home.to_str().unwrap().to_string();
+            let env = MapEnv(Tags::from([("HOME".to_string(), home_text)]));
+            let tilde = repo("native-include-tilde");
+            commit_all(&tilde);
+            append(
+                &tilde.join(".git/config"),
+                "[includeIf \"gitdir:/elsewhere/**\"]\n\tpath = ~/extra.config\n",
+            );
+            check_parity(&tilde, &env, true);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&tilde);
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        #[test]
+        fn skips_a_nested_include() {
+            let dir = repo("native-include-nested");
+            commit_all(&dir);
+            std::fs::write(dir.join(".git/extra.config"), "[include]\n\tpath = deeper.config\n").unwrap();
+            append(&dir.join(".git/config"), "[include]\n\tpath = extra.config\n");
             check_parity(&dir, &MapEnv(Tags::new()), false);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn skips_an_include_if_that_is_not_a_gitdir() {
+            for (name, condition) in [
+                ("native-include-onbranch", "onbranch:main"),
+                (
+                    "native-include-hasconfig",
+                    "hasconfig:remote.*.url:https://example.com/**",
+                ),
+            ] {
+                let dir = repo(name);
+                commit_all(&dir);
+                std::fs::write(dir.join(".git/extra.config"), "[core]\n\tabbrev = 12\n").unwrap();
+                append(
+                    &dir.join(".git/config"),
+                    &format!("[includeIf \"{condition}\"]\n\tpath = extra.config\n"),
+                );
+                check_parity(&dir, &MapEnv(Tags::new()), false);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        #[test]
+        fn reads_a_github_pull_request_checkout() {
+            let origin = upstream("ci-github-pr-origin", 1);
+            git_in(&origin, &["checkout", "-q", "-b", "topic"]);
+            commit_all(&origin);
+            git_in(&origin, &["checkout", "-q", "main"]);
+            commit_all(&origin);
+            git_in(&origin, &["merge", "-q", "--no-ff", "-m", "merge", "topic"]);
+            let sha = rev_parse(&origin).unwrap().1;
+            git_in(&origin, &["update-ref", "refs/pull/7/merge", sha.as_str()]);
+
+            let dir = checkout("ci-github-pr", &origin);
+            let auth = github_includes(&dir);
+            let refspec = format!("+{sha}:refs/remotes/pull/7/merge");
+            git_in(
+                &dir,
+                &[
+                    "-c",
+                    "protocol.version=2",
+                    "fetch",
+                    "--no-tags",
+                    "--prune",
+                    "--no-recurse-submodules",
+                    "--depth=1",
+                    "origin",
+                    &refspec,
+                ],
+            );
+            git_in(
+                &dir,
+                &["checkout", "--progress", "--force", "refs/remotes/pull/7/merge"],
+            );
+            assert!(dir.join(".git/shallow").is_file());
+            let env = MapEnv(Tags::new());
+            assert_eq!(native_head(&dir, &env).unwrap().branch, "HEAD");
+            check_parity(&dir, &env, true);
+            assert!(!local_git_tags(&dir, None, &env).contains_key("git.branch"));
+            remove(&dir, &auth);
+            let _ = std::fs::remove_dir_all(&origin);
+        }
+
+        #[test]
+        fn reads_a_github_push_checkout() {
+            let origin = upstream("ci-github-push-origin", 2);
+            let (dir, auth) = github_push("ci-github-push", &origin);
+            assert!(dir.join(".git/shallow").is_file());
+            let env = MapEnv(Tags::new());
+            assert_eq!(native_head(&dir, &env).unwrap().branch, "main");
+            check_parity(&dir, &env, true);
+            assert_eq!(local_git_tags(&dir, None, &env)["git.branch"], "main");
+            remove(&dir, &auth);
+            let _ = std::fs::remove_dir_all(&origin);
+        }
+
+        #[test]
+        fn reads_a_gitlab_runner_checkout() {
+            let origin = upstream("ci-gitlab-origin", 2);
+            let dir = gitlab_checkout("ci-gitlab", &origin);
+            assert!(dir.join(".git/shallow").is_file());
+            assert_eq!(
+                git(&dir, &["config", "--get", "http.extraheader"]).as_deref(),
+                Some("X-Gitaly-Correlation-ID: 1"),
+                "the runner include is active"
+            );
+            let env = MapEnv(Tags::new());
+            assert_eq!(native_head(&dir, &env).unwrap().branch, "HEAD");
+            check_parity(&dir, &env, true);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&origin);
+        }
+
+        #[test]
+        fn misses_when_an_included_file_changes() {
+            let origin = upstream("ci-include-change-origin", 2);
+            let (dir, auth) = github_push("ci-include-change", &origin);
+            let env = MapEnv(Tags::new());
+            let cache = cache(&dir);
+            let first = local_git_tags(&dir, Some(&cache), &env);
+            assert_eq!(first, local_git_tags(&dir, None, &env));
+            assert_eq!(cache_files(&dir).len(), 2, "the native key and the shared details");
+
+            append(&auth, "[http]\n\textraheader = AUTHORIZATION: basic b3RoZXI=\n");
+            assert!(native_head(&dir, &env).is_some());
+            let second = local_git_tags(&dir, Some(&cache), &env);
+            assert_eq!(cache_files(&dir).len(), 3, "a changed include misses the native key");
+            assert_eq!(second, first, "the same commit reads the same tags");
+            assert_eq!(second, without_native(&dir, &cache));
+
+            std::fs::remove_file(&auth).unwrap();
+            assert!(native_head(&dir, &env).is_some());
+            assert_eq!(
+                local_git_tags(&dir, Some(&cache), &env),
+                without_native(&dir, &cache),
+                "a deleted include misses the native key"
+            );
+            remove(&dir, &auth);
             let _ = std::fs::remove_dir_all(&origin);
         }
 
@@ -1739,11 +2208,9 @@ mod tests {
                 ("native-continuation", "[core]\n\tbare = fal\\\nse\n"),
                 ("native-warn-ambiguous", "[core]\n\twarnAmbiguousRefs = false\n"),
                 ("native-worktree-key", "[core]\n\tworktree = /tmp/elsewhere\n"),
-                ("native-include", "[include]\n\tpath = /tmp/extra.config\n"),
-                (
-                    "native-include-if",
-                    "[includeIf \"gitdir:/tmp/**\"]\n\tpath = /tmp/extra.config\n",
-                ),
+                ("native-include-quoted", "[include]\n\tpath = \"extra.config\"\n"),
+                ("native-include-prefix", "[include]\n\tpath = %(prefix)/extra.config\n"),
+                ("native-include-user", "[include]\n\tpath = ~user/extra.config\n"),
             ] {
                 let dir = repo(name);
                 commit_all(&dir);
