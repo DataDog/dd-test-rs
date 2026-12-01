@@ -712,12 +712,18 @@ fn reports_and_controls_the_fixture() {
         [1, 1, 1],
         "the three test binaries share the backend responses"
     );
-    let entries = std::fs::read_dir(&run.read_cache)
+    let responses: Vec<Value> = std::fs::read_dir(&run.read_cache)
         .unwrap()
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .count();
-    assert_eq!(entries, 4, "three backend responses and the local git tags");
+        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|entry| serde_json::from_slice::<Value>(&entry).ok())
+        .map(|entry| entry["response"].clone())
+        .collect();
+    let details = responses.iter().filter(|r| **r != Value::Bool(true)).count();
+    assert_eq!(details, 4, "three backend responses and the local git tags: {details}");
+    let markers = responses.len() - details;
+    assert!(markers <= 1, "at most one native git key marker, not {markers}");
 
     assert!(!recorded.session_names.is_empty());
     assert!(recorded
