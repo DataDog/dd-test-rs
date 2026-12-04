@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
@@ -73,12 +73,12 @@ impl std::fmt::Display for RequestError {
 
 pub struct Transport {
     runtime: Runtime,
-    client: Arc<HttpClient>,
+    client: HttpClient,
     api_key: String,
     site: String,
     intake_url: Option<String>,
     timeout: Duration,
-    unreachable: Arc<Unreachable>,
+    unreachable: Unreachable,
 }
 
 /// The hosts that did not answer. A timeout is shared through the read cache
@@ -86,10 +86,8 @@ pub struct Transport {
 /// opened either, so they do not wait for the same timeout. A slow host is only
 /// skipped by the agent that waited for it. Shared markers describe the direct
 /// route, so an agent that reaches the host through a proxy ignores them.
-/// `hosts` is always locked before `answered`.
 struct Unreachable {
     hosts: Mutex<HashSet<String>>,
-    answered: Mutex<HashSet<String>>,
     warned: Mutex<HashSet<String>>,
     cache: Option<ReadCache>,
     proxied: fn(&str) -> bool,
@@ -111,31 +109,17 @@ impl Unreachable {
         shared
     }
 
-    fn mark(&self, host: &str, error: &HttpClientError, url: &str) {
-        self.mark_host(host, error, url, false);
-    }
-
-    /// A warm-up request only marks the host when a TCP connection to it
-    /// cannot be opened either and it has not answered a real request, since
-    /// a host that only stalls the warm-up may still accept uploads.
-    fn warm_up_timed_out(&self, host: &str, url: &str) {
-        self.mark_host(host, &HttpClientError::TimedOut, url, true);
-    }
-
     /// Holds the lock until the marker is shared, so concurrent requests to
     /// the host wait for the probe instead of releasing cache waiters early.
-    fn mark_host(&self, host: &str, error: &HttpClientError, url: &str, warm_up: bool) {
+    fn mark(&self, host: &str, error: &HttpClientError, url: &str) {
         let mut hosts = lock(&self.hosts);
-        if hosts.contains(host) || (warm_up && lock(&self.answered).contains(host)) {
+        if hosts.contains(host) {
             return;
         }
         let disconnected = matches!(error, HttpClientError::TimedOut)
-            && (warm_up || self.cache.is_some())
+            && self.cache.is_some()
             && !(self.proxied)(host)
             && !(self.connects)(host);
-        if warm_up && !disconnected {
-            return;
-        }
         hosts.insert(host.to_string());
         warn!("{url}: {error}. {host} is unreachable, no further requests are sent to it");
         if let (true, Some(cache)) = (disconnected, &self.cache) {
@@ -146,14 +130,16 @@ impl Unreachable {
     /// An answer shows the host is reachable, so a timeout of a request that
     /// was in flight meanwhile no longer stops requests to it, in this agent
     /// or in the others. An answer through a proxy says nothing about the
-    /// direct route, so it keeps the shared marker.
+    /// direct route, so it keeps the shared marker. Holds the lock until the
+    /// marker is cleared, so a timeout that is marked meanwhile is not left
+    /// behind in this agent only.
     fn answered(&self, host: &str) {
         let mut hosts = lock(&self.hosts);
-        lock(&self.answered).insert(host.to_string());
         hosts.remove(host);
         if let Some(cache) = self.cache.as_ref().filter(|_| !(self.proxied)(host)) {
             cache.mark_reachable(host);
         }
+        drop(hosts);
     }
 }
 
@@ -237,19 +223,18 @@ impl Transport {
             .map_err(|e| format!("creating the HTTP client: {e}"))?;
         Ok(Transport {
             runtime,
-            client: Arc::new(client),
+            client,
             api_key: config.api_key.clone(),
             site: config.site.clone(),
             intake_url: config.intake_url.clone(),
             timeout: TIMEOUT,
-            unreachable: Arc::new(Unreachable {
+            unreachable: Unreachable {
                 hosts: Mutex::new(HashSet::new()),
-                answered: Mutex::new(HashSet::new()),
                 warned: Mutex::new(HashSet::new()),
                 cache,
                 proxied,
                 connects: connects_directly,
-            }),
+            },
         })
     }
 
@@ -272,30 +257,6 @@ impl Transport {
         self.intake_url
             .clone()
             .unwrap_or_else(|| format!("https://{}.{}", intake.subdomain(), self.site))
-    }
-
-    /// Opens the connection to the host serving `intake` in the background, so
-    /// the first request to it does not wait for TCP and TLS setup. A timeout
-    /// marks the host unreachable unless it answered a request meanwhile.
-    pub fn warm_up(&self, intake: Intake) {
-        let host = self.host(intake);
-        if self.is_host_unreachable(&host) {
-            return;
-        }
-        let client = Arc::clone(&self.client);
-        let unreachable = Arc::clone(&self.unreachable);
-        let url = format!("{host}/");
-        let request = HttpRequest::new(HttpMethod::Head, url.clone())
-            .with_headers([("dd-api-key".to_string(), self.api_key.clone())])
-            .with_timeout(self.timeout);
-        self.runtime.spawn(async move {
-            let started = Instant::now();
-            let result = client.send(request).await;
-            debug!("opened the connection to {url} in {:?}", started.elapsed());
-            if let Err(HttpClientError::TimedOut) = result {
-                let _ = tokio::task::spawn_blocking(move || unreachable.warm_up_timed_out(&host, &url)).await;
-            }
-        });
     }
 
     /// POSTs `body`, gzip-compressed when `gzip` is set, retrying connection
@@ -395,9 +356,9 @@ fn is_network_error(error: &HttpClientError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -512,24 +473,8 @@ mod tests {
                 connection_count.fetch_add(1, Ordering::SeqCst);
                 let requests = Arc::clone(&request_count);
                 std::thread::spawn(move || {
-                    let mut reader = std::io::BufReader::new(stream);
-                    loop {
-                        let mut length = 0;
-                        loop {
-                            let mut line = String::new();
-                            if std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) == 0 {
-                                return;
-                            }
-                            if line.trim().is_empty() {
-                                break;
-                            }
-                            if let Some((name, value)) = line.split_once(':') {
-                                if name.eq_ignore_ascii_case("content-length") {
-                                    length = value.trim().parse().unwrap();
-                                }
-                            }
-                        }
-                        let _ = reader.read_exact(&mut vec![0; length]);
+                    let mut reader = BufReader::new(stream);
+                    while read_request(&mut reader) {
                         requests.fetch_add(1, Ordering::SeqCst);
                         let _ = reader
                             .get_mut()
@@ -541,17 +486,33 @@ mod tests {
         (url, connections, requests)
     }
 
+    /// Reads one request with its body, or returns false at the end of the
+    /// connection. Bytes left unread would reset the connection when the
+    /// server closes it.
+    fn read_request(reader: &mut BufReader<TcpStream>) -> bool {
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return false;
+            }
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).is_ok()
+    }
+
     #[test]
-    fn requests_reuse_the_warmed_up_connection() {
+    fn requests_reuse_the_connection() {
         let (url, connections, requests) = keep_alive_server();
         let transport = agentless(url);
-        transport.warm_up(Intake::TestCycle);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while requests.load(Ordering::SeqCst) == 0 {
-            assert!(Instant::now() < deadline, "the warm-up request arrives");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        post(&transport).unwrap();
         post(&transport).unwrap();
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         assert_eq!(connections.load(Ordering::SeqCst), 1);
@@ -589,9 +550,8 @@ mod tests {
         let cache = ReadCache::new(dir.to_path_buf(), &scope, &config, "0");
         let mut transport = Transport::new(&config, Some(cache)).unwrap();
         transport.timeout = Duration::from_millis(200);
-        let unreachable = Arc::get_mut(&mut transport.unreachable).unwrap();
-        unreachable.proxied = |_| false;
-        unreachable.connects = connects;
+        transport.unreachable.proxied = |_| false;
+        transport.unreachable.connects = connects;
         transport
     }
 
@@ -626,22 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn a_warm_up_timeout_marks_the_host_unreachable() {
-        let (url, _) = server(None);
-        let dir = cache_dir("warm-up");
-        let transport = shared(&url, &dir);
-        transport.warm_up(Intake::TestCycle);
-        let other = shared(&url, &dir);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !other.is_unreachable(Intake::TestCycle) {
-            assert!(Instant::now() < deadline, "the warm-up times out");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(transport.is_unreachable(Intake::TestCycle));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn slow_responses_are_not_shared() {
         let (url, _) = server(None);
         let dir = cache_dir("slow");
@@ -661,17 +605,6 @@ mod tests {
         assert!(other.is_unreachable(Intake::TestCycle));
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!other.is_unreachable(Intake::TestCycle));
-    }
-
-    #[test]
-    fn a_warm_up_timeout_after_an_answer_is_ignored() {
-        let (url, _) = server(None);
-        let dir = cache_dir("answered");
-        let transport = shared(&url, &dir);
-        transport.unreachable.answered(&url);
-        transport.unreachable.warm_up_timed_out(&url, &url);
-        assert!(!transport.is_unreachable(Intake::TestCycle));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -696,34 +629,8 @@ mod tests {
         let dir = cache_dir("proxied");
         assert!(post(&shared(&url, &dir)).is_err());
         let mut proxied = shared(&url, &dir);
-        Arc::get_mut(&mut proxied.unreachable).unwrap().proxied = |_| true;
+        proxied.unreachable.proxied = |_| true;
         assert!(!proxied.is_unreachable(Intake::TestCycle));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_answer_after_a_warm_up_timeout_keeps_the_host_reachable() {
-        let (url, _) = server(None);
-        let dir = cache_dir("reconcile");
-        let transport = shared(&url, &dir);
-        transport.unreachable.warm_up_timed_out(&url, &url);
-        let other = shared(&url, &dir);
-        assert!(transport.is_unreachable(Intake::TestCycle));
-        assert!(other.is_unreachable(Intake::TestCycle));
-        transport.unreachable.answered(&url);
-        assert!(!transport.is_unreachable(Intake::TestCycle));
-        assert!(!other.is_unreachable(Intake::TestCycle));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_warm_up_timeout_of_a_connecting_host_keeps_it_reachable() {
-        let (url, _) = server(None);
-        let dir = cache_dir("stalled-warm-up");
-        let transport = shared_with_probe(&url, &dir, |_| true);
-        transport.unreachable.warm_up_timed_out(&url, &url);
-        assert!(!transport.is_unreachable(Intake::TestCycle));
-        assert!(!shared(&url, &dir).is_unreachable(Intake::TestCycle));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -734,10 +641,60 @@ mod tests {
         assert!(post(&shared(&url, &dir)).is_err());
         let answering = shared(&url, &dir);
         let mut proxied = shared(&url, &dir);
-        Arc::get_mut(&mut proxied.unreachable).unwrap().proxied = |_| true;
+        proxied.unreachable.proxied = |_| true;
         proxied.unreachable.answered(&url);
         assert!(shared(&url, &dir).is_unreachable(Intake::TestCycle));
         answering.unreachable.answered(&url);
+        assert!(!shared(&url, &dir).is_unreachable(Intake::TestCycle));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stalled_server(received: Arc<AtomicBool>, go: Arc<AtomicBool>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (received, go) = (Arc::clone(&received), Arc::clone(&go));
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    if !read_request(&mut reader) {
+                        return;
+                    }
+                    received.store(true, Ordering::SeqCst);
+                    while !go.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let _ = reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                });
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn an_answer_clears_the_marker_of_a_concurrent_timeout() {
+        let (received, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let url = stalled_server(Arc::clone(&received), Arc::clone(&go));
+        let dir = cache_dir("concurrent");
+        let mut transport = shared(&url, &dir);
+        transport.timeout = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let answered = scope.spawn(|| post(&transport));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !received.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "the request arrives");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let host = transport.host(Intake::TestCycle);
+            transport.mark_unreachable(&host, &HttpClientError::TimedOut, "u");
+            assert!(transport.is_unreachable(Intake::TestCycle));
+            assert!(shared(&url, &dir).is_unreachable(Intake::TestCycle));
+            go.store(true, Ordering::SeqCst);
+            assert!(answered.join().unwrap().is_ok());
+        });
+        assert!(!transport.is_unreachable(Intake::TestCycle));
         assert!(!shared(&url, &dir).is_unreachable(Intake::TestCycle));
         let _ = std::fs::remove_dir_all(&dir);
     }
