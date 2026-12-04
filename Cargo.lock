@@ -262,6 +262,7 @@ version = "0.2.1"
 dependencies = [
  "dd-test-agent",
  "flate2",
+ "libc",
  "rmp-serde",
  "serde_json",
 ]
