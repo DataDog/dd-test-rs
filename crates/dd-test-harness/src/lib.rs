@@ -15,14 +15,19 @@ extern crate test as real;
 pub use real::*;
 
 use dd_test_core::backend::{locate_agent, AgentClient};
-use dd_test_core::engine::{self, Action, RawResult, Session, TestInfo};
+use dd_test_core::engine::{self, Action, AttemptExecution, BodyOutcome, ProcessExit, RawResult, Session, TestInfo};
 use dd_test_core::env::flag;
+use dd_test_core::ids::now_nanos;
+use dd_test_core::panic as panics;
 use dd_test_core::protocol::Hello;
+use dd_test_core::worker::{self, RetryRunner, WorkerJob, WorkerReport, WorkerTask};
 use dd_test_core::{debug, warn};
 use std::collections::HashMap;
+use std::io::Write;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 const RUSTC_VERSION: &str = match option_env!("DD_TEST_RUSTC_VERSION") {
     Some(version) => version,
@@ -44,6 +49,9 @@ const FINISH_AFTER_RUN: bool = cfg!(any(dd_test_exit_callback, dd_test_env_args)
 
 #[cfg(not(dd_test_env_args))]
 pub fn test_main_static(tests: &[&TestDescAndFn]) {
+    if let Some(job) = worker_job() {
+        run_worker(&job, tests);
+    }
     if !enabled() {
         return real::test_main_static(tests);
     }
@@ -55,6 +63,10 @@ pub fn test_main_static(tests: &[&TestDescAndFn]) {
 
 #[cfg(not(dd_test_env_args))]
 pub fn test_main(args: &[String], mut tests: Vec<TestDescAndFn>, options: Option<Options>) {
+    if let Some(job) = worker_job() {
+        let tests: Vec<&TestDescAndFn> = tests.iter().collect();
+        run_worker(&job, &tests);
+    }
     if !enabled() {
         return real::test_main(args, tests, options);
     }
@@ -64,18 +76,29 @@ pub fn test_main(args: &[String], mut tests: Vec<TestDescAndFn>, options: Option
 
 #[cfg(dd_test_env_args)]
 pub fn test_main_env_args(tests: &[&TestDescAndFn]) -> ExitCode {
+    if let Some(job) = worker_job() {
+        return run_worker(&job, tests);
+    }
     if !enabled() {
         return real::test_main_env_args(tests);
     }
     let args: Vec<String> = std::env::args().collect();
-    test_main(&args, tests)
+    run_tests(&args, tests)
 }
 
 #[cfg(dd_test_env_args)]
 pub fn test_main(args: &[String], tests: &[&TestDescAndFn]) -> ExitCode {
+    if let Some(job) = worker_job() {
+        return run_worker(&job, tests);
+    }
     if !enabled() {
         return real::test_main(args, tests);
     }
+    run_tests(args, tests)
+}
+
+#[cfg(dd_test_env_args)]
+fn run_tests(args: &[String], tests: &[&TestDescAndFn]) -> ExitCode {
     let mut owned: Vec<TestDescAndFn> = tests.iter().map(|t| (*t).clone()).collect();
     let Some(session) = prepare(args, &mut owned) else {
         return real::test_main(args, tests);
@@ -83,6 +106,130 @@ pub fn test_main(args: &[String], tests: &[&TestDescAndFn]) -> ExitCode {
     let code = real::test_main(args, &owned.iter().collect::<Vec<_>>());
     session.finish();
     code
+}
+
+/// The retry job this process was started for, or `None` for an ordinary run.
+///
+/// A job that cannot be read ends the process: running the whole suite instead would report
+/// every test as a first execution to the parent that waits on one of them.
+fn worker_job() -> Option<WorkerJob> {
+    match worker::take_from_env() {
+        None => None,
+        Some(Ok(job)) => Some(job),
+        Some(Err(error)) => {
+            warn!("this process cannot read the retry job it was started for: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Runs the one test a retry process was started for, and ends the process with the status of
+/// its report.
+#[cfg(not(dd_test_env_args))]
+fn run_worker(job: &WorkerJob, tests: &[&TestDescAndFn]) -> ! {
+    std::process::exit(match write_report(job, tests) {
+        true => 0,
+        false => 1,
+    });
+}
+
+#[cfg(dd_test_env_args)]
+fn run_worker(job: &WorkerJob, tests: &[&TestDescAndFn]) -> ExitCode {
+    match write_report(job, tests) {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::FAILURE,
+    }
+}
+
+/// Writes the report of the body the parent asked for. Returns whether it was written.
+fn write_report(job: &WorkerJob, tests: &[&TestDescAndFn]) -> bool {
+    let report = run_task(job, tests);
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    match report.write(&job.result) {
+        Ok(()) => true,
+        Err(error) => {
+            warn!("the retry process could not report its result: {error}");
+            false
+        }
+    }
+}
+
+fn run_task(job: &WorkerJob, tests: &[&TestDescAndFn]) -> WorkerReport {
+    let Some(test) = retry_test(tests, &job.task) else {
+        return WorkerReport::TestNotFound {
+            test: job.task.test.clone(),
+            occurrence: job.task.occurrence,
+        };
+    };
+    let Some(body) = retry_body(test) else {
+        return WorkerReport::NotStarted("the test function cannot run in another process".to_string());
+    };
+    let should_panic = expected_panic(&test.desc.should_panic);
+    panics::install_hook();
+    let name = test.desc.name.as_slice().to_string();
+    let thread = std::thread::Builder::new().name(name).spawn(move || {
+        panics::clear();
+        let executed = AttemptExecution::in_process(&should_panic, || catch_unwind(AssertUnwindSafe(body)));
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        executed
+    });
+    let handle = match thread {
+        Ok(handle) => handle,
+        Err(error) => {
+            return WorkerReport::NotStarted(format!("the thread that runs the test was not started: {error}"));
+        }
+    };
+    let start = now_nanos();
+    let clock = Instant::now();
+    match handle.join() {
+        Ok(executed) => WorkerReport::Completed(executed),
+        // The body may have run, so this execution must not run again in the test process.
+        Err(_) => WorkerReport::Completed(AttemptExecution {
+            start,
+            duration: clock.elapsed(),
+            outcome: BodyOutcome::Exited(ProcessExit {
+                kind: "exit",
+                message: "the retry test thread panicked after starting the test".to_string(),
+            }),
+        }),
+    }
+}
+
+/// The test `task` names, numbered the way `occurrences` numbers them.
+fn retry_test<'a>(tests: &[&'a TestDescAndFn], task: &WorkerTask) -> Option<&'a TestDescAndFn> {
+    let mut named = tests
+        .iter()
+        .copied()
+        .filter(|test| is_test(test) && test.desc.name.as_slice() == task.test);
+    named.nth(task.occurrence)
+}
+
+#[cfg(not(dd_test_env_args))]
+fn retry_body(test: &TestDescAndFn) -> Option<Box<dyn Fn() -> Result<(), String> + Send>> {
+    match &test.testfn {
+        StaticTestFn(f) => {
+            let f = *f;
+            Some(Box::new(f))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(dd_test_env_args)]
+fn retry_body(test: &TestDescAndFn) -> Option<Box<dyn Fn() -> Result<(), String> + Send>> {
+    match &test.testfn {
+        StaticTestFn(f) => {
+            let f = *f;
+            Some(Box::new(f))
+        }
+        DynTestFn(f) => {
+            let f = Arc::clone(f);
+            Some(Box::new(move || f()))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(not(dd_test_env_args))]
@@ -157,20 +304,31 @@ fn prepare(args: &[String], tests: &mut [TestDescAndFn]) -> Option<Arc<Session>>
         })
         .collect();
     let plans = session.plan(&infos);
-    let retries = time_check_allows_retries(&opts);
+    let retries = time_check_allows_retries(&opts) && session.may_retry(&plans);
+    let retry_files = retries.then(|| (occurrences(tests), Arc::new(RetryRunner::new())));
 
     for ((index, info), plan) in selected.into_iter().zip(infos).zip(plans) {
-        let test = &mut tests[index];
         match &plan.action {
             Action::Skip { disabled, .. } => {
                 session.report_skip(&info, &plan);
                 if *disabled {
-                    disable(test, &opts);
+                    disable(&mut tests[index], &opts);
                 }
             }
             Action::Run => {
+                let retry = retry_files.as_ref().map(|(occurrences, runner)| {
+                    worker::Retries::new(
+                        Arc::clone(runner),
+                        WorkerTask {
+                            test: tests[index].desc.name.as_slice().to_string(),
+                            occurrence: occurrences[index],
+                        },
+                        opts.nocapture,
+                    )
+                });
+                let test = &mut tests[index];
                 let original = std::mem::replace(&mut test.testfn, dyn_test_fn(|| Ok(())));
-                test.testfn = instrument(original, Arc::clone(&session), info, plan, retries);
+                test.testfn = instrument(original, Arc::clone(&session), info, plan, retries, retry);
             }
         }
     }
@@ -249,16 +407,32 @@ fn instrument(
     info: TestInfo,
     plan: engine::TestPlan,
     retries: bool,
+    retry: Option<worker::Retries>,
 ) -> TestFn {
     let (retryable, call) = match callable(original) {
         Ok((retryable, call)) => (retryable && retries, call),
         Err(other) => return other,
     };
     let call = Mutex::new(call);
+    let retry = Mutex::new(retry);
     dyn_test_fn(move || {
-        let raw: RawResult = session.run(&info, &plan, retryable, &mut || {
-            let mut call = call.lock().unwrap_or_else(|e| e.into_inner());
-            catch_unwind(AssertUnwindSafe(&mut *call))
+        let raw: RawResult = session.run(&info, &plan, retryable, &mut |execution| {
+            if execution == 1 {
+                return in_process(&info.should_panic, &call);
+            }
+            let mut retries = retry.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(retries) = retries.as_mut() else {
+                return in_process(&info.should_panic, &call);
+            };
+            match retries.run(&info.should_panic) {
+                Ok(executed) => executed,
+                Err(reason) => {
+                    if let Some(reason) = reason {
+                        warn!("retries of {} run in the test process: {reason}", info.name);
+                    }
+                    in_process(&info.should_panic, &call)
+                }
+            }
         });
         if session.complete_one() && !FINISH_AFTER_RUN {
             session.finish();
@@ -268,6 +442,11 @@ fn instrument(
             Err(payload) => resume_unwind(payload),
         }
     })
+}
+
+fn in_process(should_panic: &engine::ShouldPanic, call: &Mutex<Call>) -> AttemptExecution {
+    let mut call = call.lock().unwrap_or_else(|e| e.into_inner());
+    AttemptExecution::in_process(should_panic, || catch_unwind(AssertUnwindSafe(&mut *call)))
 }
 
 /// Skips a disabled test, including when `--ignored` or `--include-ignored` would run it.
@@ -283,7 +462,7 @@ fn disable(test: &mut TestDescAndFn, opts: &real::test::TestOpts) {
 
 /// Mirrors libtest's filtering so we know which tests this invocation selects.
 fn is_selected(opts: &real::test::TestOpts, test: &TestDescAndFn) -> bool {
-    if !matches!(test.testfn, StaticTestFn(_) | DynTestFn(_)) {
+    if !is_test(test) {
         return false;
     }
     let name = test.desc.name.as_slice();
@@ -306,6 +485,28 @@ fn is_selected(opts: &real::test::TestOpts, test: &TestDescAndFn) -> bool {
     !(matches!(opts.run_ignored, RunIgnored::Only) && !test.desc.ignore)
 }
 
+/// Whether libtest runs the test function of `test` as a test.
+fn is_test(test: &TestDescAndFn) -> bool {
+    matches!(test.testfn, StaticTestFn(_) | DynTestFn(_))
+}
+
+/// Which test of its name each entry is, counting the tests of the binary in order.
+fn occurrences(tests: &[TestDescAndFn]) -> Vec<usize> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    tests
+        .iter()
+        .map(|test| {
+            if !is_test(test) {
+                return 0;
+            }
+            let count = counts.entry(test.desc.name.as_slice()).or_default();
+            let occurrence = *count;
+            *count += 1;
+            occurrence
+        })
+        .collect()
+}
+
 fn test_info(desc: &TestDesc, opts: &real::test::TestOpts, crate_name: &str, source_file: Option<String>) -> TestInfo {
     let (suite, name) = engine::split_test_name(crate_name, desc.name.as_slice());
     TestInfo {
@@ -314,13 +515,17 @@ fn test_info(desc: &TestDesc, opts: &real::test::TestOpts, crate_name: &str, sou
         source_file,
         start_line: desc.start_line as u32,
         end_line: desc.end_line as u32,
-        should_panic: match desc.should_panic {
-            ShouldPanic::No => engine::ShouldPanic::No,
-            ShouldPanic::Yes => engine::ShouldPanic::Yes,
-            ShouldPanic::YesWithMessage(message) => engine::ShouldPanic::YesWithMessage(message.to_string()),
-        },
+        should_panic: expected_panic(&desc.should_panic),
         ignored: desc.ignore && matches!(opts.run_ignored, RunIgnored::No),
         ignore_message: desc.ignore_message.map(str::to_string),
+    }
+}
+
+fn expected_panic(should_panic: &ShouldPanic) -> engine::ShouldPanic {
+    match should_panic {
+        ShouldPanic::No => engine::ShouldPanic::No,
+        ShouldPanic::Yes => engine::ShouldPanic::Yes,
+        ShouldPanic::YesWithMessage(message) => engine::ShouldPanic::YesWithMessage(message.to_string()),
     }
 }
 
