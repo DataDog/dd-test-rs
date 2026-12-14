@@ -27,18 +27,16 @@ const EOF_TIMEOUT: Duration = Duration::from_millis(1_000);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 const RUN_ID: &str = "0123456789abcdef-0001";
-
-/// Runs the agent without a libtest teardown after it closed the descriptors it inherited.
-#[test]
-#[ignore]
-fn agent_child() {
-    std::process::exit(dd_test_agent::run());
-}
+/// Only the copy this test starts as `cargo-nextest` stands in for nextest.
+const FAKE_NEXTEST_ENV: &str = "DD_TEST_INHERITED_FDS_FAKE_NEXTEST";
 
 /// Stands in for `cargo nextest`, which the agent waits for before it reports the run.
 #[test]
 #[ignore]
 fn nextest_parent_child() {
+    if std::env::var_os(FAKE_NEXTEST_ENV).is_none() {
+        return;
+    }
     std::thread::sleep(Duration::from_secs(60));
 }
 
@@ -170,6 +168,7 @@ fn nextest_parent_command(dir: &Path) -> Command {
     let mut command = Command::new(program);
     command
         .args(["--exact", "nextest_parent_child", "--ignored", "--test-threads=1"])
+        .env(FAKE_NEXTEST_ENV, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -177,16 +176,9 @@ fn nextest_parent_command(dir: &Path) -> Command {
 }
 
 fn agent_command(dir: &Path, url: &str, inherited_fd: libc::c_int) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dd-test-wrapper"));
     command
-        .args([
-            "--exact",
-            "agent_child",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-            "--quiet",
-        ])
+        .arg("agent")
         .current_dir(dir)
         .env("NEXTEST", "1")
         .env("NEXTEST_EXECUTION_MODE", "process-per-test")
@@ -326,7 +318,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(name: &str) -> TempDir {
-        let dir = std::env::temp_dir().join(format!("dd-test-agent-{name}-{:x}", new_id()));
+        let dir = std::env::temp_dir().join(format!("dd-test-wrapper-{name}-{:x}", new_id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         TempDir(dir)
