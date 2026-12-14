@@ -144,14 +144,29 @@ fn run_worker(job: &WorkerJob, tests: &[&TestDescAndFn]) -> ExitCode {
 /// Writes the report of the body the parent asked for. Returns whether it was written.
 fn write_report(job: &WorkerJob, tests: &[&TestDescAndFn]) -> bool {
     let report = run_task(job, tests);
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    match report.write(&job.result) {
-        Ok(()) => true,
-        Err(error) => {
+    let error = report.write(&job.result).err();
+    let written = error.is_none();
+    finish_worker_io(error);
+    written
+}
+
+/// Flushes what the body printed, then warns about a report that could not be written, without
+/// waiting on a lock a thread the body left behind holds.
+///
+/// The helper flushes stdout first, because the warning waits on stderr and the output comes
+/// first. The report is written by now, or cannot be, so a helper that does not finish in time is
+/// left to end with the process.
+fn finish_worker_io(report_error: Option<String>) {
+    let (finished, is_finished) = std::sync::mpsc::channel();
+    let helper = std::thread::Builder::new().spawn(move || {
+        let _ = std::io::stdout().flush();
+        if let Some(error) = report_error {
             warn!("the retry process could not report its result: {error}");
-            false
         }
+        let _ = finished.send(());
+    });
+    if helper.is_ok() {
+        let _ = is_finished.recv_timeout(std::time::Duration::from_millis(100));
     }
 }
 
@@ -171,9 +186,7 @@ fn run_task(job: &WorkerJob, tests: &[&TestDescAndFn]) -> WorkerReport {
     let thread = std::thread::Builder::new().name(name).spawn(move || {
         panics::clear();
         let executed = AttemptExecution::in_process(&should_panic, || catch_unwind(AssertUnwindSafe(body)));
-        let _ = std::io::stdout().flush();
-        let _ = std::io::stderr().flush();
-        executed
+        WorkerReport::completed(executed, &should_panic)
     });
     let handle = match thread {
         Ok(handle) => handle,
@@ -184,16 +197,19 @@ fn run_task(job: &WorkerJob, tests: &[&TestDescAndFn]) -> WorkerReport {
     let start = now_nanos();
     let clock = Instant::now();
     match handle.join() {
-        Ok(executed) => WorkerReport::Completed(executed),
+        Ok(report) => report,
         // The body may have run, so this execution must not run again in the test process.
-        Err(_) => WorkerReport::Completed(AttemptExecution {
-            start,
-            duration: clock.elapsed(),
-            outcome: BodyOutcome::Exited(ProcessExit {
-                kind: "exit",
-                message: "the retry test thread panicked after starting the test".to_string(),
-            }),
-        }),
+        Err(_) => WorkerReport::completed(
+            AttemptExecution {
+                start,
+                duration: clock.elapsed(),
+                outcome: BodyOutcome::Exited(ProcessExit {
+                    kind: "exit",
+                    message: "the retry test thread panicked after starting the test".to_string(),
+                }),
+            },
+            &engine::ShouldPanic::No,
+        ),
     }
 }
 

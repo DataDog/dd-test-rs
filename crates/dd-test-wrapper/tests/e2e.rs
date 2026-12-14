@@ -254,6 +254,8 @@ fn fixture_command(intake: Recorded, args: &[&str], env: &[(&str, &str)]) -> (Co
         .env("DD_GIT_REPOSITORY_URL", "https://github.com/DataDog/dd-test-rs.git")
         .env("DD_GIT_COMMIT_SHA", "0123456789abcdef0123456789abcdef01234567")
         .env_remove("RUSTC_WRAPPER")
+        // The fixture proves a retry does not see a variable the run did not set.
+        .env_remove("DD_TEST_E2E_ENV_ADDED")
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -307,16 +309,68 @@ fn fresh_path(name: &str) -> FreshPath {
 }
 
 /// Builds the fixture the way a run does, so a run with a deadline does not spend it compiling
-/// or waiting for the build lock.
+/// or waiting for the build lock. Returns the test binary the retries run.
 #[cfg(unix)]
-fn build_fixture() {
-    let (mut command, _, _) = fixture_command(Recorded::default(), &["test", "--lib", "--no-run"], &[]);
+fn build_fixture() -> PathBuf {
+    let (mut command, _, _) = fixture_command(
+        Recorded::default(),
+        &["test", "--lib", "--no-run", "--message-format=json"],
+        &[],
+    );
     let output = command.output().unwrap();
     assert!(
         output.status.success(),
         "the fixture builds: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let mut binaries: Vec<PathBuf> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|message| message.get("executable").and_then(Value::as_str).map(PathBuf::from))
+        .collect();
+    assert_eq!(binaries.len(), 1, "the build names the test binary");
+    binaries.pop().unwrap()
+}
+
+/// Runs the fixture's test binary as a retry process, and fails when it outlives `deadline`.
+#[cfg(unix)]
+fn run_retry_worker_within(
+    binary: &Path,
+    test: &str,
+    env: &[(&str, &str)],
+    deadline: Duration,
+) -> std::process::Output {
+    let stdout = fresh_path("worker-stdout");
+    let stderr = fresh_path("worker-stderr");
+    let mut child = Command::new(binary)
+        .args(["--ignored", "--exact", test])
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(std::fs::File::create(&stdout).unwrap()))
+        .stderr(Stdio::from(std::fs::File::create(&stderr).unwrap()))
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the retry process did not finish within {deadline:?}:\n{}{}",
+                String::from_utf8_lossy(&std::fs::read(&stdout).unwrap_or_default()),
+                String::from_utf8_lossy(&std::fs::read(&stderr).unwrap_or_default())
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    std::process::Output {
+        status,
+        stdout: std::fs::read(&stdout).unwrap_or_default(),
+        stderr: std::fs::read(&stderr).unwrap_or_default(),
+    }
 }
 
 /// The file whose creation stops the grandchild a retried test leaves running.
@@ -771,6 +825,45 @@ fn a_retried_test_starts_another_test_binary_without_a_new_session() {
 }
 
 #[test]
+fn a_retry_starts_with_the_environment_of_the_run() {
+    let log = fresh_path("retry-environment-restored");
+    let run = run_ignored(
+        "tests::retry_starts_with_the_environment_of_the_run",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_TEST_E2E_ENV_KEEP", "original"),
+            ("DD_TEST_E2E_ENV_REMOVE", "present"),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(
+        run.output.status.success(),
+        "the retry sees the environment the run started with: {stderr}"
+    );
+    let executions = logged(&log, "tests::retry_starts_with_the_environment_of_the_run");
+    assert_eq!(executions.len(), 2, "the failed execution and its retry");
+    assert_ne!(
+        field(&executions[1], "pid"),
+        field(&executions[0], "pid"),
+        "the retry runs in a new process"
+    );
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(
+        &recorded.events,
+        "basic::tests",
+        "retry_starts_with_the_environment_of_the_run",
+    );
+    assert_eq!(events.len(), 2);
+    assert_eq!(meta(events[0], "test.status"), "fail");
+    assert_eq!(meta(events[1], "test.status"), "pass");
+    assert_eq!(meta(events[1], "test.retry_reason"), "auto_test_retry");
+}
+
+#[test]
 fn retried_tests_keep_the_environment_of_the_run() {
     let log = fresh_path("retry-environment");
     let run = run_ignored(
@@ -897,6 +990,39 @@ fn should_panic_retries_report_what_libtest_reports() {
         assert_eq!(meta(event, "error.type"), "should_panic");
         assert_eq!(meta(event, "error.message"), "test did not panic as expected");
     }
+}
+
+#[test]
+fn a_retry_matches_the_expected_panic_text_past_the_report_limit() {
+    let log = fresh_path("should-panic-late-needle");
+    let run = run_ignored(
+        "tests::panics_with_a_late_needle",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "{stderr}");
+
+    let executions = logged(&log, "tests::panics_with_a_late_needle");
+    assert_eq!(executions.len(), 2, "the execution that did not panic and its retry");
+    assert_ne!(
+        field(&executions[1], "pid"),
+        field(&executions[0], "pid"),
+        "the retry runs in a new process"
+    );
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(&recorded.events, "basic::tests", "panics_with_a_late_needle");
+    assert_eq!(events.len(), 2);
+    assert_eq!(meta(events[0], "test.status"), "fail");
+    assert_eq!(meta(events[0], "error.type"), "should_panic");
+    assert_eq!(meta(events[1], "test.status"), "pass");
+    assert_eq!(meta(events[1], "test.is_retry"), "true");
+    assert_eq!(meta(events[1], "test.final_status"), "pass");
 }
 
 #[test]
@@ -1088,6 +1214,106 @@ fn retry_output_follows_the_captured_and_nocapture_modes() {
     assert!(
         stdout.contains("output-marker-2"),
         "--nocapture streams the output of the retry: {stdout}"
+    );
+}
+
+#[test]
+fn a_retry_replays_what_it_printed_without_a_newline() {
+    let log = fresh_path("unflushed-output");
+    let run = run_ignored(
+        "tests::prints_without_a_newline_on_retry",
+        &["--show-output"],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "{stderr}");
+    assert_eq!(logged(&log, "tests::prints_without_a_newline_on_retry").len(), 2);
+
+    let stdout = String::from_utf8_lossy(&run.output.stdout).to_string();
+    let section = stdout
+        .split("---- tests::prints_without_a_newline_on_retry stdout ----")
+        .nth(1)
+        .unwrap_or_default();
+    assert!(
+        section.contains("unflushed-marker-2"),
+        "the output the retry did not flush is replayed with the output of the test: {stdout:?}"
+    );
+}
+
+/// The retry must end while a thread of its own keeps a stream lock it took.
+#[cfg(unix)]
+#[test]
+fn a_retry_that_holds_a_stream_lock_does_not_hold_up_the_run() {
+    build_fixture();
+    for test in [
+        "tests::holds_the_stderr_lock_on_retry",
+        "tests::holds_the_stdout_lock_on_retry",
+    ] {
+        let name = test.trim_start_matches("tests::");
+        let log = fresh_path(name);
+        let run = run_fixture_within(
+            Recorded::default(),
+            &["test", "--quiet", "--lib", "--", "--ignored", "--exact", test],
+            &[
+                ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+                ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+                ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+            ],
+            Duration::from_secs(15),
+        );
+        let stderr = String::from_utf8_lossy(&run.output.stderr);
+        assert!(run.output.status.success(), "{test}: {stderr}");
+
+        let executions = logged(&log, test);
+        assert_eq!(executions.len(), 2, "{test}: the failed execution and its retry");
+        assert_ne!(
+            field(&executions[1], "pid"),
+            field(&executions[0], "pid"),
+            "{test}: the retry runs in a new process"
+        );
+
+        let recorded = run.recorded.lock().unwrap();
+        let events = tests_named(&recorded.events, "basic::tests", name);
+        assert_eq!(events.len(), 2, "{test}");
+        assert_eq!(meta(events[1], "test.status"), "pass", "{test}");
+        assert_eq!(meta(events[1], "test.retry_reason"), "auto_test_retry", "{test}");
+    }
+}
+
+/// The retry must end while a thread of its own keeps the stderr lock it took, even when it has
+/// no result to report.
+#[cfg(unix)]
+#[test]
+fn a_retry_that_cannot_report_does_not_hold_up_the_run() {
+    let binary = build_fixture();
+    let test = "tests::holds_the_stderr_lock_on_retry";
+    let log = fresh_path("retry-cannot-report");
+    std::fs::write(&*log, format!("{test} attempt=1 pid=0 thread=main\n")).unwrap();
+    let output = run_retry_worker_within(
+        &binary,
+        test,
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_TEST_INTERNAL_RETRY_TEST", test),
+            ("DD_TEST_INTERNAL_RETRY_OCCURRENCE", "0"),
+            ("DD_TEST_INTERNAL_RETRY_RESULT", "/dev/null/not-a-report"),
+        ],
+        Duration::from_secs(15),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        logged(&log, test).len(),
+        2,
+        "the retry ran the body that holds the lock: {stderr}"
+    );
+    assert!(
+        !output.status.success(),
+        "the retry reports that it could not write its result: {:?} {stderr}",
+        output.status
     );
 }
 

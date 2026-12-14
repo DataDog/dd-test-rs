@@ -173,6 +173,24 @@ mod tests {
 
     #[test]
     #[ignore = "run by the end-to-end tests"]
+    fn retry_starts_with_the_environment_of_the_run() {
+        const KEPT: &str = "DD_TEST_E2E_ENV_KEEP";
+        const REMOVED: &str = "DD_TEST_E2E_ENV_REMOVE";
+        const ADDED: &str = "DD_TEST_E2E_ENV_ADDED";
+        let attempt = record("tests::retry_starts_with_the_environment_of_the_run", "");
+        if attempt == 1 {
+            std::env::set_var(KEPT, "mutated");
+            std::env::remove_var(REMOVED);
+            std::env::set_var(ADDED, "leaked");
+            panic!("the first execution changes the environment of the process");
+        }
+        assert_eq!(std::env::var(KEPT).as_deref(), Ok("original"));
+        assert_eq!(std::env::var(REMOVED).as_deref(), Ok("present"));
+        assert_eq!(std::env::var(ADDED), Err(std::env::VarError::NotPresent));
+    }
+
+    #[test]
+    #[ignore = "run by the end-to-end tests"]
     #[should_panic(expected = "big boom")]
     fn panics_as_expected() {
         record("tests::panics_as_expected", "");
@@ -185,6 +203,16 @@ mod tests {
     fn panics_with_another_message() {
         record("tests::panics_with_another_message", "");
         panic!("small boom");
+    }
+
+    #[test]
+    #[ignore = "run by the end-to-end tests"]
+    #[should_panic(expected = "late-needle")]
+    fn panics_with_a_late_needle() {
+        let attempt = record("tests::panics_with_a_late_needle", "");
+        if attempt > 1 {
+            panic!("{}late-needle", "x".repeat(17 << 20));
+        }
     }
 
     #[test]
@@ -239,6 +267,48 @@ mod tests {
     fn prints_on_every_execution() {
         let attempt = record("tests::prints_on_every_execution", "");
         println!("output-marker-{attempt}");
+        fails_first_executions(attempt);
+    }
+
+    #[test]
+    #[ignore = "run by the end-to-end tests"]
+    fn prints_without_a_newline_on_retry() {
+        let attempt = record("tests::prints_without_a_newline_on_retry", "");
+        if attempt > 1 {
+            print!("unflushed-marker-{attempt}");
+        }
+        fails_first_executions(attempt);
+    }
+
+    #[test]
+    #[ignore = "run by the end-to-end tests"]
+    fn holds_the_stderr_lock_on_retry() {
+        let attempt = record("tests::holds_the_stderr_lock_on_retry", "");
+        if attempt > 1 {
+            let (held, is_held) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _lock = std::io::stderr().lock();
+                held.send(()).unwrap();
+                std::thread::park();
+            });
+            is_held.recv().unwrap();
+        }
+        fails_first_executions(attempt);
+    }
+
+    #[test]
+    #[ignore = "run by the end-to-end tests"]
+    fn holds_the_stdout_lock_on_retry() {
+        let attempt = record("tests::holds_the_stdout_lock_on_retry", "");
+        if attempt > 1 {
+            let (held, is_held) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _lock = std::io::stdout().lock();
+                held.send(()).unwrap();
+                std::thread::park();
+            });
+            is_held.recv().unwrap();
+        }
         fails_first_executions(attempt);
     }
 
