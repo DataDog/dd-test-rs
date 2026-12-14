@@ -7,7 +7,7 @@
 //! builds on its own when the lock does not come in time.
 
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +25,7 @@ const STAGING_MAX_AGE: Duration = Duration::from_secs(3600);
 const CLEANUP_MAX_SCAN: usize = 4096;
 const CLEANUP_MAX_ENTRIES: usize = 256;
 const CLEANUP_MAX_DURATION: Duration = Duration::from_millis(5);
-const CLEANUP_CURSOR_FILE: &str = ".cleanup-cursor";
+const STAGING_BASE: &str = ".staging";
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -50,6 +50,7 @@ pub struct Built {
 
 struct Cache {
     base: PathBuf,
+    staging_base: PathBuf,
     key: String,
     dir: PathBuf,
     rlib: PathBuf,
@@ -61,6 +62,7 @@ impl Cache {
         let dir = base.join(&key);
         Cache {
             base: base.to_path_buf(),
+            staging_base: base.join(STAGING_BASE),
             rlib: dir.join(format!("lib{HARNESS_CRATE}.rlib")),
             lock: base.join(format!("{key}.lock")),
             dir,
@@ -83,11 +85,20 @@ impl Cache {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        self.base
+        self.staging_base
             .join(format!("{}.tmp-{}-{nanos}{seq}", self.key, std::process::id()))
     }
 
     fn create_staging(&self) -> Result<PathBuf, String> {
+        match std::fs::create_dir(&self.staging_base) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                if !std::fs::symlink_metadata(&self.staging_base).is_ok_and(|metadata| metadata.is_dir()) {
+                    return Err(format!("{} is not a directory", self.staging_base.display()));
+                }
+            }
+            Err(error) => return Err(format!("creating {}: {error}", self.staging_base.display())),
+        }
         for _ in 0..64 {
             let path = self.staging_path(STAGING_SEQ.fetch_add(1, Ordering::Relaxed));
             match std::fs::create_dir(&path) {
@@ -96,7 +107,7 @@ impl Cache {
                 Err(error) => return Err(format!("creating {}: {error}", path.display())),
             }
         }
-        Err(format!("creating staging directory in {}", self.base.display()))
+        Err(format!("creating staging directory in {}", self.staging_base.display()))
     }
 }
 
@@ -133,7 +144,7 @@ fn ensure_with_hook(
     mut on_contended: impl FnMut(),
     build: impl Fn(&Path) -> Result<(), String>,
 ) -> Result<Built, String> {
-    cleanup_stale_staging_dirs(&cache.base, SystemTime::now(), STAGING_MAX_AGE);
+    cleanup_stale_staging_dirs(&cache.staging_base, SystemTime::now(), STAGING_MAX_AGE);
     if let Some(built) = cache.hit() {
         return Ok(built);
     }
@@ -286,235 +297,70 @@ fn stage_lock_free(_dir: &Path) -> Option<Option<FileLock>> {
     Some(None)
 }
 
-fn cleanup_stale_staging_dirs(base: &Path, now: SystemTime, max_age: Duration) {
-    let rotation = now
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as usize)
-        .unwrap_or(0)
-        ^ (std::process::id() as usize);
+fn cleanup_stale_staging_dirs(staging_base: &Path, now: SystemTime, max_age: Duration) {
     cleanup_stale_staging_dirs_with(
-        base,
+        staging_base,
         now,
         max_age,
         CLEANUP_MAX_SCAN,
         CLEANUP_MAX_ENTRIES,
         CLEANUP_MAX_DURATION,
-        rotation,
         process_alive,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn cleanup_stale_staging_dirs_with(
-    base: &Path,
+    staging_base: &Path,
     now: SystemTime,
     max_age: Duration,
     max_scan: usize,
     max_entries: usize,
     max_duration: Duration,
-    rotation: usize,
     is_alive: impl Fn(Pid) -> bool,
 ) {
-    if max_scan == 0 {
+    if max_scan == 0 || max_entries == 0 {
         return;
     }
-    let started = Instant::now();
-    let (cursor, cursor_present) = read_cleanup_cursor(base);
-    let Ok(mut entries) = std::fs::read_dir(base) else {
+    if !std::fs::symlink_metadata(staging_base).is_ok_and(|metadata| metadata.is_dir()) {
+        return;
+    }
+    let Ok(mut entries) = std::fs::read_dir(staging_base) else {
         return;
     };
-    let mut saw_error = false;
-    let mut skipped = 0;
-    while skipped < cursor {
-        if started.elapsed() > max_duration {
-            remove_cleanup_cursor(base);
-            return;
-        }
-        match entries.next() {
-            None => {
-                if !saw_error {
-                    remove_cleanup_cursor(base);
-                }
-                return;
-            }
-            Some(Err(_)) => {
-                saw_error = true;
-                skipped += 1;
-            }
-            // A cursor that counted itself would shift every other entry's offset.
-            Some(Ok(entry)) => {
-                if entry.file_name() != CLEANUP_CURSOR_FILE {
-                    skipped += 1;
-                }
-            }
-        }
-    }
-    let mut candidates = Vec::new();
+    let started = Instant::now();
     let mut scanned = 0;
-    let mut eof = true;
-    loop {
-        if scanned == max_scan {
-            match entries.next() {
-                Some(Ok(entry)) if entry.file_name() == CLEANUP_CURSOR_FILE => continue,
-                Some(_) => eof = false,
-                None => {}
-            }
+    let mut removed = 0;
+    while scanned < max_scan && removed < max_entries {
+        if scanned > 0 && started.elapsed() > max_duration {
             break;
         }
-        if started.elapsed() > max_duration {
-            eof = false;
+        let Some(entry) = entries.next() else {
             break;
-        }
-        let entry = match entries.next() {
-            None => break,
-            Some(Err(_)) => {
-                saw_error = true;
-                scanned += 1;
-                continue;
-            }
-            Some(Ok(entry)) => entry,
         };
-        let file_name = entry.file_name();
-        if file_name == CLEANUP_CURSOR_FILE {
+        scanned += 1;
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Some(pid) = staging_owner(&entry.file_name().to_string_lossy()) else {
+            continue;
+        };
+        let path = entry.path();
+        // `symlink_metadata` does not follow a symlink, so only a real directory counts.
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let age = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok());
+        if !metadata.is_dir() || !age.is_some_and(|age| age >= max_age) || is_alive(pid) {
             continue;
         }
-        scanned += 1;
-        if let Some(pid) = staging_owner(&file_name.to_string_lossy()) {
-            candidates.push((entry.path(), pid));
-        }
-    }
-    let mut removed = 0;
-    if !candidates.is_empty() && max_entries > 0 {
-        let start = rotation % candidates.len();
-        let limit = max_entries.min(candidates.len());
-        for (path, pid) in candidates.iter().cycle().skip(start).take(limit) {
-            if started.elapsed() > max_duration {
-                break;
-            }
-            // `symlink_metadata` does not follow a symlink, so only a real directory counts.
-            let Ok(metadata) = std::fs::symlink_metadata(path) else {
-                continue;
-            };
-            let age = metadata
-                .modified()
-                .ok()
-                .and_then(|modified| now.duration_since(modified).ok());
-            if !metadata.is_dir() || !age.is_some_and(|age| age >= max_age) || is_alive(*pid) {
-                continue;
-            }
-            let Some(_guard) = stage_lock_free(path) else {
-                continue;
-            };
-            if std::fs::remove_dir_all(path).is_ok() {
-                removed += 1;
-            }
-        }
-    }
-    if (eof && !saw_error) || scanned == 0 {
-        if cursor_present {
-            remove_cleanup_cursor(base);
-        }
-    } else if !eof {
-        // Entries after the window shift back by as many as the sweep removed.
-        let next = cursor.saturating_add(scanned).saturating_sub(removed);
-        if next > 0 {
-            write_cleanup_cursor(base, next);
-        } else if cursor_present {
-            remove_cleanup_cursor(base);
-        }
-    }
-}
-
-/// Returns the offset and whether a regular cursor file was read, so a sweep that read none never removes one.
-#[cfg(unix)]
-fn read_cleanup_cursor(base: &Path) -> (usize, bool) {
-    use std::os::unix::fs::OpenOptionsExt;
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(base.join(CLEANUP_CURSOR_FILE))
-    else {
-        return (0, false);
-    };
-    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-        return (0, false);
-    }
-    let mut buf = [0u8; 32];
-    let read = file.read(&mut buf).unwrap_or(0);
-    if read == buf.len() && file.read(&mut [0u8; 1]).unwrap_or(0) > 0 {
-        return (0, true);
-    }
-    let offset = std::str::from_utf8(&buf[..read])
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(0);
-    (offset, true)
-}
-
-#[cfg(not(unix))]
-fn read_cleanup_cursor(base: &Path) -> (usize, bool) {
-    let path = base.join(CLEANUP_CURSOR_FILE);
-    if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
-        return (0, false);
-    }
-    let Ok(mut file) = File::open(&path) else {
-        return (0, false);
-    };
-    let mut buf = [0u8; 32];
-    let read = file.read(&mut buf).unwrap_or(0);
-    if read == buf.len() && file.read(&mut [0u8; 1]).unwrap_or(0) > 0 {
-        return (0, true);
-    }
-    let offset = std::str::from_utf8(&buf[..read])
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(0);
-    (offset, true)
-}
-
-#[cfg(unix)]
-fn write_cleanup_cursor(base: &Path, offset: usize) {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
-    let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(base.join(CLEANUP_CURSOR_FILE))
-    else {
-        return;
-    };
-    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-        return;
-    }
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return;
-    }
-    let mut lock = FileLock(file);
-    let _ = lock.0.set_len(0);
-    let _ = lock.0.write_all(offset.to_string().as_bytes());
-}
-
-#[cfg(not(unix))]
-fn write_cleanup_cursor(base: &Path, offset: usize) {
-    let path = base.join(CLEANUP_CURSOR_FILE);
-    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
-        return;
-    }
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .and_then(|mut file| file.write_all(offset.to_string().as_bytes()));
-}
-
-fn remove_cleanup_cursor(base: &Path) {
-    let path = base.join(CLEANUP_CURSOR_FILE);
-    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
-        let _ = std::fs::remove_file(&path);
+        let Some(_guard) = stage_lock_free(&path) else {
+            continue;
+        };
+        let _ = std::fs::remove_dir_all(&path);
+        removed += 1;
     }
 }
 
@@ -783,35 +629,51 @@ mod tests {
 
     #[cfg(unix)]
     fn leftovers(dir: &Path) -> Vec<String> {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .flatten()
+        [dir.to_path_buf(), dir.join(STAGING_BASE)]
+            .into_iter()
+            .filter(|dir| dir.is_dir())
+            .flat_map(|dir| std::fs::read_dir(dir).unwrap().flatten())
             .map(|entry| entry.file_name().to_string_lossy().to_string())
             .filter(|name| name.contains(".tmp-"))
             .collect()
     }
 
-    fn sweep(base: &Path, now: SystemTime, max_scan: usize, max_entries: usize) {
+    fn sweep(staging_base: &Path, now: SystemTime, max_scan: usize, max_entries: usize) {
         cleanup_stale_staging_dirs_with(
-            base,
+            staging_base,
             now,
             STAGING_MAX_AGE,
             max_scan,
             max_entries,
             Duration::from_secs(60),
-            0,
             |_| false,
         );
     }
 
-    fn aged(base: &Path) -> SystemTime {
-        std::fs::metadata(base).unwrap().modified().unwrap() + Duration::from_secs(7200)
+    fn aged(path: &Path) -> SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap() + Duration::from_secs(7200)
     }
 
-    fn staging_dir(base: &Path, index: usize) -> PathBuf {
-        let path = base.join(format!("{}.tmp-11111-{index}", "a".repeat(16)));
+    fn staging_base(dir: &Path) -> PathBuf {
+        let path = dir.join(STAGING_BASE);
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    fn staging_dir(staging_base: &Path, pid: Pid, index: usize) -> PathBuf {
+        let path = staging_base.join(format!("{}.tmp-{pid}-{index}", "a".repeat(16)));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    // Above the kernel's pid limit, so no process ever owns it.
+    #[cfg(unix)]
+    const NEVER_LIVE_PID: Pid = Pid::MAX;
+
+    #[cfg(unix)]
+    fn backdate(path: &Path) {
+        let modified = SystemTime::now() - (STAGING_MAX_AGE + Duration::from_secs(60));
+        File::open(path).unwrap().set_modified(modified).unwrap();
     }
 
     fn persistent_files(base: &Path, count: usize) -> Vec<PathBuf> {
@@ -840,7 +702,9 @@ mod tests {
     #[test]
     fn reads_only_the_names_of_staging_directories() {
         let cache = cache(&base("names"));
-        let staging = cache.staging_path(0).file_name().unwrap().to_string_lossy().to_string();
+        let path = cache.staging_path(0);
+        assert_eq!(path.parent(), Some(cache.staging_base.as_path()));
+        let staging = path.file_name().unwrap().to_string_lossy().to_string();
         let pid = std::process::id();
         assert_eq!(staging_owner(&staging), Pid::try_from(pid).ok());
         assert_eq!(staging_owner(&format!("{}.tmp-42-1", cache.key)), Some(42));
@@ -1082,40 +946,35 @@ mod tests {
     #[test]
     fn removes_the_staging_directories_of_dead_wrappers() {
         let dir = base("stale");
-        let key = "a".repeat(16);
-        let dead_pid: Pid = 11111;
+        let staging = staging_base(&dir);
         let live_pid: Pid = 22222;
-        let stale = dir.join(format!("{key}.tmp-{dead_pid}-1"));
-        let live = dir.join(format!("{key}.tmp-{live_pid}-1"));
-        for path in [&stale, &live] {
-            std::fs::create_dir_all(path).unwrap();
-        }
+        let stale = staging_dir(&staging, 11111, 1);
+        let live = staging_dir(&staging, live_pid, 1);
         let modified = std::fs::metadata(&stale).unwrap().modified().unwrap();
 
         cleanup_stale_staging_dirs_with(
-            &dir,
+            &staging,
             modified + Duration::from_secs(1800),
             STAGING_MAX_AGE,
             CLEANUP_MAX_SCAN,
             CLEANUP_MAX_ENTRIES,
             Duration::from_secs(60),
-            0,
             |pid| pid == live_pid,
         );
         assert!(stale.is_dir(), "a recent staging directory is kept");
 
         cleanup_stale_staging_dirs_with(
-            &dir,
+            &staging,
             modified + Duration::from_secs(7200),
             STAGING_MAX_AGE,
             CLEANUP_MAX_SCAN,
             CLEANUP_MAX_ENTRIES,
             Duration::from_secs(60),
-            0,
             |pid| pid == live_pid,
         );
         assert!(!stale.exists());
         assert!(live.is_dir(), "a running wrapper keeps its staging directory");
+        assert!(staging.is_dir(), "cleanup never removes the staging base");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1123,36 +982,16 @@ mod tests {
     #[test]
     fn cleanup_preserves_staging_dir_with_held_stage_lock() {
         let dir = base("stage-lock");
-        let key = "a".repeat(16);
-        let stale = dir.join(format!("{key}.tmp-99999-1"));
-        std::fs::create_dir_all(&stale).unwrap();
+        let staging = staging_base(&dir);
+        let stale = staging_dir(&staging, 99999, 1);
         let guard = lock_staging(&stale).expect("staging lock acquired");
-        let modified = std::fs::metadata(&stale).unwrap().modified().unwrap();
-        let later = modified + Duration::from_secs(7200);
+        let later = aged(&stale);
 
-        cleanup_stale_staging_dirs_with(
-            &dir,
-            later,
-            STAGING_MAX_AGE,
-            CLEANUP_MAX_SCAN,
-            CLEANUP_MAX_ENTRIES,
-            Duration::from_secs(60),
-            0,
-            |_| false,
-        );
+        sweep(&staging, later, CLEANUP_MAX_SCAN, CLEANUP_MAX_ENTRIES);
         assert!(stale.is_dir(), "held staging lock preserves the staging directory");
 
         drop(guard);
-        cleanup_stale_staging_dirs_with(
-            &dir,
-            later,
-            STAGING_MAX_AGE,
-            CLEANUP_MAX_SCAN,
-            CLEANUP_MAX_ENTRIES,
-            Duration::from_secs(60),
-            0,
-            |_| false,
-        );
+        sweep(&staging, later, CLEANUP_MAX_SCAN, CLEANUP_MAX_ENTRIES);
         assert!(!stale.exists(), "released staging lock allows cleanup");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1160,136 +999,81 @@ mod tests {
     #[test]
     fn cleanup_respects_entry_budget() {
         let dir = base("budget");
-        let key = "a".repeat(16);
-        let stale_dirs: Vec<PathBuf> = (0..4).map(|i| dir.join(format!("{key}.tmp-11111-{i}"))).collect();
-        let unrelated_dirs: Vec<PathBuf> = (0..4).map(|i| dir.join(format!("unrelated-{i}"))).collect();
-        for path in stale_dirs.iter().chain(&unrelated_dirs) {
-            std::fs::create_dir_all(path).unwrap();
-        }
-        let modified = std::fs::metadata(&stale_dirs[0]).unwrap().modified().unwrap();
-        let later = modified + Duration::from_secs(7200);
+        let staging = staging_base(&dir);
+        let stale_dirs: Vec<PathBuf> = (0..4).map(|index| staging_dir(&staging, 11111, index)).collect();
+        let unrelated_dirs: Vec<PathBuf> = (0..4)
+            .map(|index| {
+                let path = staging.join(format!("unrelated-{index}"));
+                std::fs::create_dir_all(&path).unwrap();
+                path
+            })
+            .collect();
+        let now = aged(&stale_dirs[0]);
 
-        cleanup_stale_staging_dirs_with(
-            &dir,
-            later,
-            STAGING_MAX_AGE,
-            CLEANUP_MAX_SCAN,
-            0,
-            Duration::from_secs(60),
-            0,
-            |_| false,
+        sweep(&staging, now, CLEANUP_MAX_SCAN, 0);
+        assert_eq!(
+            stale_dirs.iter().filter(|path| path.is_dir()).count(),
+            4,
+            "a zero entry budget removes nothing"
         );
-        assert_eq!(stale_dirs.iter().filter(|p| p.is_dir()).count(), 4);
 
-        cleanup_stale_staging_dirs_with(
-            &dir,
-            later,
-            STAGING_MAX_AGE,
-            CLEANUP_MAX_SCAN,
-            1,
-            Duration::from_secs(60),
-            0,
-            |_| false,
-        );
-        assert_eq!(stale_dirs.iter().filter(|p| p.is_dir()).count(), 3);
+        sweep(&staging, now, CLEANUP_MAX_SCAN, 1);
+        assert_eq!(stale_dirs.iter().filter(|path| path.is_dir()).count(), 3);
 
-        cleanup_stale_staging_dirs_with(
-            &dir,
-            later,
-            STAGING_MAX_AGE,
-            CLEANUP_MAX_SCAN,
-            CLEANUP_MAX_ENTRIES,
-            Duration::from_secs(60),
-            0,
-            |_| false,
-        );
-        assert_eq!(stale_dirs.iter().filter(|p| p.is_dir()).count(), 0);
-        assert_eq!(unrelated_dirs.iter().filter(|p| p.is_dir()).count(), 4);
+        sweep(&staging, now, CLEANUP_MAX_SCAN, CLEANUP_MAX_ENTRIES);
+        assert_eq!(stale_dirs.iter().filter(|path| path.is_dir()).count(), 0);
+        assert_eq!(unrelated_dirs.iter().filter(|path| path.is_dir()).count(), 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn cleanup_is_not_starved_by_persistent_or_live_entries() {
         let dir = base("no-starvation");
-        std::fs::create_dir_all(&dir).unwrap();
-        let key = "a".repeat(16);
-        let persistent: Vec<PathBuf> = (0..300)
-            .map(|i| {
-                let path = dir.join(format!("{i:016x}.lock"));
-                std::fs::File::create(&path).unwrap();
-                path
-            })
-            .collect();
-        let stale = dir.join(format!("{key}.tmp-11111-0"));
-        std::fs::create_dir_all(&stale).unwrap();
-        let modified = std::fs::metadata(&stale).unwrap().modified().unwrap();
-        let later = modified + Duration::from_secs(7200);
+        let staging = staging_base(&dir);
+        let persistent = persistent_files(&dir, 300);
+        let stale = staging_dir(&staging, 11111, 0);
+        let now = aged(&stale);
 
-        cleanup_stale_staging_dirs_with(
-            &dir,
-            later,
-            STAGING_MAX_AGE,
-            CLEANUP_MAX_SCAN,
-            1,
-            Duration::from_secs(60),
-            0,
-            |_| false,
-        );
+        sweep(&staging, now, CLEANUP_MAX_SCAN, 1);
         assert!(
             !stale.exists(),
-            "persistent entries must not starve stale staging cleanup"
+            "persistent cache entries must not starve stale staging cleanup"
         );
-        assert_eq!(persistent.iter().filter(|p| p.is_file()).count(), 300);
+        assert_eq!(persistent.iter().filter(|path| path.is_file()).count(), 300);
 
         let live_pid: Pid = 22222;
-        let dead_pid: Pid = 11111;
-        let live_dirs: Vec<PathBuf> = (0..5)
-            .map(|i| {
-                let path = dir.join(format!("{key}.tmp-{live_pid}-{i}"));
-                std::fs::create_dir_all(&path).unwrap();
-                path
-            })
-            .collect();
-        let stale_dirs: Vec<PathBuf> = (0..2)
-            .map(|i| {
-                let path = dir.join(format!("{key}.tmp-{dead_pid}-{i}"));
-                std::fs::create_dir_all(&path).unwrap();
-                path
-            })
-            .collect();
-        let later = std::fs::metadata(&stale_dirs[0]).unwrap().modified().unwrap() + Duration::from_secs(7200);
-
-        for rotation in 0..13 {
+        let live: Vec<PathBuf> = (0..5).map(|index| staging_dir(&staging, live_pid, index)).collect();
+        let stale: Vec<PathBuf> = (0..3).map(|index| staging_dir(&staging, 11111, index)).collect();
+        let now = aged(&stale[0]);
+        for _ in 0..3 {
             cleanup_stale_staging_dirs_with(
-                &dir,
-                later,
+                &staging,
+                now,
                 STAGING_MAX_AGE,
                 CLEANUP_MAX_SCAN,
                 2,
                 Duration::from_secs(60),
-                rotation,
                 |pid| pid == live_pid,
             );
         }
-        assert_eq!(
-            stale_dirs.iter().filter(|p| p.exists()).count(),
-            0,
-            "rotating across calls must reach stale staging entries behind live ones"
+        assert!(
+            stale.iter().all(|path| !path.exists()),
+            "live entries must not starve stale staging cleanup"
         );
-        assert_eq!(live_dirs.iter().filter(|p| p.is_dir()).count(), 5);
+        assert_eq!(live.iter().filter(|path| path.is_dir()).count(), 5);
+        assert!(persistent.iter().all(|path| path.is_file()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn cleanup_reaches_stale_dirs_past_one_window() {
-        let dir = base("cursor-progress");
-        std::fs::create_dir_all(&dir).unwrap();
-        let persistent = persistent_files(&dir, 8);
-        let stale: Vec<PathBuf> = (0..8).map(|i| staging_dir(&dir, i)).collect();
-        let now = aged(&dir);
+        let dir = base("window");
+        let staging = staging_base(&dir);
+        let stale: Vec<PathBuf> = (0..8).map(|index| staging_dir(&staging, 11111, index)).collect();
+        let now = aged(&stale[0]);
         let max_scan = 4;
 
-        sweep(&dir, now, max_scan, max_scan);
+        sweep(&staging, now, max_scan, max_scan);
         let remaining = stale.iter().filter(|path| path.is_dir()).count();
         assert!(remaining > 0, "a single sweep must not scan every entry");
         assert!(
@@ -1299,176 +1083,155 @@ mod tests {
 
         let mut sweeps = 0;
         while stale.iter().any(|path| path.exists()) {
-            assert!(sweeps < 32, "the cursor never reached every stale directory");
-            sweep(&dir, now, max_scan, max_scan);
+            assert!(sweeps < 32, "bounded sweeps never reached every stale directory");
+            sweep(&staging, now, max_scan, max_scan);
             sweeps += 1;
         }
-        assert!(persistent.iter().all(|path| path.is_file()));
-
-        let mut wraps = 0;
-        while dir.join(CLEANUP_CURSOR_FILE).exists() {
-            assert!(wraps < 32, "the cursor never wrapped around");
-            sweep(&dir, now, max_scan, max_scan);
-            wraps += 1;
-        }
+        assert!(staging.is_dir(), "cleanup never removes the staging base");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn cleanup_cursor_advances_past_windows_without_candidates() {
-        let dir = base("cursor-empty-windows");
-        std::fs::create_dir_all(&dir).unwrap();
-        let persistent = persistent_files(&dir, 16);
-        let stale = staging_dir(&dir, 0);
-        let cursor = dir.join(CLEANUP_CURSOR_FILE);
-        let now = aged(&dir);
-        let max_scan = 4;
-
-        sweep(&dir, now, max_scan, max_scan);
-        assert!(read_cleanup_cursor(&dir).0 > 0, "a partial sweep persists the cursor");
+    fn cleanup_drains_staging_dirs_without_a_cursor() {
+        let dir = base("drain");
+        let staging = staging_base(&dir);
+        let live_pid: Pid = 22222;
+        let live: Vec<PathBuf> = (0..3).map(|index| staging_dir(&staging, live_pid, index)).collect();
+        let recent: Vec<PathBuf> = (0..3).map(|index| staging_dir(&staging, 33333, index)).collect();
+        let stale: Vec<PathBuf> = (0..6)
+            .map(|index| {
+                let path = staging_dir(&staging, 11111, index);
+                backdate(&path);
+                path
+            })
+            .collect();
+        let now = SystemTime::now();
 
         let mut sweeps = 0;
-        while stale.exists() {
-            assert!(sweeps < 32, "the cursor never reached the stale directory");
-            sweep(&dir, now, max_scan, max_scan);
+        while stale.iter().any(|path| path.exists()) {
+            assert!(sweeps < 32, "bounded sweeps never reached every stale directory");
+            cleanup_stale_staging_dirs_with(
+                &staging,
+                now,
+                STAGING_MAX_AGE,
+                CLEANUP_MAX_SCAN,
+                2,
+                Duration::from_secs(60),
+                |pid| pid == live_pid,
+            );
             sweeps += 1;
         }
-        assert!(persistent.iter().all(|path| path.is_file()));
-
-        let mut wraps = 0;
-        while cursor.exists() {
-            assert!(wraps < 32, "the cursor never wrapped around");
-            sweep(&dir, now, max_scan, max_scan);
-            wraps += 1;
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cleanup_cursor_only_persists_while_entries_remain() {
-        let dir = base("cursor-boundary");
-        std::fs::create_dir_all(&dir).unwrap();
-        let entries = persistent_files(&dir, 4);
-        let cursor = dir.join(CLEANUP_CURSOR_FILE);
-        let now = aged(&dir);
-
-        sweep(&dir, now, 4, 4);
-        assert!(!cursor.exists(), "a directory that fits one window needs no cursor");
-        assert!(entries.iter().all(|path| path.is_file()));
-
-        std::fs::File::create(dir.join("extra.lock")).unwrap();
-        sweep(&dir, now, 4, 4);
-        assert!(cursor.exists(), "a second window persists the cursor");
-        sweep(&dir, now, 4, 4);
-        assert!(!cursor.exists(), "the last window clears the cursor");
+        assert_eq!(
+            sweeps, 3,
+            "each sweep spends its whole entry budget on stale directories"
+        );
+        assert_eq!(live.iter().filter(|path| path.is_dir()).count(), 3);
+        assert_eq!(recent.iter().filter(|path| path.is_dir()).count(), 3);
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 6);
+        assert!(
+            !staging.join(".cleanup-cursor").exists(),
+            "cleanup must not persist a cursor file"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn cleanup_respects_zero_window_and_zero_budget() {
-        let dir = base("cursor-zero-limits");
-        std::fs::create_dir_all(&dir).unwrap();
-        let stale = staging_dir(&dir, 0);
-        let cursor = dir.join(CLEANUP_CURSOR_FILE);
-        let now = aged(&dir);
+        let dir = base("zero-limits");
+        let staging = staging_base(&dir);
+        let stale = staging_dir(&staging, 11111, 0);
+        let now = aged(&stale);
 
-        sweep(&dir, now, 0, CLEANUP_MAX_ENTRIES);
+        sweep(&staging, now, 0, CLEANUP_MAX_ENTRIES);
         assert!(stale.is_dir(), "a zero scan window leaves every entry alone");
-        assert!(!cursor.exists(), "a zero scan window needs no cursor");
 
-        let persistent = persistent_files(&dir, 6);
-        sweep(&dir, now, 4, 0);
+        sweep(&staging, now, CLEANUP_MAX_SCAN, 0);
         assert!(stale.is_dir(), "a zero entry budget removes nothing");
-        assert!(persistent.iter().all(|path| path.is_file()));
-        assert_eq!(read_cleanup_cursor(&dir).0, 4, "the cursor advances without removals");
+
+        sweep(&staging, now, CLEANUP_MAX_SCAN, CLEANUP_MAX_ENTRIES);
+        assert!(!stale.exists(), "the default budgets remove a stale staging directory");
+        assert!(staging.is_dir(), "cleanup never removes the staging base");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cleanup_cursor_walks_a_directory_of_persistent_entries() {
-        let dir = base("cursor-persistent-only");
-        std::fs::create_dir_all(&dir).unwrap();
-        let persistent = persistent_files(&dir, 10);
-        let cursor = dir.join(CLEANUP_CURSOR_FILE);
-        let now = aged(&dir);
-        let max_scan = 4;
-
-        sweep(&dir, now, max_scan, max_scan);
-        assert_eq!(
-            read_cleanup_cursor(&dir),
-            (4, true),
-            "the first window persists the cursor"
-        );
-        sweep(&dir, now, max_scan, max_scan);
-        assert_eq!(
-            read_cleanup_cursor(&dir),
-            (8, true),
-            "the cursor advances across windows without candidates"
-        );
-        sweep(&dir, now, max_scan, max_scan);
-        assert!(!cursor.exists(), "the last window clears the cursor");
-        assert!(persistent.iter().all(|path| path.is_file()));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cleanup_discards_unusable_cursor_offsets() {
-        let cases = [
-            ("garbage", "not-a-number".to_string()),
-            ("zero", "0".to_string()),
-            ("oversized", "1".repeat(64)),
-            ("padded", format!("5{}", " ".repeat(40))),
-        ];
-        for (index, (label, content)) in cases.into_iter().enumerate() {
-            let dir = base(&format!("cursor-unusable-{index}"));
-            std::fs::create_dir_all(&dir).unwrap();
-            let stale = staging_dir(&dir, 0);
-            std::fs::write(dir.join(CLEANUP_CURSOR_FILE), &content).unwrap();
-            let now = aged(&dir);
-
-            assert_eq!(read_cleanup_cursor(&dir), (0, true), "{label} reads as offset zero");
-
-            sweep(&dir, now, CLEANUP_MAX_SCAN, CLEANUP_MAX_ENTRIES);
-            assert!(!stale.exists(), "{label} must not make the sweep skip entries");
-            assert!(!dir.join(CLEANUP_CURSOR_FILE).exists(), "{label} is dropped at the end");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn cleanup_does_not_follow_a_symlinked_cursor() {
-        let dir = base("cursor-symlink");
-        std::fs::create_dir_all(&dir).unwrap();
-        let persistent = persistent_files(&dir, 6);
-        let target = dir.join("cursor-target");
-        std::fs::write(&target, "7").unwrap();
-        std::os::unix::fs::symlink(&target, dir.join(CLEANUP_CURSOR_FILE)).unwrap();
-        let now = aged(&dir);
+    fn ignores_a_symlinked_staging_base() {
+        let dir = base("staging-symlink");
+        let cache = cache(&dir);
+        let target = dir.join("real-staging");
+        let stale = staging_dir(&target, NEVER_LIVE_PID, 0);
+        std::os::unix::fs::symlink(&target, &cache.staging_base).unwrap();
 
-        sweep(&dir, now, 2, 2);
+        let now = aged(&target);
+        sweep(&cache.staging_base, now, CLEANUP_MAX_SCAN, CLEANUP_MAX_ENTRIES);
+        assert!(stale.is_dir(), "a symlinked staging base is not swept");
 
-        assert_eq!(read_cleanup_cursor(&dir), (0, false), "a symlinked cursor is not read");
-        assert_eq!(
-            std::fs::read_to_string(&target).unwrap(),
-            "7",
-            "a symlinked cursor is not written"
+        assert!(
+            cache.create_staging().is_err(),
+            "a symlinked staging base does not create staging directories"
+        );
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+        assert!(std::fs::symlink_metadata(&cache.staging_base).unwrap().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publishes_from_the_staging_base_past_persistent_cache_entries() {
+        let dir = base("publish");
+        let cache = cache(&dir);
+        let staging = staging_base(&dir);
+        let stale: Vec<PathBuf> = (0..4)
+            .map(|index| {
+                let path = staging_dir(&staging, NEVER_LIVE_PID, index);
+                backdate(&path);
+                path
+            })
+            .collect();
+        let persistent: Vec<PathBuf> = (0..300)
+            .map(|index| {
+                let path = dir.join(format!("{index:016x}"));
+                std::fs::create_dir_all(&path).unwrap();
+                path
+            })
+            .collect();
+        let calls = AtomicUsize::new(0);
+        let build = |staging: &Path| {
+            assert_eq!(staging.parent(), Some(cache.staging_base.as_path()));
+            assert!(!cache.dir.exists(), "the build publishes only on rename");
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(rlib(staging), b"rlib").map_err(|e| e.to_string())
+        };
+        let built = ensure_with(&cache, WAIT_TIMEOUT, build).unwrap();
+
+        assert_eq!(built.rlib, cache.rlib.canonicalize().unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            stale.iter().any(|path| !path.exists()),
+            "cleanup always scans the first entry"
+        );
+        for _ in 0..stale.len() {
+            if stale.iter().all(|path| !path.exists()) {
+                break;
+            }
+            ensure_with(&cache, WAIT_TIMEOUT, build).unwrap();
+        }
+        assert!(
+            stale.iter().all(|path| !path.exists()),
+            "stale staging directories are reclaimed"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(staging.is_dir(), "cleanup never removes the staging base");
+        assert!(
+            leftovers(&dir).is_empty(),
+            "the build published out of the staging base"
         );
         assert!(
-            std::fs::symlink_metadata(dir.join(CLEANUP_CURSOR_FILE))
-                .unwrap()
-                .is_symlink(),
-            "the sweep replaced the symlink"
+            persistent.iter().all(|path| path.is_dir()),
+            "persistent cache entries are untouched"
         );
-
-        sweep(&dir, now, CLEANUP_MAX_SCAN, CLEANUP_MAX_ENTRIES);
-        remove_cleanup_cursor(&dir);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "7");
-        assert!(
-            dir.join(CLEANUP_CURSOR_FILE).symlink_metadata().is_ok(),
-            "a symlink is not removed"
-        );
-        assert!(persistent.iter().all(|path| path.is_file()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1476,7 +1239,7 @@ mod tests {
     #[test]
     fn keeps_entries_that_are_not_stale_staging_directories() {
         let dir = base("kept");
-        std::fs::create_dir_all(&dir).unwrap();
+        let staging = staging_base(&dir);
         let dead = 11111;
         let key = "a".repeat(16);
         let mut names: Vec<String> = [
@@ -1496,29 +1259,22 @@ mod tests {
         ]
         .into();
         for name in &names {
-            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::create_dir_all(staging.join(name)).unwrap();
         }
         let target = dir.join("target");
         std::fs::create_dir_all(&target).unwrap();
         let link = format!("{key}.tmp-{dead}-2");
-        std::os::unix::fs::symlink(&target, dir.join(&link)).unwrap();
+        std::os::unix::fs::symlink(&target, staging.join(&link)).unwrap();
         names.push(link);
+        let stale = staging_dir(&staging, dead, 3);
 
-        let modified = std::fs::metadata(&dir).unwrap().modified().unwrap();
-        cleanup_stale_staging_dirs_with(
-            &dir,
-            modified + Duration::from_secs(7200),
-            STAGING_MAX_AGE,
-            CLEANUP_MAX_SCAN,
-            CLEANUP_MAX_ENTRIES,
-            Duration::from_secs(60),
-            0,
-            |_| false,
-        );
+        let now = aged(&stale);
+        sweep(&staging, now, CLEANUP_MAX_SCAN, CLEANUP_MAX_ENTRIES);
         for name in &names {
-            assert!(dir.join(name).symlink_metadata().is_ok(), "{name} was removed");
+            assert!(staging.join(name).symlink_metadata().is_ok(), "{name} was removed");
         }
         assert!(target.is_dir());
+        assert!(!stale.exists(), "the only stale staging directory is removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
