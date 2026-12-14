@@ -48,7 +48,8 @@ fn matches_ci_spec_fixtures() {
                 })
                 .collect();
             let actual = provider_tags(&MapEnv(env));
-            for (key, expected) in pair[1].as_object().unwrap() {
+            let expected_map = pair[1].as_object().unwrap();
+            for (key, expected) in expected_map {
                 let expected = match expected {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
@@ -63,6 +64,13 @@ fn matches_ci_spec_fixtures() {
                 if !matches {
                     failures.push(format!(
                         "{provider}[{index}] {key}: expected {expected:?}, got {actual_value:?}"
+                    ));
+                }
+            }
+            if !expected_map.contains_key("ci.git.merge_commit_sha") {
+                if let Some(unexpected) = actual.get("ci.git.merge_commit_sha") {
+                    failures.push(format!(
+                        "{provider}[{index}] ci.git.merge_commit_sha: expected None, got {unexpected:?}"
                     ));
                 }
             }

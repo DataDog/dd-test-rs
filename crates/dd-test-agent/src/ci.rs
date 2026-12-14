@@ -96,6 +96,7 @@ const USER_SUPPLIED: &[(&str, &str)] = &[
         "git.pull_request.base_branch_sha",
         "DD_GIT_PULL_REQUEST_BASE_BRANCH_SHA",
     ),
+    ("git.commit.head.sha", "DD_GIT_COMMIT_HEAD_SHA"),
 ];
 
 /// CI provider tags with user-supplied git overrides, normalized.
@@ -141,6 +142,40 @@ pub fn normalize(tags: &mut Tags) {
         if let Some(value) = tags.get_mut(key) {
             *value = filter_sensitive_info(value);
         }
+    }
+    for key in [
+        "git.commit.sha",
+        "git.commit.head.sha",
+        "git.pull_request.base_branch_sha",
+        "git.pull_request.base_branch_head_sha",
+        "ci.git.merge_commit_sha",
+    ] {
+        if let Some(value) = tags.get_mut(key) {
+            if is_full_commit_sha(value) {
+                value.make_ascii_lowercase();
+            }
+        }
+    }
+}
+
+fn is_full_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_ascii_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_pull_request_merge_ref(value: &str) -> bool {
+    value
+        .strip_prefix("refs/pull/")
+        .and_then(|rest| rest.strip_suffix("/merge"))
+        .is_some_and(is_ascii_digits)
+}
+
+fn put_merge_commit_sha(tags: &mut Tags, sha: String) {
+    if is_full_commit_sha(&sha) {
+        put(tags, "ci.git.merge_commit_sha", sha);
     }
 }
 
@@ -216,7 +251,8 @@ fn appveyor(e: &Reader<'_>, t: &mut Tags) {
         e.get("APPVEYOR_REPO_NAME")
     };
     put(t, "git.repository_url", repo);
-    put(t, "git.commit.sha", e.get("APPVEYOR_REPO_COMMIT"));
+    let commit = e.get("APPVEYOR_REPO_COMMIT");
+    put(t, "git.commit.sha", commit.clone());
     put(
         t,
         "git.branch",
@@ -241,8 +277,13 @@ fn appveyor(e: &Reader<'_>, t: &mut Tags) {
     put(t, "git.commit.author.name", e.get("APPVEYOR_REPO_COMMIT_AUTHOR"));
     put(t, "git.commit.author.email", e.get("APPVEYOR_REPO_COMMIT_AUTHOR_EMAIL"));
     put(t, "git.pull_request.base_branch", e.get("APPVEYOR_REPO_BRANCH"));
-    put(t, "git.commit.head.sha", e.get("APPVEYOR_PULL_REQUEST_HEAD_COMMIT"));
-    put(t, "pr.number", e.get("APPVEYOR_PULL_REQUEST_NUMBER"));
+    let head = e.get("APPVEYOR_PULL_REQUEST_HEAD_COMMIT");
+    let pr_number = e.get("APPVEYOR_PULL_REQUEST_NUMBER");
+    if is_ascii_digits(&pr_number) && is_full_commit_sha(&head) && !commit.eq_ignore_ascii_case(&head) {
+        put_merge_commit_sha(t, commit);
+    }
+    put(t, "git.commit.head.sha", head);
+    put(t, "pr.number", pr_number);
 }
 
 fn azure_pipelines(e: &Reader<'_>, t: &mut Tags) {
@@ -277,11 +318,17 @@ fn azure_pipelines(e: &Reader<'_>, t: &mut Tags) {
         "git.repository_url",
         e.first(&["SYSTEM_PULLREQUEST_SOURCEREPOSITORYURI", "BUILD_REPOSITORY_URI"]),
     );
+    let source_commit = e.get("SYSTEM_PULLREQUEST_SOURCECOMMITID");
+    let source_version = e.get("BUILD_SOURCEVERSION");
     put(
         t,
         "git.commit.sha",
         e.first(&["SYSTEM_PULLREQUEST_SOURCECOMMITID", "BUILD_SOURCEVERSION"]),
     );
+    put(t, "git.commit.head.sha", source_commit);
+    if e.get("BUILD_REASON") == "PullRequest" && is_pull_request_merge_ref(&e.get("BUILD_SOURCEBRANCH")) {
+        put_merge_commit_sha(t, source_version);
+    }
     put(t, "git.branch", branch);
     put(t, "git.tag", tag);
     put(t, "git.commit.message", e.get("BUILD_SOURCEVERSIONMESSAGE"));
@@ -476,6 +523,9 @@ fn github_actions(e: &Reader<'_>, t: &mut Tags) {
     put(t, "ci.provider.name", "github".into());
     put(t, "git.repository_url", format!("{repository}.git"));
     put(t, "git.commit.sha", sha.clone());
+    if is_pull_request_merge_ref(&e.get("GITHUB_REF")) {
+        put_merge_commit_sha(t, sha.clone());
+    }
     put(t, "git.branch", branch);
     put(t, "git.tag", tag);
     put(t, "ci.workspace_path", e.get("GITHUB_WORKSPACE"));
@@ -542,7 +592,17 @@ fn github_actions(e: &Reader<'_>, t: &mut Tags) {
 fn gitlab(e: &Reader<'_>, t: &mut Tags) {
     put(t, "ci.provider.name", "gitlab".into());
     put(t, "git.repository_url", e.get("CI_REPOSITORY_URL"));
-    put(t, "git.commit.sha", e.get("CI_COMMIT_SHA"));
+    let commit = e.get("CI_COMMIT_SHA");
+    let pr_number = e.get("CI_MERGE_REQUEST_IID");
+    put(t, "git.commit.sha", commit.clone());
+    if !pr_number.trim().is_empty()
+        && matches!(
+            e.get("CI_MERGE_REQUEST_EVENT_TYPE").as_str(),
+            "merged_result" | "merge_train"
+        )
+    {
+        put_merge_commit_sha(t, commit);
+    }
     put(t, "git.branch", e.first(&["CI_COMMIT_BRANCH", "CI_COMMIT_REF_NAME"]));
     put(t, "git.tag", e.get("CI_COMMIT_TAG"));
     put(t, "ci.workspace_path", e.get("CI_PROJECT_DIR"));
@@ -673,7 +733,12 @@ fn travis(e: &Reader<'_>, t: &mut Tags) {
     }
     put(t, "ci.provider.name", "travisci".into());
     put(t, "git.repository_url", format!("https://github.com/{slug}.git"));
-    put(t, "git.commit.sha", e.get("TRAVIS_COMMIT"));
+    let commit = e.get("TRAVIS_COMMIT");
+    let pr_number = e.get("TRAVIS_PULL_REQUEST");
+    put(t, "git.commit.sha", commit.clone());
+    if e.get("TRAVIS_EVENT_TYPE") == "pull_request" && is_ascii_digits(&pr_number) {
+        put_merge_commit_sha(t, commit);
+    }
     put(t, "git.tag", e.get("TRAVIS_TAG"));
     put(
         t,
@@ -1487,6 +1552,217 @@ mod tests {
         assert_eq!(normalize_ref("refs/heads/main"), "main");
         assert_eq!(normalize_ref("origin/tags/v1"), "v1");
         assert_eq!(normalize_ref("feature/x"), "feature/x");
+    }
+
+    #[test]
+    fn normalizes_commit_shas_and_head_override() {
+        let sha1 = "B9F0FB3FDBb94c9d24b2c75b49663122a529e123";
+        let sha256 = "0123456789ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef";
+        let env = MapEnv(Tags::from([
+            ("DD_GIT_COMMIT_SHA".into(), sha1.into()),
+            ("DD_GIT_COMMIT_HEAD_SHA".into(), sha256.into()),
+            ("DD_GIT_PULL_REQUEST_BASE_BRANCH_SHA".into(), "NOT-A-SHA".into()),
+        ]));
+        let tags = provider_tags(&env);
+        assert_eq!(tags["git.commit.sha"], sha1.to_ascii_lowercase());
+        assert_eq!(tags["git.commit.head.sha"], sha256.to_ascii_lowercase());
+        assert_eq!(tags["git.pull_request.base_branch_sha"], "NOT-A-SHA");
+    }
+
+    #[test]
+    fn extracts_merge_commit_sha_only_for_valid_merge_builds() {
+        let merge = "B9F0FB3FDBb94c9d24b2c75b49663122a529e123";
+        let merge_lower = merge.to_ascii_lowercase();
+        let head = "724FACA55Efebf66fc15bfccc34577c64c5480bd";
+        let head_lower = head.to_ascii_lowercase();
+
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], Option<&'a str>);
+        let cases: &[Case<'_>] = &[
+            (
+                "appveyor merge",
+                &[
+                    ("APPVEYOR", "true"),
+                    ("APPVEYOR_REPO_COMMIT", merge),
+                    ("APPVEYOR_PULL_REQUEST_NUMBER", "42"),
+                    ("APPVEYOR_PULL_REQUEST_HEAD_COMMIT", head),
+                ],
+                Some(merge_lower.as_str()),
+            ),
+            (
+                "appveyor same revision",
+                &[
+                    ("APPVEYOR", "true"),
+                    ("APPVEYOR_REPO_COMMIT", merge),
+                    ("APPVEYOR_PULL_REQUEST_NUMBER", "42"),
+                    ("APPVEYOR_PULL_REQUEST_HEAD_COMMIT", merge_lower.as_str()),
+                ],
+                None,
+            ),
+            (
+                "appveyor non-numeric pr",
+                &[
+                    ("APPVEYOR", "true"),
+                    ("APPVEYOR_REPO_COMMIT", merge),
+                    ("APPVEYOR_PULL_REQUEST_NUMBER", "false"),
+                    ("APPVEYOR_PULL_REQUEST_HEAD_COMMIT", head),
+                ],
+                None,
+            ),
+            (
+                "appveyor invalid head",
+                &[
+                    ("APPVEYOR", "true"),
+                    ("APPVEYOR_REPO_COMMIT", merge),
+                    ("APPVEYOR_PULL_REQUEST_NUMBER", "42"),
+                    ("APPVEYOR_PULL_REQUEST_HEAD_COMMIT", "invalid"),
+                ],
+                None,
+            ),
+            (
+                "azure merge",
+                &[
+                    ("TF_BUILD", "True"),
+                    ("BUILD_REASON", "PullRequest"),
+                    ("BUILD_SOURCEBRANCH", "refs/pull/42/merge"),
+                    ("BUILD_SOURCEVERSION", merge),
+                    ("SYSTEM_PULLREQUEST_SOURCECOMMITID", head),
+                ],
+                Some(merge_lower.as_str()),
+            ),
+            (
+                "azure non-pr reason",
+                &[
+                    ("TF_BUILD", "True"),
+                    ("BUILD_REASON", "IndividualCI"),
+                    ("BUILD_SOURCEBRANCH", "refs/pull/42/merge"),
+                    ("BUILD_SOURCEVERSION", merge),
+                    ("SYSTEM_PULLREQUEST_SOURCECOMMITID", head),
+                ],
+                None,
+            ),
+            (
+                "azure non-merge ref",
+                &[
+                    ("TF_BUILD", "True"),
+                    ("BUILD_REASON", "PullRequest"),
+                    ("BUILD_SOURCEBRANCH", "refs/heads/feature"),
+                    ("BUILD_SOURCEVERSION", merge),
+                    ("SYSTEM_PULLREQUEST_SOURCECOMMITID", head),
+                ],
+                None,
+            ),
+            (
+                "azure invalid merge sha",
+                &[
+                    ("TF_BUILD", "True"),
+                    ("BUILD_REASON", "PullRequest"),
+                    ("BUILD_SOURCEBRANCH", "refs/pull/42/merge"),
+                    ("BUILD_SOURCEVERSION", "invalid"),
+                    ("SYSTEM_PULLREQUEST_SOURCECOMMITID", head),
+                ],
+                None,
+            ),
+            (
+                "github merge",
+                &[("GITHUB_SHA", merge), ("GITHUB_REF", "refs/pull/42/merge")],
+                Some(merge_lower.as_str()),
+            ),
+            (
+                "github head ref",
+                &[("GITHUB_SHA", merge), ("GITHUB_REF", "refs/pull/42/head")],
+                None,
+            ),
+            (
+                "github invalid sha",
+                &[("GITHUB_SHA", "invalid"), ("GITHUB_REF", "refs/pull/42/merge")],
+                None,
+            ),
+            (
+                "gitlab merged_result",
+                &[
+                    ("GITLAB_CI", "true"),
+                    ("CI_COMMIT_SHA", merge),
+                    ("CI_MERGE_REQUEST_IID", "42"),
+                    ("CI_MERGE_REQUEST_EVENT_TYPE", "merged_result"),
+                ],
+                Some(merge_lower.as_str()),
+            ),
+            (
+                "gitlab merge_train",
+                &[
+                    ("GITLAB_CI", "true"),
+                    ("CI_COMMIT_SHA", merge),
+                    ("CI_MERGE_REQUEST_IID", "42"),
+                    ("CI_MERGE_REQUEST_EVENT_TYPE", "merge_train"),
+                ],
+                Some(merge_lower.as_str()),
+            ),
+            (
+                "gitlab detached",
+                &[
+                    ("GITLAB_CI", "true"),
+                    ("CI_COMMIT_SHA", merge),
+                    ("CI_MERGE_REQUEST_IID", "42"),
+                    ("CI_MERGE_REQUEST_EVENT_TYPE", "detached"),
+                ],
+                None,
+            ),
+            (
+                "gitlab missing iid",
+                &[
+                    ("GITLAB_CI", "true"),
+                    ("CI_COMMIT_SHA", merge),
+                    ("CI_MERGE_REQUEST_EVENT_TYPE", "merged_result"),
+                ],
+                None,
+            ),
+            (
+                "travis pull_request",
+                &[
+                    ("TRAVIS", "true"),
+                    ("TRAVIS_COMMIT", merge),
+                    ("TRAVIS_EVENT_TYPE", "pull_request"),
+                    ("TRAVIS_PULL_REQUEST", "42"),
+                ],
+                Some(merge_lower.as_str()),
+            ),
+            (
+                "travis push",
+                &[
+                    ("TRAVIS", "true"),
+                    ("TRAVIS_COMMIT", merge),
+                    ("TRAVIS_EVENT_TYPE", "push"),
+                    ("TRAVIS_PULL_REQUEST", "42"),
+                ],
+                None,
+            ),
+            (
+                "travis invalid sha",
+                &[
+                    ("TRAVIS", "true"),
+                    ("TRAVIS_COMMIT", "invalid"),
+                    ("TRAVIS_EVENT_TYPE", "pull_request"),
+                    ("TRAVIS_PULL_REQUEST", "42"),
+                ],
+                None,
+            ),
+        ];
+
+        for (name, vars, expected) in cases {
+            let env = MapEnv(vars.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect());
+            let tags = provider_tags(&env);
+            assert_eq!(
+                tags.get("ci.git.merge_commit_sha").map(String::as_str),
+                *expected,
+                "{name}"
+            );
+            if *name == "azure merge" {
+                assert_eq!(
+                    tags.get("git.commit.head.sha").map(String::as_str),
+                    Some(head_lower.as_str())
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

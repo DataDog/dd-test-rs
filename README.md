@@ -120,6 +120,7 @@ Git metadata is detected from your CI provider and your local checkout. These va
 | `DD_GIT_COMMIT_AUTHOR_NAME`, `DD_GIT_COMMIT_AUTHOR_EMAIL`, `DD_GIT_COMMIT_AUTHOR_DATE` | Commit author. |
 | `DD_GIT_COMMIT_COMMITTER_NAME`, `DD_GIT_COMMIT_COMMITTER_EMAIL`, `DD_GIT_COMMIT_COMMITTER_DATE` | Commit committer. |
 | `DD_GIT_PULL_REQUEST_BASE_BRANCH`, `DD_GIT_PULL_REQUEST_BASE_BRANCH_SHA` | Pull request base branch and its SHA. |
+| `DD_GIT_COMMIT_HEAD_SHA` | Pull request head commit SHA. |
 
 ### Advanced
 
