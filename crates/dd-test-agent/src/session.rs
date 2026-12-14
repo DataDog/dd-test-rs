@@ -154,10 +154,7 @@ impl AgentSession {
                 .collect(),
         };
         let transport = match Transport::new(&config, cache.clone()) {
-            Ok(transport) => {
-                transport.warm_up(Intake::TestCycle);
-                Some(transport)
-            }
+            Ok(transport) => Some(transport),
             Err(error) => {
                 warn!("test results will not be sent to Datadog: {error}");
                 None
@@ -680,6 +677,10 @@ fn os_version() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     #[test]
     fn names_sessions_like_other_libraries() {
@@ -794,5 +795,145 @@ mod tests {
             repository_name("git@github.com:DataDog/dd-test-rs").as_deref(),
             Some("dd-test-rs")
         );
+    }
+
+    const SETTINGS: &str = r#"{"data":{"attributes":{}}}"#;
+
+    const SETTINGS_PATH: &str = "/api/v2/libraries/tests/services/setting";
+
+    #[derive(Default)]
+    struct Requests {
+        heads: AtomicUsize,
+        settings: AtomicUsize,
+        uploads: AtomicUsize,
+        upload_bytes: AtomicUsize,
+        answered: AtomicUsize,
+        poisoned: AtomicUsize,
+        unexpected: AtomicUsize,
+    }
+
+    fn poisoning_server() -> (String, Arc<Requests>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Requests::default());
+        let recorder = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let requests = Arc::clone(&recorder);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut poisoned = false;
+                    while let Some((method, path, length)) = read_request(&mut reader) {
+                        match (method.as_str(), path.as_str()) {
+                            ("HEAD", _) => {
+                                requests.heads.fetch_add(1, Ordering::SeqCst);
+                                poisoned = true;
+                                let _ = reader
+                                    .get_mut()
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                                continue;
+                            }
+                            ("POST", "/api/v2/citestcycle") => {
+                                requests.uploads.fetch_add(1, Ordering::SeqCst);
+                                requests.upload_bytes.fetch_add(length, Ordering::SeqCst);
+                            }
+                            ("POST", SETTINGS_PATH) => {
+                                requests.settings.fetch_add(1, Ordering::SeqCst);
+                            }
+                            _ => {
+                                requests.unexpected.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        if poisoned {
+                            requests.poisoned.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(150));
+                            return;
+                        }
+                        requests.answered.fetch_add(1, Ordering::SeqCst);
+                        let _ = write!(
+                            reader.get_mut(),
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{SETTINGS}",
+                            SETTINGS.len()
+                        );
+                    }
+                });
+            }
+        });
+        (url, requests)
+    }
+
+    fn read_request(reader: &mut BufReader<TcpStream>) -> Option<(String, String, usize)> {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let mut parts = line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).ok()? == 0 {
+                return None;
+            }
+            if header.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().ok()?;
+                }
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).ok()?;
+        Some((method, path, length))
+    }
+
+    #[test]
+    fn starting_a_session_does_not_poison_the_first_upload() {
+        let (url, requests) = poisoning_server();
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_CIVISIBILITY_AGENTLESS_URL" => Some(url.clone()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("false".into()),
+            _ => None,
+        });
+        let hello = Hello {
+            module: "m".into(),
+            crate_name: "c".into(),
+            binary: "b".into(),
+            rustc_version: "1.88.0".into(),
+            library_version: "0.0.0".into(),
+            command: "cargo test".into(),
+            working_dir: std::env::temp_dir()
+                .join(format!("dd-test-session-{:x}", new_id()))
+                .to_string_lossy()
+                .to_string(),
+            parent_pid: None,
+        };
+        let (mut session, _) = AgentSession::start(&hello, config);
+        std::thread::sleep(Duration::from_millis(200));
+        session.record(TestRecord {
+            trace_id: 1,
+            span_id: 2,
+            suite: "s".into(),
+            name: "t".into(),
+            source_file: None,
+            start_line: 0,
+            end_line: 0,
+            start: 0,
+            duration: 1_000_000,
+            tags: BTreeMap::new(),
+            error: None,
+            outcome: Some(Status::Pass),
+        });
+        session.finish(Some(Finish::default()));
+        assert_eq!(requests.heads.load(Ordering::SeqCst), 0);
+        assert_eq!(requests.settings.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.uploads.load(Ordering::SeqCst), 1);
+        assert!(requests.upload_bytes.load(Ordering::SeqCst) > 0);
+        assert_eq!(requests.poisoned.load(Ordering::SeqCst), 0);
+        assert_eq!(requests.answered.load(Ordering::SeqCst), 2);
+        assert_eq!(requests.unexpected.load(Ordering::SeqCst), 0);
     }
 }
