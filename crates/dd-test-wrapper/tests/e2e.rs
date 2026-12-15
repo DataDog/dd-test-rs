@@ -2019,7 +2019,16 @@ impl TempRepo {
     }
 
     fn run(&self, args: &[&str]) -> Run {
-        let (mut command, read_cache, recorded) = command_in(&self.dir, Recorded::default(), args, &[]);
+        // The package is rebuilt by every run, so a target directory of its own keeps
+        // a concurrent run from replacing the binaries this one is executing.
+        let target_dir = self.dir.join("target");
+        let target_dir = target_dir.to_str().unwrap();
+        let (mut command, read_cache, recorded) = command_in(
+            &self.dir,
+            Recorded::default(),
+            args,
+            &[("CARGO_TARGET_DIR", target_dir)],
+        );
         let output = command.output().unwrap();
         Run {
             output,
