@@ -145,7 +145,11 @@ Git metadata is detected from your CI provider and your local checkout. These va
 - Tests marked `#[ignore]` are reported as skipped, with their reason when you give one.
 - When you filter tests, test binaries without a matching test are not reported.
 - The wrapper works with `RUSTC_WRAPPER` tools such as sccache. Dependencies stay cached, but workspace crates are not.
-- Retries run in the same process, right after the failed execution. A retried test shares process state, such as statics, with its earlier executions.
+- Retries run in a new process of the same test binary, so a retried execution starts from the state the binary had before any test ran: statics, `OnceLock`s, runtimes and servers are fresh, and `std::process::id()` returns a new id. The first execution of a test runs in the test process.
+- A retried execution does not see the state its earlier executions left in the process, such as a counter in a static. Move that state outside the process, such as to a file, when a retry needs it.
+- A retried execution runs the test body on a thread with the test's name, like libtest, honoring `RUST_MIN_STACK`. Its output is shown with the other output of the test, and it goes straight to the terminal with `--nocapture`.
+- A retry process that crashes, is killed, or exits before it reports its result makes that execution fail, with an `error.type` of `signal` or `exit`.
+- If a new process cannot start, the retry runs in the test process and a warning explains why.
 
 ### cargo nextest
 

@@ -7,8 +7,9 @@
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,9 @@ const KNOWN_TESTS: &str = r#"{"data":{"attributes":{"tests":{"basic-fixture":{
 const TEST_MANAGEMENT: &str = r#"{"data":{"attributes":{"modules":{"basic-fixture":{"suites":{
 "integration":{"tests":{"fails":{"properties":{"quarantined":true}}}},
 "basic::tests":{"tests":{"passes":{"properties":{"disabled":true}}}}}}}}}}"#;
+
+const ATTEMPT_TO_FIX: &str = r#"{"data":{"attributes":{"modules":{"basic-fixture":{"suites":{
+"basic::tests":{"tests":{"process_global_state":{"properties":{"attempt_to_fix":true}}}}}}}}}}"#;
 
 /// The variables that identify a CI provider, removed so that runs in CI report like local runs.
 const CI_PROVIDER_VARS: &[&str] = &[
@@ -179,6 +183,53 @@ fn run_fixture_with_upload_delay(args: &[&str], env: &[(&str, &str)], upload_del
 }
 
 fn run_fixture_against(intake: Recorded, args: &[&str], env: &[(&str, &str)]) -> Run {
+    let (mut command, read_cache, recorded) = fixture_command(intake, args, env);
+    let output = command.output().unwrap();
+    Run {
+        output,
+        recorded,
+        read_cache,
+    }
+}
+
+/// Runs the fixture and fails when it outlives `deadline`.
+#[cfg(unix)]
+fn run_fixture_within(intake: Recorded, args: &[&str], env: &[(&str, &str)], deadline: Duration) -> Run {
+    let (mut command, read_cache, recorded) = fixture_command(intake, args, env);
+    let stdout = fresh_path("fixture-stdout");
+    let stderr = fresh_path("fixture-stderr");
+    command
+        .stdout(Stdio::from(std::fs::File::create(&stdout).unwrap()))
+        .stderr(Stdio::from(std::fs::File::create(&stderr).unwrap()));
+    let mut child = command.spawn().unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the run did not finish within {deadline:?}:\n{}{}",
+                String::from_utf8_lossy(&std::fs::read(&stdout).unwrap_or_default()),
+                String::from_utf8_lossy(&std::fs::read(&stderr).unwrap_or_default())
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Run {
+        output: std::process::Output {
+            status,
+            stdout: std::fs::read(&stdout).unwrap_or_default(),
+            stderr: std::fs::read(&stderr).unwrap_or_default(),
+        },
+        recorded,
+        read_cache,
+    }
+}
+
+fn fixture_command(intake: Recorded, args: &[&str], env: &[(&str, &str)]) -> (Command, PathBuf, Arc<Mutex<Recorded>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let recorded = Arc::new(Mutex::new(intake));
@@ -192,7 +243,7 @@ fn run_fixture_against(intake: Recorded, args: &[&str], env: &[(&str, &str)]) ->
     for var in CI_PROVIDER_VARS {
         command.env_remove(var);
     }
-    let output = command
+    command
         .args(args)
         .current_dir(root.join("fixtures/basic"))
         .env("CARGO_TARGET_DIR", root.join("target/e2e"))
@@ -203,14 +254,13 @@ fn run_fixture_against(intake: Recorded, args: &[&str], env: &[(&str, &str)]) ->
         .env("DD_GIT_REPOSITORY_URL", "https://github.com/DataDog/dd-test-rs.git")
         .env("DD_GIT_COMMIT_SHA", "0123456789abcdef0123456789abcdef01234567")
         .env_remove("RUSTC_WRAPPER")
+        // The fixture proves a retry does not see a variable the run did not set.
+        .env_remove("DD_TEST_E2E_ENV_ADDED")
         .envs(env.iter().copied())
-        .output()
-        .unwrap();
-    Run {
-        output,
-        recorded,
-        read_cache,
-    }
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    (command, read_cache, recorded)
 }
 
 fn events_of<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
@@ -218,6 +268,165 @@ fn events_of<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
         .iter()
         .filter(|e| e.get("type").and_then(Value::as_str) == Some(kind))
         .collect()
+}
+
+/// A file at a path only this run uses, removed when it goes away.
+struct FreshPath(PathBuf);
+
+impl std::ops::Deref for FreshPath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for FreshPath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for FreshPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A file at a path only this run uses, without the lines a previous run left.
+fn fresh_path(name: &str) -> FreshPath {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/e2e/files")
+        .join(format!(
+            "{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let _ = std::fs::remove_file(&path);
+    FreshPath(path)
+}
+
+/// Builds the fixture the way a run does, so a run with a deadline does not spend it compiling
+/// or waiting for the build lock. Returns the test binary the retries run.
+#[cfg(unix)]
+fn build_fixture() -> PathBuf {
+    let (mut command, _, _) = fixture_command(
+        Recorded::default(),
+        &["test", "--lib", "--no-run", "--message-format=json"],
+        &[],
+    );
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "the fixture builds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut binaries: Vec<PathBuf> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|message| message.get("executable").and_then(Value::as_str).map(PathBuf::from))
+        .collect();
+    assert_eq!(binaries.len(), 1, "the build names the test binary");
+    binaries.pop().unwrap()
+}
+
+/// Runs the fixture's test binary as a retry process, and fails when it outlives `deadline`.
+#[cfg(unix)]
+fn run_retry_worker_within(
+    binary: &Path,
+    test: &str,
+    env: &[(&str, &str)],
+    deadline: Duration,
+) -> std::process::Output {
+    let stdout = fresh_path("worker-stdout");
+    let stderr = fresh_path("worker-stderr");
+    let mut child = Command::new(binary)
+        .args(["--ignored", "--exact", test])
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(std::fs::File::create(&stdout).unwrap()))
+        .stderr(Stdio::from(std::fs::File::create(&stderr).unwrap()))
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the retry process did not finish within {deadline:?}:\n{}{}",
+                String::from_utf8_lossy(&std::fs::read(&stdout).unwrap_or_default()),
+                String::from_utf8_lossy(&std::fs::read(&stderr).unwrap_or_default())
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    std::process::Output {
+        status,
+        stdout: std::fs::read(&stdout).unwrap_or_default(),
+        stderr: std::fs::read(&stderr).unwrap_or_default(),
+    }
+}
+
+/// The file whose creation stops the grandchild a retried test leaves running.
+///
+/// Creating it when the test ends lets the grandchild stop without anyone signalling a pid,
+/// which would hit another process once this one is gone. The path goes away with the guard, so
+/// a run whose grandchild never started leaves no file behind.
+struct StopFile(FreshPath);
+
+impl StopFile {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StopFile {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.path(), "");
+    }
+}
+
+fn stop_file(name: &str) -> StopFile {
+    StopFile(fresh_path(name))
+}
+
+/// Runs the ignored tests of the fixture's lib target that the arguments select.
+fn run_ignored(test: &str, arguments: &[&str], env: &[(&str, &str)]) -> Run {
+    let mut args = vec!["test", "--quiet", "--lib", "--", "--ignored", "--exact", test];
+    args.extend_from_slice(arguments);
+    run_fixture(&args, env)
+}
+
+/// The lines the fixture wrote for `test`, as the fields each one holds.
+fn logged(path: &Path, test: &str) -> Vec<Vec<(String, String)>> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            (fields.next()? == test).then(|| {
+                fields
+                    .map(|field| {
+                        let (key, value) = field.split_once('=').unwrap_or((field, ""));
+                        (key.to_string(), value.to_string())
+                    })
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+/// The value of a field of a line the fixture wrote, or "" when it has none.
+fn field<'a>(line: &'a [(String, String)], key: &str) -> &'a str {
+    line.iter()
+        .find(|(name, _)| name == key)
+        .map_or("", |(_, value)| value.as_str())
 }
 
 #[test]
@@ -386,9 +595,16 @@ fn ensure_time_disables_retries_and_report_time_keeps_them() {
             "tests::nested::deep",
         ]
     };
-    let env = [("RUSTC_BOOTSTRAP", "1")];
+    let ensure_counter = fresh_path("ensure-time-counter");
+    let report_counter = fresh_path("report-time-counter");
 
-    let ensure = run_fixture(&args("--ensure-time"), &env);
+    let ensure = run_fixture(
+        &args("--ensure-time"),
+        &[
+            ("RUSTC_BOOTSTRAP", "1"),
+            ("BASIC_FLAKY_COUNTER", ensure_counter.to_str().unwrap()),
+        ],
+    );
     let stderr = String::from_utf8_lossy(&ensure.output.stderr);
     assert!(!ensure.output.status.success(), "the flaky failure is not retried");
     assert!(
@@ -399,7 +615,13 @@ fn ensure_time_disables_retries_and_report_time_keeps_them() {
     assert_eq!(tests_named(&recorded.events, "basic::tests", "flaky_once").len(), 1);
     assert_eq!(tests_named(&recorded.events, "basic::tests::nested", "deep").len(), 1);
 
-    let report = run_fixture(&args("--report-time"), &env);
+    let report = run_fixture(
+        &args("--report-time"),
+        &[
+            ("RUSTC_BOOTSTRAP", "1"),
+            ("BASIC_FLAKY_COUNTER", report_counter.to_str().unwrap()),
+        ],
+    );
     let stderr = String::from_utf8_lossy(&report.output.stderr);
     assert!(report.output.status.success(), "{stderr}");
     assert!(
@@ -409,6 +631,784 @@ fn ensure_time_disables_retries_and_report_time_keeps_them() {
     let recorded = report.recorded.lock().unwrap();
     assert_eq!(tests_named(&recorded.events, "basic::tests", "flaky_once").len(), 2);
     assert_eq!(tests_named(&recorded.events, "basic::tests::nested", "deep").len(), 3);
+}
+
+#[test]
+fn retries_run_in_a_new_process_with_fresh_state() {
+    let log = fresh_path("fresh-state-auto-test-retries");
+    let run = run_ignored(
+        "tests::process_global_state",
+        &["tests::process_probe"],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("BASIC_FAIL_FIRST", "1"),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "{stderr}");
+
+    let probe = logged(&log, "tests::process_probe");
+    assert_eq!(probe.len(), 1, "the probe runs once");
+    let executions = logged(&log, "tests::process_global_state");
+    assert_eq!(executions.len(), 2, "the failed execution and its retry");
+    assert_eq!(
+        field(&probe[0], "pid"),
+        field(&executions[0], "pid"),
+        "the first execution runs in the test process"
+    );
+    assert_ne!(
+        field(&executions[1], "pid"),
+        field(&executions[0], "pid"),
+        "the retry runs in a new process"
+    );
+    for execution in &executions {
+        assert_eq!(
+            field(execution, "once"),
+            field(execution, "pid"),
+            "the retry starts with an uninitialised OnceLock"
+        );
+        assert_eq!(
+            field(execution, "thread"),
+            "tests::process_global_state",
+            "the body runs on a thread named like the test"
+        );
+    }
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(&recorded.events, "basic::tests", "process_global_state");
+    assert_eq!(events.len(), 2);
+    assert_eq!(meta(events[0], "test.status"), "fail");
+    assert_eq!(meta(events[0], "error.type"), "panic");
+    assert_eq!(meta(events[0], "error.message"), "fails the first 1 executions");
+    assert_eq!(meta(events[0], "test.failure_suppression_reason"), "auto_test_retry");
+    assert_eq!(meta(events[1], "test.status"), "pass");
+    assert_eq!(meta(events[1], "test.is_retry"), "true");
+    assert_eq!(meta(events[1], "test.retry_reason"), "auto_test_retry");
+    assert_eq!(meta(events[1], "test.final_status"), "pass");
+    let sessions = events_of(&recorded.events, "test_session_end");
+    assert_eq!(sessions.len(), 1, "one session for the run");
+    assert_eq!(meta(sessions[0], "test.status"), "pass");
+}
+
+#[test]
+fn early_flake_detection_retries_run_in_a_new_process() {
+    let log = fresh_path("fresh-state-early-flake-detection");
+    let run = run_ignored(
+        "tests::process_global_state",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("BASIC_FAIL_FIRST", "1"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_ENABLED", "false"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "{stderr}");
+
+    let executions = logged(&log, "tests::process_global_state");
+    assert_eq!(
+        executions.len(),
+        2,
+        "early flake detection stops after a pass and a failure"
+    );
+    assert_ne!(
+        field(&executions[1], "pid"),
+        field(&executions[0], "pid"),
+        "the retry runs in a new process"
+    );
+    for execution in &executions {
+        assert_eq!(field(execution, "once"), field(execution, "pid"));
+        assert_eq!(field(execution, "thread"), "tests::process_global_state");
+    }
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(&recorded.events, "basic::tests", "process_global_state");
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| meta(e, "test.is_new") == "true"));
+    assert_eq!(
+        meta(events[0], "test.failure_suppression_reason"),
+        "early_flake_detection"
+    );
+    assert_eq!(meta(events[1], "test.status"), "pass");
+    assert_eq!(meta(events[1], "test.retry_reason"), "early_flake_detection");
+    assert_eq!(meta(events[1], "test.final_status"), "pass");
+}
+
+#[test]
+fn attempt_to_fix_retries_run_in_a_new_process() {
+    let log = fresh_path("fresh-state-attempt-to-fix");
+    let run = run_fixture_against(
+        Recorded {
+            test_management: Some(ATTEMPT_TO_FIX),
+            ..Recorded::default()
+        },
+        &[
+            "test",
+            "--quiet",
+            "--lib",
+            "--",
+            "--ignored",
+            "--exact",
+            "tests::process_global_state",
+        ],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("BASIC_FAIL_FIRST", "0"),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "{stderr}");
+
+    let executions = logged(&log, "tests::process_global_state");
+    assert_eq!(executions.len(), 3, "attempt to fix retries a passing test twice");
+    let mut pids: Vec<&str> = executions.iter().map(|e| field(e, "pid")).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    assert_eq!(pids.len(), 3, "every execution runs in its own process");
+    for execution in &executions {
+        assert_eq!(field(execution, "once"), field(execution, "pid"));
+        assert_eq!(field(execution, "thread"), "tests::process_global_state");
+    }
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(&recorded.events, "basic::tests", "process_global_state");
+    assert_eq!(events.len(), 3);
+    for event in &events {
+        assert_eq!(meta(event, "test.status"), "pass");
+        assert_eq!(meta(event, "test.test_management.is_attempt_to_fix"), "true");
+    }
+    for event in &events[1..] {
+        assert_eq!(meta(event, "test.is_retry"), "true");
+        assert_eq!(meta(event, "test.retry_reason"), "attempt_to_fix");
+    }
+    assert_eq!(meta(events[0], "test.final_status"), "", "the last execution is final");
+    assert_eq!(meta(events[2], "test.final_status"), "pass");
+    assert_eq!(meta(events[2], "test.test_management.attempt_to_fix_passed"), "true");
+}
+
+#[test]
+fn a_retried_test_starts_another_test_binary_without_a_new_session() {
+    let log = fresh_path("starts-another-test-binary");
+    let run = run_ignored(
+        "tests::spawns_its_own_binary",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "{stderr}");
+
+    let executions = logged(&log, "tests::spawns_its_own_binary");
+    assert_eq!(executions.len(), 2);
+    for execution in &executions {
+        assert_eq!(field(execution, "child"), "Some(0)", "the other process ends cleanly");
+        assert_eq!(field(execution, "listed"), "true", "the other process lists the tests");
+    }
+
+    let recorded = run.recorded.lock().unwrap();
+    assert_eq!(
+        events_of(&recorded.events, "test_session_end").len(),
+        1,
+        "the other process reports no session"
+    );
+    assert_eq!(events_of(&recorded.events, "test_module_end").len(), 1);
+    let events = tests_named(&recorded.events, "basic::tests", "spawns_its_own_binary");
+    assert_eq!(events.len(), 2);
+    assert_eq!(meta(events[1], "test.status"), "pass");
+    assert_eq!(meta(events[1], "test.retry_reason"), "auto_test_retry");
+}
+
+#[test]
+fn a_retry_starts_with_the_environment_of_the_run() {
+    let log = fresh_path("retry-environment-restored");
+    let run = run_ignored(
+        "tests::retry_starts_with_the_environment_of_the_run",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_TEST_E2E_ENV_KEEP", "original"),
+            ("DD_TEST_E2E_ENV_REMOVE", "present"),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(
+        run.output.status.success(),
+        "the retry sees the environment the run started with: {stderr}"
+    );
+    let executions = logged(&log, "tests::retry_starts_with_the_environment_of_the_run");
+    assert_eq!(executions.len(), 2, "the failed execution and its retry");
+    assert_ne!(
+        field(&executions[1], "pid"),
+        field(&executions[0], "pid"),
+        "the retry runs in a new process"
+    );
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(
+        &recorded.events,
+        "basic::tests",
+        "retry_starts_with_the_environment_of_the_run",
+    );
+    assert_eq!(events.len(), 2);
+    assert_eq!(meta(events[0], "test.status"), "fail");
+    assert_eq!(meta(events[1], "test.status"), "pass");
+    assert_eq!(meta(events[1], "test.retry_reason"), "auto_test_retry");
+}
+
+#[test]
+fn retried_tests_keep_the_environment_of_the_run() {
+    let log = fresh_path("retry-environment");
+    let run = run_ignored(
+        "tests::retry_environment",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("BASIC_ENV_PROBE", "probe-value"),
+            ("DD_TAGS", "team:ci"),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "{stderr}");
+
+    let executions = logged(&log, "tests::retry_environment");
+    assert_eq!(executions.len(), 2);
+    for execution in &executions {
+        assert_eq!(
+            field(execution, "internal"),
+            "none",
+            "the variables that describe the retry job are gone"
+        );
+        assert_eq!(field(execution, "probe"), "probe-value");
+        assert_eq!(field(execution, "tags"), "team:ci");
+    }
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(&recorded.events, "basic::tests", "retry_environment");
+    assert_eq!(events.len(), 2);
+    for event in &events {
+        assert_eq!(meta(event, "team"), "ci", "the tags of the run reach every execution");
+    }
+    assert_eq!(meta(events[1], "test.retry_reason"), "auto_test_retry");
+}
+
+#[test]
+fn should_panic_retries_match_the_expected_message() {
+    let log = fresh_path("should-panic-expected");
+    let run = run_ignored(
+        "tests::panics_as_expected",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_ENABLED", "false"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "{stderr}");
+
+    let executions = logged(&log, "tests::panics_as_expected");
+    assert_eq!(
+        executions.len(),
+        3,
+        "early flake detection runs the new test three times"
+    );
+    assert_ne!(
+        field(&executions[1], "pid"),
+        field(&executions[0], "pid"),
+        "every execution runs in its own process"
+    );
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(&recorded.events, "basic::tests", "panics_as_expected");
+    assert_eq!(events.len(), 3);
+    for event in &events {
+        assert_eq!(meta(event, "test.status"), "pass");
+        assert_eq!(event["content"]["error"], 0);
+    }
+    for event in &events[1..] {
+        assert_eq!(meta(event, "test.retry_reason"), "early_flake_detection");
+    }
+}
+
+#[test]
+fn should_panic_retries_report_what_libtest_reports() {
+    let wrong_message = fresh_path("should-panic-wrong-message");
+    let run = run_ignored(
+        "tests::panics_with_another_message",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", wrong_message.to_str().unwrap()),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_ENABLED", "false"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(
+        !run.output.status.success(),
+        "the panic message is not the expected one: {stderr}"
+    );
+    assert_eq!(logged(&wrong_message, "tests::panics_with_another_message").len(), 3);
+    {
+        let recorded = run.recorded.lock().unwrap();
+        let events = tests_named(&recorded.events, "basic::tests", "panics_with_another_message");
+        assert_eq!(events.len(), 3);
+        for event in &events {
+            assert_eq!(meta(event, "test.status"), "fail");
+            assert_eq!(meta(event, "error.type"), "should_panic");
+            let message = meta(event, "error.message");
+            assert!(message.contains("panic did not contain expected string"), "{message}");
+            assert!(message.contains("small boom"), "{message}");
+            assert!(message.contains("big boom"), "{message}");
+        }
+    }
+
+    let without_panic = fresh_path("should-panic-without-panic");
+    let run = run_ignored(
+        "tests::does_not_panic",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", without_panic.to_str().unwrap()),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_ENABLED", "false"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(!run.output.status.success(), "the body does not panic: {stderr}");
+    assert_eq!(logged(&without_panic, "tests::does_not_panic").len(), 3);
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(&recorded.events, "basic::tests", "does_not_panic");
+    assert_eq!(events.len(), 3);
+    for event in &events {
+        assert_eq!(meta(event, "test.status"), "fail");
+        assert_eq!(meta(event, "error.type"), "should_panic");
+        assert_eq!(meta(event, "error.message"), "test did not panic as expected");
+    }
+}
+
+#[test]
+fn a_retry_matches_the_expected_panic_text_past_the_report_limit() {
+    let log = fresh_path("should-panic-late-needle");
+    let run = run_ignored(
+        "tests::panics_with_a_late_needle",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "{stderr}");
+
+    let executions = logged(&log, "tests::panics_with_a_late_needle");
+    assert_eq!(executions.len(), 2, "the execution that did not panic and its retry");
+    assert_ne!(
+        field(&executions[1], "pid"),
+        field(&executions[0], "pid"),
+        "the retry runs in a new process"
+    );
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(&recorded.events, "basic::tests", "panics_with_a_late_needle");
+    assert_eq!(events.len(), 2);
+    assert_eq!(meta(events[0], "test.status"), "fail");
+    assert_eq!(meta(events[0], "error.type"), "should_panic");
+    assert_eq!(meta(events[1], "test.status"), "pass");
+    assert_eq!(meta(events[1], "test.is_retry"), "true");
+    assert_eq!(meta(events[1], "test.final_status"), "pass");
+}
+
+#[test]
+fn should_panic_is_not_satisfied_by_a_retry_that_exits() {
+    let log = fresh_path("should-panic-exits");
+    let run = run_ignored(
+        "tests::exits_instead_of_panicking",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_ENABLED", "false"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(
+        !run.output.status.success(),
+        "a process that ends without panicking does not satisfy should_panic: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    assert!(
+        stdout.contains("the retry process exited with code 0 before it reported the test's result"),
+        "the run explains why the retry failed: {stdout}"
+    );
+    assert_eq!(logged(&log, "tests::exits_instead_of_panicking").len(), 3);
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(&recorded.events, "basic::tests", "exits_instead_of_panicking");
+    assert_eq!(events.len(), 3);
+    assert_eq!(meta(events[0], "error.type"), "should_panic");
+    for event in &events {
+        assert_eq!(meta(event, "test.status"), "fail");
+    }
+    for event in &events[1..] {
+        assert_eq!(meta(event, "error.type"), "exit");
+    }
+    assert_eq!(meta(events[2], "test.has_failed_all_retries"), "true");
+    assert_eq!(meta(events[2], "test.final_status"), "fail");
+}
+
+#[test]
+fn a_retry_that_ends_the_process_fails_only_its_test() {
+    let cases: &[(&str, &str, &str)] = if cfg!(unix) {
+        &[
+            ("tests::exits_zero_on_retry", "exit", "exited with code 0"),
+            ("tests::exits_one_on_retry", "exit", "exited with code 1"),
+            ("tests::aborts_on_retry", "signal", "terminated by signal 6"),
+        ]
+    } else {
+        &[
+            ("tests::exits_zero_on_retry", "exit", "exited with code 0"),
+            ("tests::exits_one_on_retry", "exit", "exited with code 1"),
+        ]
+    };
+    for (test, kind, message) in cases {
+        let name = test.trim_start_matches("tests::");
+        let log = fresh_path(&format!("ends-the-process-{name}"));
+        let run = run_ignored(
+            test,
+            &["tests::process_probe"],
+            &[
+                ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+                ("BASIC_FAIL_FIRST", "1"),
+                ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+                ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&run.output.stderr);
+        assert!(!run.output.status.success(), "{test}: {stderr}");
+        let stdout = String::from_utf8_lossy(&run.output.stdout);
+        assert!(
+            stdout.contains(message),
+            "{test}: the run explains why the retry failed: {stdout}"
+        );
+        assert_eq!(logged(&log, test).len(), 2, "{test}");
+        assert_eq!(
+            logged(&log, "tests::process_probe").len(),
+            1,
+            "{test}: the passing test runs once"
+        );
+
+        let recorded = run.recorded.lock().unwrap();
+        let passed = tests_named(&recorded.events, "basic::tests", "process_probe");
+        assert_eq!(passed.len(), 1, "{test}: the passing test is reported once");
+        assert_eq!(meta(passed[0], "test.status"), "pass", "{test}");
+        assert_eq!(meta(passed[0], "test.final_status"), "pass", "{test}");
+
+        let events = tests_named(&recorded.events, "basic::tests", name);
+        assert_eq!(events.len(), 2, "{test}");
+        assert_eq!(meta(events[0], "test.status"), "fail", "{test}");
+        assert_eq!(meta(events[0], "test.is_retry"), "", "{test}");
+        assert_eq!(meta(events[1], "test.status"), "fail", "{test}");
+        assert_eq!(meta(events[1], "test.is_retry"), "true", "{test}");
+        assert_eq!(meta(events[1], "error.type"), *kind, "{test}");
+        assert!(
+            meta(events[1], "error.message").contains(message),
+            "{test}: {}",
+            meta(events[1], "error.message")
+        );
+        assert_eq!(meta(events[1], "test.has_failed_all_retries"), "true", "{test}");
+        assert_eq!(meta(events[1], "test.final_status"), "fail", "{test}");
+        let sessions = events_of(&recorded.events, "test_session_end");
+        assert_eq!(sessions.len(), 1, "{test}: the test process reports one session");
+        assert_eq!(meta(sessions[0], "test.status"), "fail", "{test}");
+        assert_eq!(
+            meta(sessions[0], "error.message"),
+            "",
+            "{test}: the test process finishes the session"
+        );
+    }
+}
+
+#[test]
+fn retry_output_follows_the_captured_and_nocapture_modes() {
+    let captured_log = fresh_path("output-captured");
+    let captured = run_ignored(
+        "tests::prints_on_every_execution",
+        &["tests::process_probe"],
+        &[
+            ("BASIC_ATTEMPT_LOG", captured_log.to_str().unwrap()),
+            ("BASIC_FAIL_FIRST", "1"),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&captured.output.stderr);
+    let stdout = String::from_utf8_lossy(&captured.output.stdout);
+    assert!(captured.output.status.success(), "{stderr}");
+    assert!(!stdout.contains("output-marker"), "the output stays captured: {stdout}");
+
+    let shown_log = fresh_path("output-shown");
+    let shown = run_ignored(
+        "tests::prints_on_every_execution",
+        &["--show-output", "tests::process_probe"],
+        &[
+            ("BASIC_ATTEMPT_LOG", shown_log.to_str().unwrap()),
+            ("BASIC_FAIL_FIRST", "1"),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&shown.output.stderr);
+    let stdout = String::from_utf8_lossy(&shown.output.stdout).to_string();
+    assert!(shown.output.status.success(), "{stderr}");
+    let section = stdout
+        .split("---- tests::prints_on_every_execution stdout ----")
+        .nth(1)
+        .unwrap_or_default();
+    assert!(section.contains("output-marker-1"), "{stdout}");
+    assert!(
+        section.contains("output-marker-2"),
+        "the retry output is shown with the output of the test: {stdout}"
+    );
+
+    let failing_log = fresh_path("output-failing");
+    let failing = run_ignored(
+        "tests::prints_on_every_execution",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", failing_log.to_str().unwrap()),
+            ("BASIC_FAIL_FIRST", "2"),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&failing.output.stderr);
+    let stdout = String::from_utf8_lossy(&failing.output.stdout).to_string();
+    assert!(!failing.output.status.success(), "both executions fail: {stderr}");
+    assert!(stdout.contains("output-marker-1"), "{stdout}");
+    assert!(
+        stdout.contains("output-marker-2"),
+        "the output of a failed retry is shown: {stdout}"
+    );
+
+    let streamed_log = fresh_path("output-streamed");
+    let streamed = run_ignored(
+        "tests::prints_on_every_execution",
+        &["--nocapture"],
+        &[
+            ("BASIC_ATTEMPT_LOG", streamed_log.to_str().unwrap()),
+            ("BASIC_FAIL_FIRST", "1"),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&streamed.output.stderr);
+    let stdout = String::from_utf8_lossy(&streamed.output.stdout).to_string();
+    assert!(streamed.output.status.success(), "{stderr}");
+    assert!(stdout.contains("output-marker-1"), "{stdout}");
+    assert!(
+        stdout.contains("output-marker-2"),
+        "--nocapture streams the output of the retry: {stdout}"
+    );
+}
+
+#[test]
+fn a_retry_replays_what_it_printed_without_a_newline() {
+    let log = fresh_path("unflushed-output");
+    let run = run_ignored(
+        "tests::prints_without_a_newline_on_retry",
+        &["--show-output"],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "{stderr}");
+    assert_eq!(logged(&log, "tests::prints_without_a_newline_on_retry").len(), 2);
+
+    let stdout = String::from_utf8_lossy(&run.output.stdout).to_string();
+    let section = stdout
+        .split("---- tests::prints_without_a_newline_on_retry stdout ----")
+        .nth(1)
+        .unwrap_or_default();
+    assert!(
+        section.contains("unflushed-marker-2"),
+        "the output the retry did not flush is replayed with the output of the test: {stdout:?}"
+    );
+}
+
+/// The retry must end while a thread of its own keeps a stream lock it took.
+#[cfg(unix)]
+#[test]
+fn a_retry_that_holds_a_stream_lock_does_not_hold_up_the_run() {
+    build_fixture();
+    for test in [
+        "tests::holds_the_stderr_lock_on_retry",
+        "tests::holds_the_stdout_lock_on_retry",
+    ] {
+        let name = test.trim_start_matches("tests::");
+        let log = fresh_path(name);
+        let run = run_fixture_within(
+            Recorded::default(),
+            &["test", "--quiet", "--lib", "--", "--ignored", "--exact", test],
+            &[
+                ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+                ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+                ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+            ],
+            Duration::from_secs(15),
+        );
+        let stderr = String::from_utf8_lossy(&run.output.stderr);
+        assert!(run.output.status.success(), "{test}: {stderr}");
+
+        let executions = logged(&log, test);
+        assert_eq!(executions.len(), 2, "{test}: the failed execution and its retry");
+        assert_ne!(
+            field(&executions[1], "pid"),
+            field(&executions[0], "pid"),
+            "{test}: the retry runs in a new process"
+        );
+
+        let recorded = run.recorded.lock().unwrap();
+        let events = tests_named(&recorded.events, "basic::tests", name);
+        assert_eq!(events.len(), 2, "{test}");
+        assert_eq!(meta(events[1], "test.status"), "pass", "{test}");
+        assert_eq!(meta(events[1], "test.retry_reason"), "auto_test_retry", "{test}");
+    }
+}
+
+/// The retry must end while a thread of its own keeps the stderr lock it took, even when it has
+/// no result to report.
+#[cfg(unix)]
+#[test]
+fn a_retry_that_cannot_report_does_not_hold_up_the_run() {
+    let binary = build_fixture();
+    let test = "tests::holds_the_stderr_lock_on_retry";
+    let log = fresh_path("retry-cannot-report");
+    std::fs::write(&*log, format!("{test} attempt=1 pid=0 thread=main\n")).unwrap();
+    let output = run_retry_worker_within(
+        &binary,
+        test,
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_TEST_INTERNAL_RETRY_TEST", test),
+            ("DD_TEST_INTERNAL_RETRY_OCCURRENCE", "0"),
+            ("DD_TEST_INTERNAL_RETRY_RESULT", "/dev/null/not-a-report"),
+        ],
+        Duration::from_secs(15),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        logged(&log, test).len(),
+        2,
+        "the retry ran the body that holds the lock: {stderr}"
+    );
+    assert!(
+        !output.status.success(),
+        "the retry reports that it could not write its result: {:?} {stderr}",
+        output.status
+    );
+}
+
+#[test]
+fn retries_keep_the_arguments_of_the_run() {
+    let log = fresh_path("retry-arguments");
+    let run = run_ignored(
+        "tests::keeps_the_arguments",
+        &[],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "{stderr}");
+
+    let executions = logged(&log, "tests::keeps_the_arguments");
+    assert_eq!(executions.len(), 2);
+    assert_eq!(
+        field(&executions[1], "args"),
+        field(&executions[0], "args"),
+        "a retry sees the arguments of the run"
+    );
+    assert!(
+        field(&executions[0], "args").contains("tests::keeps_the_arguments"),
+        "{}",
+        field(&executions[0], "args")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_detached_grandchild_does_not_hold_up_the_run() {
+    build_fixture();
+    let log = fresh_path("grandchild");
+    let ready = fresh_path("grandchild-ready");
+    let stop = stop_file("grandchild-stop");
+    let run = run_fixture_within(
+        Recorded::default(),
+        &[
+            "test",
+            "--quiet",
+            "--lib",
+            "--",
+            "--ignored",
+            "--exact",
+            "tests::leaves_a_grandchild_running",
+        ],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("BASIC_GRANDCHILD_STOP", stop.path().to_str().unwrap()),
+            ("BASIC_GRANDCHILD_READY", ready.to_str().unwrap()),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+        Duration::from_secs(15),
+    );
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(run.output.status.success(), "{stderr}");
+
+    assert!(
+        ready.exists(),
+        "the retry starts the grandchild before it returns, and the grandchild removes the file \
+         it marks itself alive with when it ends, so it outlives the run: {stderr}"
+    );
+    let executions = logged(&log, "tests::leaves_a_grandchild_running");
+    assert_eq!(executions.len(), 2);
+    assert_eq!(field(&executions[0], "grandchild"), "none");
+    assert_ne!(
+        field(&executions[1], "grandchild"),
+        "none",
+        "the retry leaves a process running"
+    );
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(&recorded.events, "basic::tests", "leaves_a_grandchild_running");
+    assert_eq!(events.len(), 2);
+    assert_eq!(meta(events[1], "test.status"), "pass");
+    let sessions = events_of(&recorded.events, "test_session_end");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(meta(sessions[0], "test.status"), "pass");
+    drop(recorded);
+
+    std::fs::write(stop.path(), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the grandchild ends when the file it polls appears"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!stop.path().exists(), "the grandchild removes its stop file");
 }
 
 /// cargo-nextest is required in CI and optional on a developer machine.
@@ -682,8 +1682,72 @@ fn nextest_reports_tests_beside_the_scheduled_one_as_first_executions() {
 }
 
 #[test]
+fn nextest_retries_run_in_a_new_process() {
+    if !has_nextest("nextest_retries_run_in_a_new_process") {
+        return;
+    }
+    let log = fresh_path("nextest-retries");
+    let run = run_fixture(
+        &[
+            "nextest",
+            "run",
+            "--no-fail-fast",
+            "--retries",
+            "0",
+            "--run-ignored",
+            "only",
+            "--lib",
+            "process_global_state",
+        ],
+        &[
+            ("BASIC_ATTEMPT_LOG", log.to_str().unwrap()),
+            ("DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED", "false"),
+            ("DD_CIVISIBILITY_FLAKY_RETRY_COUNT", "1"),
+        ],
+    );
+    let nextest_output = String::from_utf8_lossy(&run.output.stderr).to_string();
+    assert!(!nextest_output.contains("LEAK"), "{nextest_output}");
+    assert!(
+        run.output.status.success(),
+        "the retry passes the test, so nextest passes the run:\n{nextest_output}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while events_of(&run.recorded.lock().unwrap().events, "test_session_end").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "nextest exits before the finalizer reports the session:\n{nextest_output}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let executions = logged(&log, "tests::process_global_state");
+    assert_eq!(executions.len(), 2, "the attempt nextest runs and the retry");
+    assert_ne!(
+        field(&executions[1], "pid"),
+        field(&executions[0], "pid"),
+        "the retry runs in a new process"
+    );
+    assert_eq!(field(&executions[1], "once"), field(&executions[1], "pid"));
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = tests_named(&recorded.events, "basic::tests", "process_global_state");
+    assert_eq!(events.len(), 2);
+    assert_eq!(meta(events[0], "test.status"), "fail");
+    assert_eq!(meta(events[0], "test.failure_suppression_reason"), "auto_test_retry");
+    assert_eq!(meta(events[1], "test.status"), "pass");
+    assert_eq!(meta(events[1], "test.retry_reason"), "auto_test_retry");
+    assert_eq!(meta(events[1], "test.final_status"), "pass");
+    assert_eq!(events_of(&recorded.events, "test_session_end").len(), 1);
+}
+
+#[test]
 fn reports_and_controls_the_fixture() {
-    let run = run_fixture(&["test", "--no-fail-fast", "--quiet"], &[]);
+    let counter = fresh_path("reports-and-controls-counter");
+    let run = run_fixture(
+        &["test", "--no-fail-fast", "--quiet"],
+        &[("BASIC_FLAKY_COUNTER", counter.to_str().unwrap())],
+    );
     let output = &run.output;
     assert!(
         output.status.success(),

@@ -22,6 +22,99 @@ pub type Payload = Box<dyn Any + Send>;
 /// Result of one call of a libtest test function, as seen by `catch_unwind`.
 pub type RawResult = Result<Result<(), String>, Payload>;
 
+/// What a panic left behind, read on the thread that panicked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanicOutcome {
+    /// The payload as text, or `Box<dyn Any>` when it is not a string.
+    pub message: String,
+    pub location: Option<String>,
+    pub backtrace: Option<String>,
+    /// The payload is not a string, so `#[should_panic(expected = ...)]` cannot match it.
+    pub opaque: bool,
+}
+
+impl PanicOutcome {
+    /// Reads the details the panic hook recorded on this thread. Only a test that does not
+    /// expect a panic reports the stack of the panic, so the others do not format it.
+    fn from_payload(payload: &(dyn Any + Send), stack: bool) -> PanicOutcome {
+        let message = panics::payload_message(payload);
+        let opaque = panics::payload_str(payload).is_none();
+        let (location, backtrace) = match panics::take().filter(|details| details.message == message) {
+            Some(details) => (details.location, stack.then(|| details.backtrace.to_string())),
+            None => (None, None),
+        };
+        PanicOutcome {
+            message,
+            location,
+            backtrace,
+            opaque,
+        }
+    }
+
+    fn text(&self) -> Option<&str> {
+        match self.opaque {
+            true => None,
+            false => Some(&self.message),
+        }
+    }
+}
+
+/// How the process that ran a test body ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessExit {
+    /// The `error.type` of the failure: `signal` or `exit`.
+    pub kind: &'static str,
+    pub message: String,
+}
+
+/// What one execution of a test body reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyOutcome {
+    Ok,
+    ReturnedError(String),
+    Panicked(PanicOutcome),
+    /// The process that ran the body ended: before it reported how the body went, or with an
+    /// error after reporting an execution that passes for the test.
+    Exited(ProcessExit),
+}
+
+impl BodyOutcome {
+    /// Reads the outcome of a body that `catch_unwind` just returned on this thread.
+    pub fn from_raw(raw: RawResult, should_panic: &ShouldPanic) -> BodyOutcome {
+        match raw {
+            Ok(Ok(())) => BodyOutcome::Ok,
+            Ok(Err(message)) => BodyOutcome::ReturnedError(message),
+            Err(payload) => BodyOutcome::Panicked(PanicOutcome::from_payload(
+                payload.as_ref(),
+                matches!(should_panic, ShouldPanic::No),
+            )),
+        }
+    }
+}
+
+/// One execution of a test body, and when it ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptExecution {
+    /// Start of the body, in nanoseconds since the Unix epoch.
+    pub start: i64,
+    pub duration: Duration,
+    pub outcome: BodyOutcome,
+}
+
+impl AttemptExecution {
+    pub fn in_process(should_panic: &ShouldPanic, run: impl FnOnce() -> RawResult) -> AttemptExecution {
+        let start = now_nanos();
+        let clock = Instant::now();
+        let raw = run();
+        let duration = clock.elapsed();
+        AttemptExecution {
+            start,
+            duration,
+            outcome: BodyOutcome::from_raw(raw, should_panic),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShouldPanic {
     No,
@@ -160,6 +253,14 @@ impl Session {
         self.pending.load(Ordering::SeqCst)
     }
 
+    /// Whether any planned test can run more than once, so a run without retries does no retry
+    /// setup.
+    pub fn may_retry(&self, plans: &[TestPlan]) -> bool {
+        self.auto_test_retries.is_some()
+            || self.efd.is_some()
+            || plans.iter().any(|plan| plan.properties.attempt_to_fix)
+    }
+
     /// Marks one planned test as finished. Returns true for the last one.
     pub fn complete_one(&self) -> bool {
         self.pending.fetch_sub(1, Ordering::SeqCst) == 1
@@ -181,13 +282,13 @@ impl Session {
     }
 
     /// Runs a planned test with every execution its features require and returns
-    /// the result libtest should see.
+    /// the result libtest should see. `attempt` runs one execution, numbered from 1.
     pub fn run(
         &self,
         test: &TestInfo,
         plan: &TestPlan,
         retryable: bool,
-        attempt: &mut dyn FnMut() -> RawResult,
+        attempt: &mut dyn FnMut(u32) -> AttemptExecution,
     ) -> RawResult {
         let props = plan.properties;
         let mode = match &self.test_management {
@@ -206,13 +307,10 @@ impl Session {
         let mut atr_admitted = false;
         loop {
             panics::clear();
-            let start = now_nanos();
-            let clock = Instant::now();
-            let raw = attempt();
-            let duration = clock.elapsed();
-            let failure = classify(&test.should_panic, &raw);
-            let passed = failure.is_none();
             executions += 1;
+            let executed = attempt(executions);
+            let failure = classify(&test.should_panic, &executed.outcome);
+            let passed = failure.is_none();
             any_pass |= passed;
             any_fail |= !passed;
 
@@ -221,7 +319,7 @@ impl Session {
                     Mode::AttemptToFix(retries) => passed && executions <= retries,
                     Mode::EarlyFlakeDetection => {
                         if executions == 1 {
-                            efd_max_executions = self.efd_executions(duration);
+                            efd_max_executions = self.efd_executions(executed.duration);
                         }
                         executions < efd_max_executions && !(any_pass && any_fail)
                     }
@@ -236,8 +334,8 @@ impl Session {
                     },
                 };
 
-            let mut record = self.record(test, plan, start);
-            record.duration = duration.as_nanos() as i64;
+            let mut record = self.record(test, plan, executed.start);
+            record.duration = executed.duration.as_nanos() as i64;
             let tags = &mut record.tags;
             tags.insert("test.status".into(), if passed { "pass" } else { "fail" }.into());
             if executions > 1 {
@@ -258,7 +356,7 @@ impl Session {
                 } else if (retry || any_pass) && mode == Mode::EarlyFlakeDetection {
                     tags.insert("test.failure_suppression_reason".into(), "early_flake_detection".into());
                 }
-                record.error = Some(error_info(failure, &raw));
+                record.error = Some(error_info(failure));
             }
 
             let verdict = match mode {
@@ -303,7 +401,7 @@ impl Session {
             self.backend.send(record);
 
             if !retry {
-                return libtest_result(verdict, &test.should_panic, raw);
+                return libtest_result(verdict, &test.should_panic, &executed.outcome);
             }
         }
     }
@@ -386,24 +484,21 @@ impl Mode {
 /// Why an execution failed, mirroring libtest's own result calculation.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
-    Panicked,
-    ReturnedError,
+    Panicked(PanicOutcome),
+    ReturnedError(String),
     DidNotPanic,
     WrongPanicMessage(String),
+    /// The process that ran the body ended before it reported how the body went, or with an
+    /// error after reporting an execution that passes for the test.
+    ProcessExited(ProcessExit),
 }
 
-fn payload(raw: &RawResult) -> Option<&(dyn Any + Send)> {
-    match raw {
-        Ok(Ok(())) => None,
-        Ok(Err(message)) => Some(message as &(dyn Any + Send)),
-        Err(payload) => Some(payload.as_ref()),
-    }
-}
-
-pub fn classify(should_panic: &ShouldPanic, raw: &RawResult) -> Option<Failure> {
-    match (should_panic, payload(raw)) {
-        (ShouldPanic::No, None) | (ShouldPanic::Yes, Some(_)) => None,
-        (ShouldPanic::YesWithMessage(expected), Some(payload)) => match panics::payload_str(payload) {
+pub fn classify(should_panic: &ShouldPanic, outcome: &BodyOutcome) -> Option<Failure> {
+    match (should_panic, outcome) {
+        (_, BodyOutcome::Exited(exit)) => Some(Failure::ProcessExited(exit.clone())),
+        (ShouldPanic::No, BodyOutcome::Ok) => None,
+        (ShouldPanic::Yes, BodyOutcome::ReturnedError(_) | BodyOutcome::Panicked(_)) => None,
+        (ShouldPanic::YesWithMessage(expected), BodyOutcome::Panicked(panic)) => match panic.text() {
             Some(message) if message.contains(expected.as_str()) => None,
             Some(message) => Some(Failure::WrongPanicMessage(format!(
                 "panic did not contain expected string\n      panic message: {message:?}\n expected substring: {expected:?}"
@@ -412,48 +507,69 @@ pub fn classify(should_panic: &ShouldPanic, raw: &RawResult) -> Option<Failure> 
                 "expected panic with string value,\n found non-string value\n     expected substring: {expected:?}"
             ))),
         },
-        (_, None) => Some(Failure::DidNotPanic),
-        (ShouldPanic::No, Some(_)) => Some(if matches!(raw, Ok(Err(_))) {
-            Failure::ReturnedError
-        } else {
-            Failure::Panicked
-        }),
+        (ShouldPanic::YesWithMessage(expected), BodyOutcome::ReturnedError(message)) => match message.contains(expected.as_str()) {
+            true => None,
+            false => Some(Failure::WrongPanicMessage(format!(
+                "panic did not contain expected string\n      panic message: {message:?}\n expected substring: {expected:?}"
+            ))),
+        },
+        (_, BodyOutcome::Ok) => Some(Failure::DidNotPanic),
+        (ShouldPanic::No, BodyOutcome::Panicked(panic)) => Some(Failure::Panicked(panic.clone())),
+        (ShouldPanic::No, BodyOutcome::ReturnedError(message)) => Some(Failure::ReturnedError(message.clone())),
     }
 }
 
 /// The result to hand back to libtest so that it reports `pass` as the outcome.
-pub fn libtest_result(pass: bool, should_panic: &ShouldPanic, last: RawResult) -> RawResult {
-    if classify(should_panic, &last).is_none() == pass {
-        return last;
+pub fn libtest_result(pass: bool, should_panic: &ShouldPanic, outcome: &BodyOutcome) -> RawResult {
+    if let (false, BodyOutcome::Exited(exit)) = (pass, outcome) {
+        // The process that ran the body ended, so the failure has no message of its own.
+        println!("{}", exit.message);
+        if !matches!(should_panic, ShouldPanic::No) {
+            // libtest passes a `#[should_panic]` test that panics, and a process that ended
+            // reported no panic, so the test is reported as one that returned without panicking.
+            return Ok(Ok(()));
+        }
+    }
+    if classify(should_panic, outcome).is_none() == pass {
+        return raw_result(outcome);
     }
     match (pass, should_panic) {
-        (true, ShouldPanic::No) | (false, ShouldPanic::Yes | ShouldPanic::YesWithMessage(_)) => Ok(Ok(())),
+        (false, ShouldPanic::Yes | ShouldPanic::YesWithMessage(_)) => Ok(Ok(())),
+        (true, ShouldPanic::No) => Ok(Ok(())),
         (true, ShouldPanic::Yes) => Err(Box::new("")),
         (true, ShouldPanic::YesWithMessage(expected)) => Err(Box::new(expected.clone())),
         (false, ShouldPanic::No) => Ok(Err("test failed".to_string())),
     }
 }
 
-fn error_info(failure: Failure, raw: &RawResult) -> ErrorInfo {
+/// A panic payload that is not a string, rebuilt from the report of a retry process.
+struct NonStringPanic;
+
+fn raw_result(outcome: &BodyOutcome) -> RawResult {
+    match outcome {
+        BodyOutcome::Ok => Ok(Ok(())),
+        BodyOutcome::ReturnedError(message) => Ok(Err(message.clone())),
+        BodyOutcome::Panicked(panic) => match panic.opaque {
+            true => Err(Box::new(NonStringPanic)),
+            false => Err(Box::new(panic.message.clone())),
+        },
+        BodyOutcome::Exited(exit) => Err(Box::new(exit.message.clone())),
+    }
+}
+
+fn error_info(failure: Failure) -> ErrorInfo {
     let (kind, message, stack) = match failure {
-        Failure::Panicked => {
-            let message = payload(raw).map(panics::payload_message).unwrap_or_default();
-            let details = panics::take().filter(|d| d.message == message);
-            let stack = details.map(|d| match d.location {
-                Some(location) => format!("panicked at {location}\n{}", d.backtrace),
-                None => d.backtrace.to_string(),
+        Failure::Panicked(panic) => {
+            let stack = panic.backtrace.map(|backtrace| match panic.location {
+                Some(location) => format!("panicked at {location}\n{backtrace}"),
+                None => backtrace,
             });
-            ("panic", message, stack)
+            ("panic", panic.message, stack)
         }
-        Failure::ReturnedError => {
-            let message = match raw {
-                Ok(Err(message)) => message.clone(),
-                _ => String::new(),
-            };
-            ("error", message, None)
-        }
+        Failure::ReturnedError(message) => ("error", message, None),
         Failure::DidNotPanic => ("should_panic", "test did not panic as expected".to_string(), None),
         Failure::WrongPanicMessage(message) => ("should_panic", message, None),
+        Failure::ProcessExited(exit) => (exit.kind, exit.message, None),
     };
     ErrorInfo {
         kind: kind.to_string(),
@@ -500,29 +616,43 @@ mod tests {
     use crate::protocol::Hello;
     use std::sync::Arc;
 
-    fn panic_with(message: &'static str) -> RawResult {
-        Err(Box::new(message))
+    fn panic_with(message: &'static str) -> BodyOutcome {
+        BodyOutcome::from_raw(Err(Box::new(message)), &ShouldPanic::No)
+    }
+
+    fn ran(raw: RawResult) -> AttemptExecution {
+        AttemptExecution::in_process(&ShouldPanic::No, || raw)
     }
 
     #[test]
     fn classifies_like_libtest() {
         let msg = ShouldPanic::YesWithMessage("boom".into());
-        assert_eq!(classify(&ShouldPanic::No, &Ok(Ok(()))), None);
-        assert_eq!(classify(&ShouldPanic::No, &panic_with("x")), Some(Failure::Panicked));
+        assert_eq!(classify(&ShouldPanic::No, &BodyOutcome::Ok), None);
+        assert!(matches!(
+            classify(&ShouldPanic::No, &panic_with("x")),
+            Some(Failure::Panicked(_))
+        ));
         assert_eq!(
-            classify(&ShouldPanic::No, &Ok(Err("e".into()))),
-            Some(Failure::ReturnedError)
+            classify(&ShouldPanic::No, &BodyOutcome::ReturnedError("e".into())),
+            Some(Failure::ReturnedError("e".into()))
         );
         assert_eq!(classify(&ShouldPanic::Yes, &panic_with("x")), None);
-        assert_eq!(classify(&ShouldPanic::Yes, &Ok(Ok(()))), Some(Failure::DidNotPanic));
+        assert_eq!(
+            classify(&ShouldPanic::Yes, &BodyOutcome::Ok),
+            Some(Failure::DidNotPanic)
+        );
         assert_eq!(classify(&msg, &panic_with("big boom")), None);
-        assert_eq!(classify(&msg, &Err(Box::new(String::from("boom!")))), None);
+        assert_eq!(
+            classify(&msg, &BodyOutcome::ReturnedError("boom!".into())),
+            None,
+            "a returned error is a payload for should_panic"
+        );
         assert!(matches!(
             classify(&msg, &panic_with("bang")),
             Some(Failure::WrongPanicMessage(_))
         ));
         assert!(matches!(
-            classify(&msg, &Err(Box::new(1u8))),
+            classify(&msg, &BodyOutcome::from_raw(Err(Box::new(1u8)), &msg)),
             Some(Failure::WrongPanicMessage(_))
         ));
     }
@@ -535,23 +665,104 @@ mod tests {
             ShouldPanic::YesWithMessage("boom".into()),
         ];
         for should_panic in &cases {
-            for last in [Ok(Ok(())), panic_with("boom"), Ok(Err("e".into()))] {
+            for outcome in [
+                BodyOutcome::Ok,
+                panic_with("boom"),
+                BodyOutcome::ReturnedError("e".into()),
+            ] {
                 for pass in [true, false] {
-                    let result = libtest_result(pass, should_panic, last_clone(&last));
+                    let result = libtest_result(pass, should_panic, &outcome);
+                    let seen = BodyOutcome::from_raw(result, should_panic);
                     assert_eq!(
-                        classify(should_panic, &result).is_none(),
+                        classify(should_panic, &seen).is_none(),
                         pass,
-                        "{should_panic:?} {last:?} {pass}"
+                        "{should_panic:?} {outcome:?} {pass}"
                     );
                 }
             }
         }
     }
 
-    fn last_clone(raw: &RawResult) -> RawResult {
-        match raw {
-            Ok(r) => Ok(r.clone()),
-            Err(p) => Err(Box::new(panics::payload_message(p.as_ref()))),
+    fn exited(kind: &'static str) -> BodyOutcome {
+        BodyOutcome::Exited(ProcessExit {
+            kind,
+            message: "the retry process was terminated by signal 6".into(),
+        })
+    }
+
+    #[test]
+    fn a_process_that_ended_never_satisfies_should_panic() {
+        for should_panic in [
+            ShouldPanic::No,
+            ShouldPanic::Yes,
+            ShouldPanic::YesWithMessage("boom".into()),
+        ] {
+            let failure = classify(&should_panic, &exited("signal"));
+            assert_eq!(
+                failure,
+                Some(Failure::ProcessExited(ProcessExit {
+                    kind: "signal",
+                    message: "the retry process was terminated by signal 6".into(),
+                })),
+                "{should_panic:?}"
+            );
+            let error = error_info(failure.unwrap());
+            assert_eq!(error.kind, "signal");
+            assert_eq!(error.message, "the retry process was terminated by signal 6");
+            assert_eq!(error.stack, None);
+        }
+    }
+
+    #[test]
+    fn a_process_that_ended_fails_libtest() {
+        let failed: RawResult = libtest_result(false, &ShouldPanic::No, &exited("exit"));
+        assert!(matches!(&failed, Err(payload) if panics::payload_str(payload.as_ref()).is_some()));
+        for should_panic in [ShouldPanic::Yes, ShouldPanic::YesWithMessage("boom".into())] {
+            let failed = libtest_result(false, &should_panic, &exited("signal"));
+            assert!(
+                matches!(&failed, Ok(Ok(()))),
+                "libtest fails a should_panic test that returns without panicking"
+            );
+            assert!(
+                classify(&should_panic, &BodyOutcome::from_raw(failed, &should_panic)).is_some(),
+                "{should_panic:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_retry_that_ended_the_process_fails_the_test_through_libtest_result() {
+        for should_panic in [
+            ShouldPanic::No,
+            ShouldPanic::Yes,
+            ShouldPanic::YesWithMessage("boom".into()),
+        ] {
+            let recorder = Arc::new(Recorder::default());
+            let session = Session::start(&hello(), Box::new(Arc::clone(&recorder))).unwrap();
+            let mut test = info("crashes");
+            test.should_panic = should_panic.clone();
+            let plan = session.plan(std::slice::from_ref(&test)).remove(0);
+            let result = session.run(&test, &plan, true, &mut |_| AttemptExecution {
+                start: 1,
+                duration: Duration::from_millis(1),
+                outcome: exited("signal"),
+            });
+            let records = recorder.records.lock().unwrap();
+            assert_eq!(records.len(), 1, "{should_panic:?}");
+            let error = records[0].error.clone().unwrap();
+            assert_eq!(error.kind, "signal", "{should_panic:?}");
+            assert_eq!(error.message, "the retry process was terminated by signal 6");
+            match should_panic {
+                ShouldPanic::No => assert!(
+                    matches!(&result, Err(payload) if panics::payload_str(payload.as_ref())
+                        == Some("the retry process was terminated by signal 6")),
+                    "{should_panic:?}"
+                ),
+                _ => assert!(
+                    matches!(&result, Ok(Ok(()))),
+                    "libtest fails a should_panic test that returns without panicking: {should_panic:?}"
+                ),
+            }
         }
     }
 
@@ -638,13 +849,12 @@ mod tests {
         let test = info("flaky");
         let plan = session.plan(std::slice::from_ref(&test)).remove(0);
         let mut calls = 0;
-        let _ = session.run(&test, &plan, true, &mut || {
+        let _ = session.run(&test, &plan, true, &mut |_| {
             let passed = results[calls];
             calls += 1;
-            if passed {
-                Ok(Ok(()))
-            } else {
-                Ok(Err("fails".into()))
+            match passed {
+                true => ran(Ok(Ok(()))),
+                false => ran(Ok(Err("fails".into()))),
             }
         });
         let records = recorder.records.lock().unwrap().clone();
@@ -664,12 +874,11 @@ mod tests {
         let test = info("flaky");
         let plan = session.plan(std::slice::from_ref(&test)).remove(0);
         let mut calls = 0;
-        let result = session.run(&test, &plan, true, &mut || {
+        let result = session.run(&test, &plan, true, &mut |_| {
             calls += 1;
-            if calls == 1 {
-                Ok(Err("first".into()))
-            } else {
-                Ok(Ok(()))
+            match calls {
+                1 => ran(Ok(Err("first".into()))),
+                _ => ran(Ok(Ok(()))),
             }
         });
         assert!(matches!(result, Ok(Ok(()))));
@@ -698,7 +907,7 @@ mod tests {
         let tests = [info("first"), info("second")];
         let plans = session.plan(&tests);
         for (test, plan) in tests.iter().zip(&plans) {
-            let result = session.run(test, plan, true, &mut || Ok(Err("fails".into())));
+            let result = session.run(test, plan, true, &mut |_| ran(Ok(Err("fails".into()))));
             assert!(matches!(result, Ok(Err(_))));
         }
         let records = recorder.records.lock().unwrap();
@@ -706,7 +915,7 @@ mod tests {
         assert_eq!((executions("first"), executions("second")), (3, 1));
     }
 
-    fn panic_error(attempt: &mut dyn FnMut() -> RawResult) -> ErrorInfo {
+    fn panic_error(attempt: &mut dyn FnMut(u32) -> AttemptExecution) -> ErrorInfo {
         let recorder = Arc::new(Recorder::default());
         let session = Session::start(&hello(), Box::new(Arc::clone(&recorder))).unwrap();
         let test = info("panics");
@@ -718,23 +927,30 @@ mod tests {
 
     #[test]
     fn reports_the_panic_that_failed_the_test() {
-        let error = panic_error(&mut || std::panic::catch_unwind(|| panic!("boom {}", 1)).map(Ok));
+        let error = panic_error(&mut |_| ran(std::panic::catch_unwind(|| panic!("boom {}", 1)).map(Ok)));
         assert_eq!(error.message, "boom 1");
         assert!(error.stack.unwrap().starts_with("panicked at "));
     }
 
     #[test]
     fn ignores_the_details_of_an_earlier_caught_panic() {
-        let error = panic_error(&mut || {
-            std::panic::catch_unwind(|| {
+        let error = panic_error(&mut |_| {
+            ran(std::panic::catch_unwind(|| {
                 assert!(std::panic::catch_unwind(|| panic!("expected")).is_err());
                 let child = std::thread::spawn(|| panic!("actual"));
                 std::panic::resume_unwind(child.join().unwrap_err());
             })
-            .map(Ok)
+            .map(Ok))
         });
         assert_eq!(error.message, "actual");
         assert_eq!(error.stack, None);
+    }
+
+    #[test]
+    fn reports_an_opaque_panic_payload() {
+        let error = panic_error(&mut |_| ran(std::panic::catch_unwind(|| std::panic::panic_any(7u8)).map(Ok)));
+        assert_eq!(error.message, "Box<dyn Any>");
+        assert!(error.stack.is_some());
     }
 
     #[test]
@@ -755,11 +971,11 @@ mod tests {
         let plans = session.plan(&tests);
         for (test, plan) in tests.iter().zip(&plans) {
             let mut calls = 0;
-            let _ = session.run(test, plan, true, &mut || {
+            let _ = session.run(test, plan, true, &mut |_| {
                 calls += 1;
                 match (test.name.as_str(), calls) {
-                    ("fail_then_pass", 1) | ("pass_then_fail", 2) | ("always_fails", _) => Ok(Err("fails".into())),
-                    _ => Ok(Ok(())),
+                    ("fail_then_pass", 1) | ("pass_then_fail", 2) | ("always_fails", _) => ran(Ok(Err("fails".into()))),
+                    _ => ran(Ok(Ok(()))),
                 }
             });
         }
@@ -941,5 +1157,81 @@ mod tests {
             assert_eq!(reported[0].tags, without[0].tags, "{results:?}");
             assert_eq!(reported[0].outcome, without[0].outcome, "{results:?}");
         }
+    }
+
+    #[test]
+    fn each_execution_is_numbered_from_one() {
+        let recorder = Arc::new(Recorder {
+            bootstrap: Bootstrap {
+                auto_test_retries: Some(AutoTestRetries { retries: 2, budget: 10 }),
+                ..Bootstrap::default()
+            },
+            ..Recorder::default()
+        });
+        let session = Session::start(&hello(), Box::new(Arc::clone(&recorder))).unwrap();
+        let test = info("flaky");
+        let plan = session.plan(std::slice::from_ref(&test)).remove(0);
+        let mut numbered = Vec::new();
+        let result = session.run(&test, &plan, true, &mut |execution| {
+            numbered.push(execution);
+            ran(Ok(Err("fails".into())))
+        });
+        assert_eq!(numbered, [1, 2, 3]);
+        assert!(matches!(result, Ok(Err(_))));
+    }
+
+    #[test]
+    fn records_the_timing_of_the_execution() {
+        let recorder = Arc::new(Recorder::default());
+        let session = Session::start(&hello(), Box::new(Arc::clone(&recorder))).unwrap();
+        let test = info("timed");
+        let plan = session.plan(std::slice::from_ref(&test)).remove(0);
+        let executed = AttemptExecution {
+            start: 1_700_000_000_123_456_789,
+            duration: Duration::from_nanos(4_500),
+            outcome: BodyOutcome::Ok,
+        };
+        let _ = session.run(&test, &plan, true, &mut |_| executed.clone());
+        let records = recorder.records.lock().unwrap();
+        assert_eq!(
+            records[0].start, 1_700_000_000_123_456_789,
+            "the body decides the start"
+        );
+        assert_eq!(records[0].duration, 4_500, "the body decides the duration");
+    }
+
+    #[test]
+    fn a_retry_that_ends_the_process_fails_the_test() {
+        let recorder = Arc::new(Recorder {
+            bootstrap: Bootstrap {
+                auto_test_retries: Some(AutoTestRetries { retries: 1, budget: 10 }),
+                ..Bootstrap::default()
+            },
+            ..Recorder::default()
+        });
+        let session = Session::start(&hello(), Box::new(Arc::clone(&recorder))).unwrap();
+        let test = info("crashes");
+        let plan = session.plan(std::slice::from_ref(&test)).remove(0);
+        let mut calls = 0;
+        let result = session.run(&test, &plan, true, &mut |_| {
+            calls += 1;
+            match calls {
+                1 => ran(Ok(Err("fails".into()))),
+                _ => AttemptExecution {
+                    start: 1,
+                    duration: Duration::from_millis(1),
+                    outcome: exited("signal"),
+                },
+            }
+        });
+        assert!(result.is_err(), "the ended process fails the run");
+        let records = recorder.records.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].tags["test.failure_suppression_reason"], "auto_test_retry");
+        let error = records[1].error.clone().unwrap();
+        assert_eq!(error.kind, "signal");
+        assert_eq!(error.message, "the retry process was terminated by signal 6");
+        assert_eq!(records[1].outcome, Some(Status::Fail));
+        assert_eq!(records[1].tags["test.has_failed_all_retries"], "true");
     }
 }
