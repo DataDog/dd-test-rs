@@ -55,6 +55,7 @@ struct Recorded {
     settings_requests: Vec<Value>,
     events: Vec<Value>,
     session_names: Vec<String>,
+    telemetry: Vec<Value>,
 }
 
 fn serve(listener: TcpListener, recorded: Arc<Mutex<Recorded>>) {
@@ -87,6 +88,13 @@ fn handle(stream: TcpStream, recorded: &Mutex<Recorded>) {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
+    if gzip {
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(body.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        body = decoded;
+    }
     if path == "/api/v2/citestcycle" {
         let delay = recorded.lock().unwrap().upload_delay;
         std::thread::sleep(delay);
@@ -106,14 +114,10 @@ fn handle(stream: TcpStream, recorded: &Mutex<Recorded>) {
         if path == "/api/v2/libraries/tests/services/setting" {
             recorded.settings_requests.push(serde_json::from_slice(&body).unwrap());
         }
+        if path == "/api/v2/apmtelemetry" {
+            recorded.telemetry.push(serde_json::from_slice(&body).unwrap());
+        }
         if path == "/api/v2/citestcycle" {
-            if gzip {
-                let mut decoded = Vec::new();
-                flate2::read::GzDecoder::new(body.as_slice())
-                    .read_to_end(&mut decoded)
-                    .unwrap();
-                body = decoded;
-            }
             let payload: Value = rmp_serde::from_slice(&body).unwrap();
             if let Some(name) = payload
                 .pointer("/metadata/test/test_session.name")
@@ -230,13 +234,28 @@ fn run_fixture_within(intake: Recorded, args: &[&str], env: &[(&str, &str)], dea
 }
 
 fn fixture_command(intake: Recorded, args: &[&str], env: &[(&str, &str)]) -> (Command, PathBuf, Arc<Mutex<Recorded>>) {
+    let dir = fixture_root().join("fixtures/basic");
+    command_in(&dir, intake, args, env)
+}
+
+fn fixture_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Cargo runs in `dir`, through the wrapper, and reports to a fake intake of its own.
+fn command_in(
+    dir: &Path,
+    intake: Recorded,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> (Command, PathBuf, Arc<Mutex<Recorded>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let recorded = Arc::new(Mutex::new(intake));
     let server_state = Arc::clone(&recorded);
     std::thread::spawn(move || serve(listener, server_state));
 
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = fixture_root();
     let read_cache = root.join(format!("target/e2e/read-cache/{}", url.rsplit(':').next().unwrap()));
     let _ = std::fs::remove_dir_all(&read_cache);
     let mut command = cargo();
@@ -245,12 +264,16 @@ fn fixture_command(intake: Recorded, args: &[&str], env: &[(&str, &str)]) -> (Co
     }
     command
         .args(args)
-        .current_dir(root.join("fixtures/basic"))
+        .current_dir(dir)
         .env("CARGO_TARGET_DIR", root.join("target/e2e"))
         .env("RUSTC_WORKSPACE_WRAPPER", env!("CARGO_BIN_EXE_dd-test-wrapper"))
         .env("DD_CIVISIBILITY_AGENTLESS_URL", &url)
         .env("DD_API_KEY", "test")
         .env("DD_TEST_READ_CACHE_DIR", &read_cache)
+        // Telemetry is what the code owner tests read, so the environment of the
+        // developer who runs them cannot turn it off or send it elsewhere.
+        .env("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "1")
+        .env_remove("DD_INSTRUMENTATION_TELEMETRY_URL")
         .env("DD_GIT_REPOSITORY_URL", "https://github.com/DataDog/dd-test-rs.git")
         .env("DD_GIT_COMMIT_SHA", "0123456789abcdef0123456789abcdef01234567")
         .env_remove("RUSTC_WRAPPER")
@@ -1847,4 +1870,347 @@ fn reports_and_controls_the_fixture() {
     assert!(sessions
         .iter()
         .all(|s| meta(s, "test.test_management.enabled") == "true"));
+}
+
+/// The package the code owner tests write into a repository of their own, so that
+/// the `CODEOWNERS` they declare is the one the run finds. Its tests live in four
+/// files, which the rules below match differently.
+const OWNERS_MANIFEST: &str = r#"[package]
+name = "owners-fixture"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+name = "owners_fixture"
+"#;
+
+const OWNERS_LIB: &str = r#"#[cfg(test)]
+mod module;
+
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_test_of_the_library() {
+        assert_eq!(super::add(1, 2), 3);
+    }
+}
+"#;
+
+const OWNERS_MODULE: &str = r#"#[test]
+fn a_test_of_a_module() {
+    assert_eq!(2 + 2, 4);
+}
+"#;
+
+const OWNERS_INTEGRATION: &str = r#"#[test]
+fn a_test_of_the_integration_tests() {
+    assert_eq!(2 + 3, 5);
+}
+"#;
+
+const OWNERS_OTHER: &str = r#"#[test]
+fn a_test_that_no_rule_matches() {
+    assert_eq!(4 + 4, 8);
+}
+"#;
+
+/// The suite of each file of the package.
+const OWNED_SUITE: &str = "integration";
+const UNOWNED_SUITE: &str = "other";
+const CLEARED_SUITE: &str = "owners_fixture::tests";
+const SECTION_SUITE: &str = "owners_fixture::module";
+
+/// The rules the two dialects are read with: the last rule of a section that
+/// matches wins, a rule without owners clears the match, and a section adds its
+/// own owners unless an exclusion takes the path out of it.
+const OWNERS_CODEOWNERS: &str = r#"# The last matching rule wins.
+tests/integration.rs @not-this-one
+/tests/integration.rs @integration @second
+
+# A rule without owners clears what the rules before it matched.
+src/lib.rs @library
+src/lib.rs
+
+[Backend]
+src/module.rs @backend
+
+[Frontend]
+src/module.rs @frontend
+!src/module.rs
+"#;
+
+/// The variables that point git at another repository, removed so that the fixture
+/// repository is the one git reads and writes.
+const GIT_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+];
+
+fn git(dir: &Path, args: &[&str]) {
+    let mut command = Command::new("git");
+    command.args([
+        "-c",
+        "user.name=d",
+        "-c",
+        "user.email=d@example.com",
+        "-c",
+        "commit.gpgsign=false",
+    ]);
+    for var in GIT_VARS {
+        command.env_remove(var);
+    }
+    let output = command.args(args).current_dir(dir).output().unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A package of its own, in a git repository of its own, removed when it goes away.
+struct TempRepo {
+    dir: PathBuf,
+}
+
+impl TempRepo {
+    fn new(name: &str) -> TempRepo {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "dd-test-e2e-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut repo = TempRepo { dir };
+        for (path, content) in [
+            ("Cargo.toml", OWNERS_MANIFEST),
+            ("src/lib.rs", OWNERS_LIB),
+            ("src/module.rs", OWNERS_MODULE),
+            ("tests/integration.rs", OWNERS_INTEGRATION),
+            ("tests/other.rs", OWNERS_OTHER),
+        ] {
+            let path = repo.dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+        }
+        git(&repo.dir, &["init", "-q"]);
+        git(&repo.dir, &["add", "-A"]);
+        git(&repo.dir, &["commit", "-qm", "fixture"]);
+        // The wrapper resolves the repository root through git, which reports the
+        // path without the symbolic links of the temporary directory.
+        repo.dir = repo.dir.canonicalize().unwrap();
+        repo
+    }
+
+    fn write_codeowners(&self, content: &str) {
+        let path = self.dir.join(".github/CODEOWNERS");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Run {
+        let (mut command, read_cache, recorded) = command_in(&self.dir, Recorded::default(), args, &[]);
+        let output = command.output().unwrap();
+        Run {
+            output,
+            recorded,
+            read_cache,
+        }
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Waits for the agents to report what `ready` describes, which they send after
+/// the test binaries exit.
+fn wait_until(run: &Run, what: &str, ready: impl Fn(&Recorded) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready(&run.recorded.lock().unwrap()) {
+        assert!(Instant::now() < deadline, "the run reports {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_for_suites(run: &Run) {
+    wait_until(run, "every suite", |recorded| {
+        [CLEARED_SUITE, SECTION_SUITE, OWNED_SUITE, UNOWNED_SUITE]
+            .iter()
+            .all(|suite| {
+                events_of(&recorded.events, "test_suite_end")
+                    .iter()
+                    .any(|event| meta(event, "test.suite") == *suite)
+            })
+    });
+}
+
+/// The tags of each telemetry point the intake received for a metric.
+fn metric_tags(recorded: &Recorded, metric: &str) -> Vec<Vec<String>> {
+    let mut tags = Vec::new();
+    for request in &recorded.telemetry {
+        let messages: &[Value] = match request["request_type"].as_str() {
+            Some("message-batch") => request["payload"].as_array().map(Vec::as_slice).unwrap_or_default(),
+            Some("generate-metrics") => std::slice::from_ref(request),
+            _ => continue,
+        };
+        for message in messages
+            .iter()
+            .filter(|message| message["request_type"] == "generate-metrics")
+        {
+            let series = message
+                .pointer("/payload/series")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for serie in series.iter().filter(|serie| serie["metric"] == metric) {
+                tags.push(
+                    serie["tags"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                );
+            }
+        }
+    }
+    tags
+}
+
+fn has_tag(tags: &[String], tag: &str) -> bool {
+    tags.iter().any(|candidate| candidate == tag)
+}
+
+/// The telemetry points that name a code owner, which only the session may.
+fn points_with_codeowners(points: &[Vec<String>]) -> Vec<&Vec<String>> {
+    points
+        .iter()
+        .filter(|tags| tags.iter().any(|tag| tag.starts_with("has_codeowner")))
+        .collect()
+}
+
+/// Waits for the telemetry of every test binary of the run, three for this package.
+fn wait_for_telemetry(run: &Run) {
+    wait_until(run, "the metrics of every test binary", |recorded| {
+        ["event_created", "event_finished"].into_iter().all(|metric| {
+            metric_tags(recorded, metric)
+                .iter()
+                .filter(|tags| has_tag(tags, "event_type:session"))
+                .count()
+                >= 3
+        })
+    });
+}
+
+/// Checks the code owner tag of both the tests and the end of a suite.
+fn assert_codeowners(events: &[Value], suite: &str, expected: Option<&str>) {
+    let of_suite: Vec<&Value> = events
+        .iter()
+        .filter(|event| matches!(event["type"].as_str(), Some("test" | "test_suite_end")))
+        .filter(|event| meta(event, "test.suite") == suite)
+        .collect();
+    assert!(
+        of_suite.iter().any(|event| event["type"] == "test")
+            && of_suite.iter().any(|event| event["type"] == "test_suite_end"),
+        "the run reports the tests and the end of {suite}"
+    );
+    for event in of_suite {
+        let reported = event
+            .pointer("/content/meta")
+            .and_then(Value::as_object)
+            .and_then(|meta| meta.get("test.codeowners"));
+        assert_eq!(
+            reported.and_then(Value::as_str),
+            expected,
+            "the {} event of {suite}",
+            event["type"]
+        );
+    }
+}
+
+#[test]
+fn reports_the_code_owners_of_the_files_the_tests_live_in() {
+    let repo = TempRepo::new("codeowners");
+    repo.write_codeowners(OWNERS_CODEOWNERS);
+    let run = repo.run(&["test", "--quiet"]);
+    assert!(
+        run.output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.output.stderr)
+    );
+    wait_for_suites(&run);
+    wait_for_telemetry(&run);
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = &recorded.events;
+    assert_codeowners(events, OWNED_SUITE, Some(r#"["@integration","@second"]"#));
+    assert_codeowners(events, SECTION_SUITE, Some(r#"["@backend"]"#));
+    assert_codeowners(events, CLEARED_SUITE, None);
+    assert_codeowners(events, UNOWNED_SUITE, None);
+
+    for metric in ["event_created", "event_finished"] {
+        let points = metric_tags(&recorded, metric);
+        let sessions: Vec<&Vec<String>> = points
+            .iter()
+            .filter(|tags| has_tag(tags, "event_type:session"))
+            .collect();
+        assert!(!sessions.is_empty(), "the run reports the {metric} of its session");
+        assert!(
+            sessions.iter().all(|tags| has_tag(tags, "has_codeowner:true")),
+            "every session of the run declares its code owners: {sessions:?}"
+        );
+        let tagged = points_with_codeowners(&points);
+        assert!(!tagged.is_empty(), "the run reports the {metric} of a code owner");
+        assert!(
+            tagged.iter().all(|tags| has_tag(tags, "event_type:session")),
+            "only the session declares its code owners: {tagged:?}"
+        );
+    }
+}
+
+#[test]
+fn reports_no_code_owners_without_a_codeowners_file() {
+    let repo = TempRepo::new("no-codeowners");
+    let run = repo.run(&["test", "--quiet"]);
+    assert!(
+        run.output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.output.stderr)
+    );
+    wait_for_suites(&run);
+    wait_for_telemetry(&run);
+
+    let recorded = run.recorded.lock().unwrap();
+    let events = &recorded.events;
+    for suite in [OWNED_SUITE, SECTION_SUITE, CLEARED_SUITE, UNOWNED_SUITE] {
+        assert_codeowners(events, suite, None);
+    }
+    for metric in ["event_created", "event_finished"] {
+        let points = metric_tags(&recorded, metric);
+        assert!(
+            !points.is_empty(),
+            "the run reports the {metric} of its tests and session"
+        );
+        let tagged = points_with_codeowners(&points);
+        assert!(tagged.is_empty(), "no metric declares code owners: {tagged:?}");
+        assert!(
+            points.iter().any(|tags| has_tag(tags, "event_type:session")),
+            "the run reports the metric of its session"
+        );
+    }
 }

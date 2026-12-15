@@ -3,6 +3,7 @@
 
 use crate::api::{self, RequestContext, Settings};
 use crate::ci::{self, ProcessEnv, Tags};
+use crate::codeowners::Codeowners;
 use crate::config::Config;
 use crate::event::{encode_payload, Kind, Metadata, Span};
 use crate::ids::{new_id, now_nanos};
@@ -16,7 +17,7 @@ use dd_test_core::protocol::{
 };
 use dd_test_core::{debug, warn};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -71,6 +72,8 @@ pub struct AgentSession {
     command: String,
     working_directory: String,
     repo_root: PathBuf,
+    codeowners: Option<Codeowners>,
+    codeowners_cache: HashMap<String, Option<String>>,
     metadata: Metadata,
     common: Tags,
     session_id: u64,
@@ -93,6 +96,7 @@ impl AgentSession {
             .map(|scope| ReadCache::new(read_cache::default_dir(), &scope, &config, &hello.library_version));
         let tags = ci::collect(&ProcessEnv, provider_tags, &working_dir, cache.as_ref());
         let repo_root = repo_root(tags.get("ci.workspace_path").map(String::as_str), &working_dir);
+        let codeowners = Codeowners::discover(&repo_root);
         let user_service = config.service.clone();
         let service = user_service
             .clone()
@@ -202,6 +206,8 @@ impl AgentSession {
             command: hello.command.clone(),
             working_directory,
             repo_root,
+            codeowners,
+            codeowners_cache: HashMap::new(),
             metadata,
             common,
             session_id: new_id(),
@@ -221,6 +227,7 @@ impl AgentSession {
     /// that the whole run is reported as one session. Runs after `Bootstrap`,
     /// before any test is reported.
     pub fn join_run(&mut self, hello: &Hello) {
+        let has_codeowner = self.codeowners.is_some();
         let context = || nextest::Context {
             service: self.service.clone(),
             env: self.metadata.env.clone(),
@@ -231,6 +238,7 @@ impl AgentSession {
             provider: self.provider.clone(),
             early_flake_detection: self.early_flake_detection,
             test_management: self.test_management,
+            has_codeowner,
             common: self.common.clone(),
         };
         let Some(run) = nextest::join(
@@ -247,6 +255,16 @@ impl AgentSession {
         self.session_id = run.session_id();
         self.module_id = run.module_id();
         self.run = Some(run);
+    }
+
+    /// The `test.codeowners` tag of the file a test lives in, looked up once per file.
+    fn codeowners_for(&mut self, source_file: &str) -> Option<String> {
+        if let Some(tag) = self.codeowners_cache.get(source_file) {
+            return tag.clone();
+        }
+        let tag = codeowners_tag(self.codeowners.as_ref(), source_file);
+        self.codeowners_cache.insert(source_file.to_string(), tag.clone());
+        tag
     }
 
     pub fn record(&mut self, record: TestRecord) {
@@ -267,6 +285,9 @@ impl AgentSession {
             span.set("test.source.file", file.clone());
             span.set_metric("test.source.start", record.start_line as f64);
             span.set_metric("test.source.end", record.end_line as f64);
+            if let Some(tag) = self.codeowners_for(file) {
+                span.set("test.codeowners", tag);
+            }
         }
         span.set_metric("_dd.top_level", 1.0);
         if let Some(t) = &self.telemetry {
@@ -289,13 +310,17 @@ impl AgentSession {
         if let (Some(run), Some(outcome)) = (&mut self.run, record.outcome) {
             run.observe(&record.suite, outcome);
         }
+        let source_file = record.source_file;
         let suite = self.suites.entry(record.suite).or_insert_with(|| SuiteState {
             id: suite_id.unwrap_or_else(new_id),
             start: span.start,
             end,
-            source_file: record.source_file,
+            source_file: None,
             counts: Counts::default(),
         });
+        if suite.source_file.is_none() {
+            suite.source_file = source_file;
+        }
         suite.start = suite.start.min(span.start);
         suite.end = suite.end.max(end);
         span.suite_id = suite.id;
@@ -313,15 +338,20 @@ impl AgentSession {
         // Before sending the test events, so the run does not include the time
         // its uploads take.
         let end = now_nanos();
+        let has_codeowner = self.codeowners.is_some();
         if let Some(run) = self.run.take() {
             self.uploader.close();
             let suites = std::mem::take(&mut self.suites)
                 .into_iter()
-                .map(|(name, suite)| nextest::SuiteEntry {
-                    name,
-                    start: suite.start,
-                    end: suite.end,
-                    source_file: suite.source_file,
+                .map(|(name, suite)| {
+                    let codeowners = suite.source_file.as_deref().and_then(|file| self.codeowners_for(file));
+                    nextest::SuiteEntry {
+                        name,
+                        start: suite.start,
+                        end: suite.end,
+                        source_file: suite.source_file,
+                        codeowners,
+                    }
                 })
                 .collect();
             let faulty = finish.is_some_and(|f| f.efd_faulty);
@@ -338,12 +368,15 @@ impl AgentSession {
             span.duration = suite.end - suite.start;
             span.suite_id = suite.id;
             span.set("test.suite", name);
-            if let Some(file) = suite.source_file {
-                span.set("test.source.file", file);
+            if let Some(file) = &suite.source_file {
+                span.set("test.source.file", file.clone());
+                if let Some(tag) = self.codeowners_for(file) {
+                    span.set("test.codeowners", tag);
+                }
             }
             set_status(&mut span, suite.counts.status());
             self.uploader.send(span);
-            container_events(self.telemetry.as_deref(), "event_type:suite", false);
+            container_events(self.telemetry.as_deref(), "event_type:suite", false, has_codeowner);
         }
         for (kind, name, resource) in [
             (
@@ -371,7 +404,7 @@ impl AgentSession {
             } else {
                 "event_type:session"
             };
-            container_events(self.telemetry.as_deref(), event_type, faulty);
+            container_events(self.telemetry.as_deref(), event_type, faulty, has_codeowner);
         }
         if let Some(t) = &self.telemetry {
             let provider = format!("provider:{}", self.provider);
@@ -415,14 +448,35 @@ impl AgentSession {
     }
 }
 
-pub(crate) fn container_events(telemetry: Option<&Telemetry>, event_type: &str, efd_faulty: bool) {
+pub(crate) fn container_events(telemetry: Option<&Telemetry>, event_type: &str, efd_faulty: bool, has_codeowner: bool) {
     let Some(t) = telemetry else { return };
-    t.count("event_created", &["test_framework:libtest", event_type]);
-    let mut tags = vec!["test_framework:libtest", event_type];
-    if efd_faulty && event_type == "event_type:session" {
-        tags.push("early_flake_detection_abort_reason:faulty");
+    let (created, finished) = container_event_tags(event_type, efd_faulty, has_codeowner);
+    t.count("event_created", &created);
+    t.count("event_finished", &finished);
+}
+
+/// The `test.codeowners` tag of a source file. The harness reports a file of the
+/// repository relative to its root, and a file outside it as it found it.
+fn codeowners_tag(codeowners: Option<&Codeowners>, source_file: &str) -> Option<String> {
+    if Path::new(source_file).is_absolute() {
+        return None;
     }
-    t.count("event_finished", &tags);
+    codeowners?.owners_tag(source_file)
+}
+
+/// The tags of the `event_created` and `event_finished` metrics of a container.
+fn container_event_tags(event_type: &str, efd_faulty: bool, has_codeowner: bool) -> (Vec<&str>, Vec<&str>) {
+    let mut created = vec!["test_framework:libtest", event_type];
+    let mut finished = created.clone();
+    // Only the session counts, so that the run reports the tag once.
+    if has_codeowner && event_type == "event_type:session" {
+        created.push("has_codeowner:true");
+        finished.push("has_codeowner:true");
+    }
+    if efd_faulty && event_type == "event_type:session" {
+        finished.push("early_flake_detection_abort_reason:faulty");
+    }
+    (created, finished)
 }
 
 /// The tags of suites, modules and sessions that do not depend on their status.
@@ -721,6 +775,89 @@ mod tests {
         let expected = String::from_utf8_lossy(&output.stdout).trim().to_string();
         assert!(output.status.success());
         assert_eq!(os_version().as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn the_code_owner_tag_marks_the_session_only() {
+        let (created, finished) = container_event_tags("event_type:session", false, true);
+        assert_eq!(
+            created,
+            ["test_framework:libtest", "event_type:session", "has_codeowner:true"]
+        );
+        assert_eq!(
+            finished,
+            ["test_framework:libtest", "event_type:session", "has_codeowner:true"]
+        );
+
+        for event_type in ["event_type:suite", "event_type:module"] {
+            let (created, finished) = container_event_tags(event_type, false, true);
+            assert_eq!(created, ["test_framework:libtest", event_type]);
+            assert_eq!(finished, ["test_framework:libtest", event_type]);
+        }
+
+        let (created, finished) = container_event_tags("event_type:session", false, false);
+        assert!(!created.contains(&"has_codeowner:true"));
+        assert!(!finished.contains(&"has_codeowner:true"));
+        let (_, finished) = container_event_tags("event_type:session", true, true);
+        assert_eq!(
+            finished,
+            [
+                "test_framework:libtest",
+                "event_type:session",
+                "has_codeowner:true",
+                "early_flake_detection_abort_reason:faulty",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_suite_takes_the_source_file_of_a_test_that_reports_one() {
+        let hello = Hello {
+            module: "m".into(),
+            crate_name: "c".into(),
+            binary: "b".into(),
+            rustc_version: "1.88.0".into(),
+            library_version: "0.0.0".into(),
+            command: "cargo test".into(),
+            working_dir: std::env::temp_dir()
+                .join(format!("dd-test-session-{:x}", new_id()))
+                .to_string_lossy()
+                .to_string(),
+            parent_pid: None,
+        };
+        let (url, _) = poisoning_server();
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_CIVISIBILITY_AGENTLESS_URL" => Some(url.clone()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("false".into()),
+            _ => None,
+        });
+        let (mut session, _) = AgentSession::start(&hello, config);
+        let record = |source_file: Option<&str>| TestRecord {
+            trace_id: 1,
+            span_id: 2,
+            suite: "s".into(),
+            name: "t".into(),
+            source_file: source_file.map(str::to_string),
+            start_line: 0,
+            end_line: 0,
+            start: 0,
+            duration: 1_000_000,
+            tags: BTreeMap::new(),
+            error: None,
+            outcome: Some(Status::Pass),
+        };
+        session.record(record(None));
+        session.record(record(Some("src/lib.rs")));
+        assert_eq!(session.suites["s"].source_file.as_deref(), Some("src/lib.rs"));
+        session.finish(Some(Finish::default()));
+    }
+
+    #[test]
+    fn an_absolute_source_file_lies_outside_the_repository() {
+        let codeowners = Codeowners::parse("* @all\n");
+        assert!(codeowners_tag(Some(&codeowners), "src/lib.rs").is_some());
+        assert_eq!(codeowners_tag(Some(&codeowners), "/elsewhere/src/lib.rs"), None);
     }
 
     #[test]
