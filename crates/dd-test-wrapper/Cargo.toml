@@ -8,13 +8,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-dd-test-agent = { path = "../dd-test-agent", version = "0.2.2" }
+dd-test-agent = { path = "../dd-test-agent", version = "0.3.0" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-dd-test-core = { path = "../dd-test-core", version = "0.2.2" }
+dd-test-core = { path = "../dd-test-core", version = "0.3.0" }
 serde_json = "1"
 flate2 = "1"
 rmp-serde = "1.3"
