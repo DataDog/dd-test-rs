@@ -22,7 +22,14 @@ Features are turned on and off in the Test Optimization settings of your reposit
 
 ## Installation
 
-Each [GitHub release](https://github.com/DataDog/dd-test-rs/releases) provides platform archives and a `SHA256SUMS` file. Each archive contains `dd-test-wrapper` and its licenses:
+Install the latest release, or a specific one, with `install.sh`. It downloads the archive for your platform, checks it against the release's `SHA256SUMS`, and installs `dd-test-wrapper` in `~/.local/bin`. Pass `--dir` to install it in another directory:
+
+```bash
+curl -fsSL https://github.com/DataDog/dd-test-rs/releases/latest/download/install.sh | bash
+curl -fsSL https://github.com/DataDog/dd-test-rs/releases/latest/download/install.sh | bash -s -- --version vX.Y.Z
+```
+
+[GitHub releases](https://github.com/DataDog/dd-test-rs/releases) also provide platform archives and a `SHA256SUMS` file for manual installation. Each archive contains `dd-test-wrapper` and its licenses:
 
 | Platform | Archive |
 | --- | --- |
@@ -44,7 +51,7 @@ curl -fsSL https://github.com/DataDog/dd-test-rs/releases/latest/download/dd-tes
 Set these environment variables, then run your tests as usual. CI and git metadata are detected automatically across major CI providers.
 
 ```bash
-export RUSTC_WORKSPACE_WRAPPER="$PWD/bin/dd-test-wrapper"
+export RUSTC_WORKSPACE_WRAPPER="$HOME/.local/bin/dd-test-wrapper"
 export DD_API_KEY="your-api-key"
 export DD_SITE="datadoghq.com"  # optional, default datadoghq.com
 export DD_SERVICE="my-crate"    # optional, defaults to repository name
