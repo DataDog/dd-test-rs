@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod ci;
+mod codeowners;
 pub mod config;
 pub use dd_test_core::env;
 pub mod event;

@@ -186,6 +186,7 @@ pub(crate) struct Context {
     pub provider: String,
     pub early_flake_detection: bool,
     pub test_management: bool,
+    pub has_codeowner: bool,
     pub common: BTreeMap<String, String>,
 }
 
@@ -196,6 +197,8 @@ pub(crate) struct SuiteEntry {
     pub start: i64,
     pub end: i64,
     pub source_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codeowners: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -453,6 +456,7 @@ impl Member {
             start: self.start,
             end,
             source_file: None,
+            codeowners: None,
         }
     }
 }
@@ -554,7 +558,12 @@ impl Finalizer {
                 Kind::Module => "event_type:module",
                 _ => "event_type:session",
             };
-            session::container_events(telemetry.as_ref(), event_type, folded.session.faulty);
+            session::container_events(
+                telemetry.as_ref(),
+                event_type,
+                folded.session.faulty,
+                context.has_codeowner,
+            );
         }
         if let Some(telemetry) = &telemetry {
             let provider = format!("provider:{}", context.provider);
@@ -1183,6 +1192,7 @@ struct FoldedSuite {
     start: i64,
     end: i64,
     source_file: Option<String>,
+    codeowners: Option<String>,
     counts: Counts,
 }
 
@@ -1292,11 +1302,17 @@ fn fold(journals: &[Journal], own: OwnSession<'_>) -> Folded {
                     start: suite.start,
                     end: suite_end,
                     source_file: suite.source_file.clone(),
+                    codeowners: suite.codeowners.clone(),
                     counts: Counts::default(),
                 });
             folded.start = folded.start.min(suite.start);
             folded.end = folded.end.max(suite_end);
-            folded.source_file = folded.source_file.take().or(suite.source_file.clone());
+            // From one process, so that the file of a suite never carries the owners
+            // another process reported for another file.
+            if folded.source_file.is_none() && suite.source_file.is_some() {
+                folded.source_file = suite.source_file.clone();
+                folded.codeowners = suite.codeowners.clone();
+            }
         }
     }
 
@@ -1400,6 +1416,9 @@ fn emit(run_id: &str, context: &Context, folded: &Folded) -> Vec<Span> {
         span.set("test.suite", suite.name.clone());
         if let Some(file) = &suite.source_file {
             span.set("test.source.file", file.clone());
+        }
+        if let Some(codeowners) = &suite.codeowners {
+            span.set("test.codeowners", codeowners.clone());
         }
         span.set_metric("_dd.top_level", 1.0);
         session::set_status(&mut span, suite.counts.status());
@@ -1651,6 +1670,7 @@ mod tests {
             provider: "github".to_string(),
             early_flake_detection: true,
             test_management: true,
+            has_codeowner: false,
             common: [("language".to_string(), "rust".to_string())].into_iter().collect(),
         }
     }
@@ -1712,6 +1732,7 @@ mod tests {
                 start: 10,
                 end: 20,
                 source_file: None,
+                codeowners: None,
             }],
             tests: status
                 .map(|status| TestEntry {
@@ -1793,6 +1814,7 @@ mod tests {
             start: 10,
             end: 10,
             source_file: None,
+            codeowners: None,
         });
         let mut passed = journal("fixture", "integration", "a", Some(Status::Pass));
         passed.attempt = 2;
@@ -2010,6 +2032,63 @@ mod tests {
     }
 
     #[test]
+    fn reports_the_code_owners_of_a_suite() {
+        let mut owned = journal("fixture", "integration", "adds", Some(Status::Pass));
+        owned.suites[0].codeowners = Some("[\"@integration\"]".to_string());
+        let folded = fold_run(&[owned]);
+        let spans = emit("run", &context(), &folded);
+        let suite = spans.iter().find(|span| span.kind == Kind::Suite).unwrap();
+        assert_eq!(suite.meta["test.codeowners"], "[\"@integration\"]");
+
+        let without = journal("fixture", "integration", "adds", Some(Status::Pass));
+        let folded = fold_run(&[without]);
+        let spans = emit("run", &context(), &folded);
+        let suite = spans.iter().find(|span| span.kind == Kind::Suite).unwrap();
+        assert!(!suite.meta.contains_key("test.codeowners"));
+    }
+
+    #[test]
+    fn a_journal_keeps_the_code_owners_of_its_suites() {
+        let dir = temp_dir("journal-codeowners");
+        let mut journal = journal("fixture", "integration", "adds", Some(Status::Pass));
+        journal.suites[0].codeowners = Some("[\"@integration\"]".to_string());
+        write_json(&dir.join("j-adds.json"), &journal).unwrap();
+        let read = read_journals(&dir);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].suites[0].codeowners.as_deref(), Some("[\"@integration\"]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_suite_keeps_the_code_owners_another_process_reported() {
+        let without = journal("fixture", "integration", "adds", Some(Status::Pass));
+        let mut with = journal("fixture", "integration", "other", Some(Status::Pass));
+        with.attempt = 2;
+        with.binary_id = "fixture::other".to_string();
+        with.test_name = "integration::other".to_string();
+        with.suites[0].source_file = Some("tests/integration.rs".to_string());
+        with.suites[0].codeowners = Some("[\"@integration\"]".to_string());
+        let folded = fold_run(&[without, with]);
+        assert_eq!(folded.suites[0].source_file.as_deref(), Some("tests/integration.rs"));
+        assert_eq!(folded.suites[0].codeowners.as_deref(), Some("[\"@integration\"]"));
+    }
+
+    #[test]
+    fn a_suite_does_not_take_the_code_owners_of_another_file() {
+        let mut first = journal("fixture", "integration", "adds", Some(Status::Pass));
+        first.suites[0].source_file = Some("tests/first.rs".to_string());
+        let mut second = journal("fixture", "integration", "other", Some(Status::Pass));
+        second.attempt = 2;
+        second.binary_id = "fixture::other".to_string();
+        second.test_name = "integration::other".to_string();
+        second.suites[0].source_file = Some("tests/second.rs".to_string());
+        second.suites[0].codeowners = Some("[\"@second\"]".to_string());
+        let folded = fold_run(&[first, second]);
+        assert_eq!(folded.suites[0].source_file.as_deref(), Some("tests/first.rs"));
+        assert_eq!(folded.suites[0].codeowners, None);
+    }
+
+    #[test]
     fn a_package_keeps_its_service_on_its_suites_and_its_module() {
         // Two packages of one workspace, each with the service of its package
         // because the run sets neither DD_SERVICE nor a repository URL.
@@ -2032,6 +2111,7 @@ mod tests {
                 start: 10,
                 end: 20,
                 source_file: None,
+                codeowners: None,
             };
             Member::open(&dir, run, None, session)
                 .unwrap()
