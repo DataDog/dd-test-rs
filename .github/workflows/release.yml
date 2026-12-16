@@ -120,6 +120,7 @@ jobs:
   # of the release files, so the script is checked against the real archives.
   verify-install:
     needs: build
+    if: ${{ !failure() && !cancelled() }}
     name: verify-install (${{ matrix.asset }})
     runs-on: ${{ matrix.runner }}
     strategy:

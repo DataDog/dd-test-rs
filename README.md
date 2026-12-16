@@ -41,9 +41,9 @@ curl -fsSL https://github.com/DataDog/dd-test-rs/releases/latest/download/instal
 The Linux binaries are statically linked. For example, on Linux x86-64:
 
 ```bash
-mkdir -p bin
-curl -fsSL https://github.com/DataDog/dd-test-rs/releases/latest/download/dd-test-wrapper-linux-amd64.tar.gz | tar -xz -C bin dd-test-wrapper
-./bin/dd-test-wrapper --version
+mkdir -p "$HOME/.local/bin"
+curl -fsSL https://github.com/DataDog/dd-test-rs/releases/latest/download/dd-test-wrapper-linux-amd64.tar.gz | tar -xz -C "$HOME/.local/bin" dd-test-wrapper
+"$HOME/.local/bin/dd-test-wrapper" --version
 ```
 
 ## Setup
