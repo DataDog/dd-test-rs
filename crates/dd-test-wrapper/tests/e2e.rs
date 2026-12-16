@@ -51,6 +51,7 @@ const CI_PROVIDER_VARS: &[&str] = &[
 struct Recorded {
     upload_delay: Duration,
     test_management: Option<&'static str>,
+    connections: AtomicUsize,
     paths: Vec<String>,
     settings_requests: Vec<Value>,
     events: Vec<Value>,
@@ -60,9 +61,19 @@ struct Recorded {
 
 fn serve(listener: TcpListener, recorded: Arc<Mutex<Recorded>>) {
     for stream in listener.incoming().flatten() {
+        recorded.lock().unwrap().connections.fetch_add(1, Ordering::Relaxed);
         let recorded = Arc::clone(&recorded);
         std::thread::spawn(move || handle(stream, &recorded));
     }
+}
+
+fn fake_intake(intake: Recorded) -> (String, Arc<Mutex<Recorded>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let recorded = Arc::new(Mutex::new(intake));
+    let server_state = Arc::clone(&recorded);
+    std::thread::spawn(move || serve(listener, server_state));
+    (url, recorded)
 }
 
 fn handle(stream: TcpStream, recorded: &Mutex<Recorded>) {
@@ -249,11 +260,7 @@ fn command_in(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> (Command, PathBuf, Arc<Mutex<Recorded>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let recorded = Arc::new(Mutex::new(intake));
-    let server_state = Arc::clone(&recorded);
-    std::thread::spawn(move || serve(listener, server_state));
+    let (url, recorded) = fake_intake(intake);
 
     let root = fixture_root();
     let read_cache = root.join(format!("target/e2e/read-cache/{}", url.rsplit(':').next().unwrap()));
@@ -2221,5 +2228,428 @@ fn reports_no_code_owners_without_a_codeowners_file() {
             points.iter().any(|tags| has_tag(tags, "event_type:session")),
             "the run reports the metric of its session"
         );
+    }
+}
+
+/// A directory only this run uses, removed when it goes away.
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(name: &str) -> TempDir {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "dd-test-e2e-{name}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    TempDir(dir)
+}
+
+/// Runs a test binary the way a build system does, without the environment of the
+/// developer who runs the tests.
+fn run_test_binary(binary: &Path, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+    Command::new(binary)
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn payloads(outputs: &Path) -> Vec<Value> {
+    let dir = outputs.join("payloads").join("tests");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", dir.display()))
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "the run writes a payload to {}", dir.display());
+    paths
+        .iter()
+        .map(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            assert!(name.starts_with("span_events_") && name.ends_with(".json"), "{name}");
+            let text = String::from_utf8(std::fs::read(path).unwrap())
+                .unwrap_or_else(|error| panic!("{name} is UTF-8: {error}"));
+            serde_json::from_str(&text).unwrap_or_else(|error| panic!("{name} is JSON: {error}"))
+        })
+        .collect()
+}
+
+fn written_events(payloads: &[Value]) -> Vec<Value> {
+    payloads
+        .iter()
+        .flat_map(|payload| payload["events"].as_array().cloned().unwrap_or_default())
+        .collect()
+}
+
+fn assert_payload(payload: &Value, session_name: &str) {
+    assert_eq!(payload["version"], 1);
+    let common = &payload["metadata"]["*"];
+    assert_eq!(common["language"], "rust");
+    for field in ["runtime-id", "library_version", "env"] {
+        assert!(
+            !common[field].as_str().unwrap_or_default().is_empty(),
+            "{field}: {common}"
+        );
+    }
+    for kind in ["test", "test_suite_end", "test_module_end", "test_session_end"] {
+        assert_eq!(payload["metadata"][kind]["test_session.name"], session_name, "{kind}");
+    }
+}
+
+/// The source of a test binary that links the harness without Cargo or the wrapper.
+const TINY_TESTS: &str = r#"#[test]
+fn passes() {
+    assert_eq!(2 + 2, 4);
+}
+
+#[test]
+fn fails() {
+    assert_eq!(2 + 2, 5, "the sum is wrong");
+}
+"#;
+
+/// The `rustc` of the toolchain `DD_TEST_E2E_TOOLCHAIN` selects.
+fn rustc() -> Command {
+    match std::env::var("DD_TEST_E2E_TOOLCHAIN") {
+        Ok(toolchain) => {
+            let mut command = Command::new("rustup");
+            command.args(["run", &toolchain, "rustc"]);
+            command
+        }
+        Err(_) => Command::new("rustc"),
+    }
+}
+
+fn compile(command: &mut Command, what: &str) {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "compiling {what}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn crate_source(crate_name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../crates/{crate_name}/src/lib.rs"))
+}
+
+/// The `--cfg` the harness needs for the libtest of the toolchain that compiles it.
+fn libtest_cfg(dir: &Path) -> Option<&'static str> {
+    let supports = |item: &str| {
+        let source = dir.join("probe.rs");
+        std::fs::write(
+            &source,
+            format!("#![feature(test)]\nextern crate test;\npub fn probe() {{ let _ = {item}; }}\n"),
+        )
+        .unwrap();
+        rustc()
+            .env("RUSTC_BOOTSTRAP", "dd_test_probe")
+            .args([
+                "--crate-name",
+                "dd_test_probe",
+                "--crate-type",
+                "lib",
+                "--edition",
+                "2021",
+                "--emit",
+                "metadata",
+            ])
+            .arg("--out-dir")
+            .arg(dir.join("probe"))
+            .arg(&source)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    };
+    if supports("test::test_main_env_args") {
+        Some("dd_test_env_args")
+    } else if supports("test::test_main_with_exit_callback::<fn()>") {
+        Some("dd_test_exit_callback")
+    } else {
+        None
+    }
+}
+
+/// Builds the harness with `rustc`, the way the wrapper does, and returns the rlib
+/// a test binary links against.
+fn build_harness(dir: &Path) -> PathBuf {
+    let rlib = |crate_name: &str| dir.join(format!("lib{crate_name}.rlib"));
+    compile(
+        rustc()
+            .args([
+                "--crate-name",
+                "dd_test_core",
+                "--crate-type",
+                "rlib",
+                "--edition",
+                "2021",
+            ])
+            .arg("--out-dir")
+            .arg(dir)
+            .arg(crate_source("dd-test-core")),
+        "dd-test-core",
+    );
+    let mut harness = rustc();
+    harness
+        .env("RUSTC_BOOTSTRAP", "dd_test_harness")
+        .args([
+            "--crate-name",
+            "dd_test_harness",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+        ])
+        .arg("--extern")
+        .arg(format!("dd_test_core={}", rlib("dd_test_core").display()))
+        .arg("-L")
+        .arg(format!("dependency={}", dir.display()))
+        .arg("--out-dir")
+        .arg(dir);
+    if let Some(cfg) = libtest_cfg(dir) {
+        harness.args(["--cfg", cfg]);
+    }
+    compile(harness.arg(crate_source("dd-test-harness")), "dd-test-harness");
+    rlib("dd_test_harness")
+}
+
+/// A Bazel test binary writes its results to the outputs directory, with the shard
+/// and the target it was given, and sends nothing.
+#[cfg(unix)]
+#[test]
+fn a_file_mode_run_writes_the_results_beside_the_outputs() {
+    let (url, recorded) = fake_intake(Recorded::default());
+    let binary = build_fixture();
+    let dir = temp_dir("file-mode");
+    let runfiles = dir.join("runfiles");
+    let workspace = runfiles.join("example_ws");
+    let outputs = dir.join("outputs");
+    let working_dir = workspace.join("crates/basic");
+    for path in [&outputs, &working_dir] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let target_metadata = workspace.join("tools/target.json");
+    std::fs::create_dir_all(target_metadata.parent().unwrap()).unwrap();
+    let metadata = r#"{"target":"//crates/basic:unit","tags":["unit"]}"#;
+    std::fs::write(&target_metadata, metadata).unwrap();
+
+    let output = run_test_binary(
+        &binary,
+        &working_dir,
+        &["--exact", "tests::passes", "tests::flaky_once"],
+        &[
+            ("RUNFILES_DIR", runfiles.to_str().unwrap()),
+            ("TEST_WORKSPACE", "example_ws"),
+            ("TEST_UNDECLARED_OUTPUTS_DIR", outputs.to_str().unwrap()),
+            ("DD_TEST_OPTIMIZATION_PAYLOADS_IN_FILES", "true"),
+            (
+                "DD_TEST_OPTIMIZATION_BAZEL_TARGET_METADATA_FILE",
+                "_main/tools/target.json",
+            ),
+            ("DD_CIVISIBILITY_AGENTLESS_URL", url.as_str()),
+            ("DD_INSTRUMENTATION_TELEMETRY_URL", url.as_str()),
+            ("DD_TEST_CRATE_NAME", "custom_crate"),
+            ("DD_TEST_MODULE", "custom-module"),
+            ("TEST_TARGET", "//crates/basic:unit"),
+            ("TEST_TOTAL_SHARDS", "3"),
+            ("TEST_SHARD_INDEX", "1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the failing test fails the run: {stderr}");
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(
+        recorded.connections.load(Ordering::Relaxed),
+        0,
+        "the run sends nothing to the intake: {:?}",
+        recorded.paths
+    );
+
+    let payloads = payloads(&outputs);
+    for payload in &payloads {
+        assert_payload(payload, "//crates/basic:unit (shard 2/3)");
+    }
+    let events = written_events(&payloads);
+    let tests = events_of(&events, "test");
+    assert_eq!(tests.len(), 2, "the binary runs one passing and one failing test");
+    for kind in ["test_suite_end", "test_module_end", "test_session_end"] {
+        assert_eq!(events_of(&events, kind).len(), 1, "{kind}");
+    }
+    for event in &events {
+        assert_eq!(meta(event, "test.module"), "custom-module", "{:?}", event["type"]);
+        assert_eq!(meta(event, "bazel.shard.index"), "2", "{:?}", event["type"]);
+        assert_eq!(meta(event, "bazel.shard.total"), "3", "{:?}", event["type"]);
+        assert_eq!(
+            meta(event, "test.working_directory"),
+            "crates/basic",
+            "{:?}",
+            event["type"]
+        );
+        let tags: Vec<&String> = event["content"]["meta"].as_object().unwrap().keys().collect();
+        assert!(
+            tags.iter()
+                .all(|tag| !tag.starts_with("git.") && *tag != "test.codeowners"),
+            "the run reports no repository or owner tags: {tags:?}"
+        );
+    }
+    let passed = tests_named(&events, "custom_crate::tests", "passes");
+    assert_eq!(passed.len(), 1);
+    assert_eq!(meta(passed[0], "test.status"), "pass");
+    assert_eq!(passed[0]["content"]["error"], 0);
+    let failed = tests_named(&events, "custom_crate::tests", "flaky_once");
+    assert_eq!(failed.len(), 1, "the flaky test runs once, without retries");
+    assert_eq!(meta(failed[0], "test.status"), "fail");
+    assert_eq!(failed[0]["content"]["error"], 1);
+    for test in &tests {
+        assert_eq!(meta(test, "test.source.file"), "src/lib.rs");
+    }
+
+    let staged = outputs.join("bazel_target_metadata.json");
+    assert!(
+        std::fs::symlink_metadata(&staged).unwrap().is_file(),
+        "the run copies the target metadata, not a link to it"
+    );
+    assert_eq!(std::fs::read_to_string(&staged).unwrap(), metadata);
+}
+
+/// A file mode run without an outputs directory reports nothing, and does not fall
+/// back to sending the results.
+#[cfg(unix)]
+#[test]
+fn a_file_mode_run_without_an_outputs_directory_sends_nothing() {
+    let (url, recorded) = fake_intake(Recorded::default());
+    let binary = build_fixture();
+    let dir = temp_dir("file-mode-no-outputs");
+
+    let output = run_test_binary(
+        &binary,
+        &dir,
+        &["--exact", "tests::passes"],
+        &[
+            ("DD_TEST_OPTIMIZATION_PAYLOADS_IN_FILES", "true"),
+            ("DD_API_KEY", "test"),
+            ("DD_CIVISIBILITY_AGENTLESS_URL", url.as_str()),
+            ("DD_INSTRUMENTATION_TELEMETRY_URL", url.as_str()),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the passing test passes: {stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("1 passed"), "the test runs: {stdout}");
+    assert!(
+        stderr.contains("TEST_UNDECLARED_OUTPUTS_DIR is not set"),
+        "the run explains why it reports nothing: {stderr}"
+    );
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(
+        recorded.connections.load(Ordering::Relaxed),
+        0,
+        "the run does not fall back to the intake: {:?}",
+        recorded.paths
+    );
+}
+
+/// A test binary built by `rustc` alone links the harness, and finds the agent
+/// through the runfiles tree.
+#[cfg(unix)]
+#[test]
+fn a_test_binary_links_the_harness_without_the_wrapper() {
+    let dir = temp_dir("direct-harness");
+    let harness = build_harness(&dir);
+    let source = dir.join("tests/tiny_tests.rs");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, TINY_TESTS).unwrap();
+    let binary = dir.join("bin/tiny_tests");
+    compile(
+        rustc()
+            .current_dir(&dir)
+            .args(["--test", "--edition", "2021", "--crate-name", "tiny_tests"])
+            .arg("--extern")
+            .arg(format!("test={}", harness.display()))
+            .arg("-L")
+            .arg(format!("dependency={}", dir.display()))
+            .arg("--out-dir")
+            .arg(binary.parent().unwrap())
+            .arg("tests/tiny_tests.rs"),
+        "the test binary",
+    );
+
+    let runfiles = dir.join("runfiles");
+    let tools = runfiles.join("_main/tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_dd-test-wrapper"), tools.join("dd-test-wrapper")).unwrap();
+    let working_dir = runfiles.join("_main/crates/tiny");
+    let outputs = dir.join("outputs");
+    for path in [&working_dir, &outputs] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+
+    let output = run_test_binary(
+        &binary,
+        &working_dir,
+        &[],
+        &[
+            ("PATH", ""),
+            ("RUNFILES_DIR", runfiles.to_str().unwrap()),
+            ("TEST_WORKSPACE", "_main"),
+            ("DD_TEST_AGENT", "_main/tools/dd-test-wrapper"),
+            ("TEST_UNDECLARED_OUTPUTS_DIR", outputs.to_str().unwrap()),
+            ("DD_TEST_OPTIMIZATION_PAYLOADS_IN_FILES", "true"),
+            ("DD_TEST_CRATE_NAME", "tiny_crate"),
+            ("DD_TEST_MODULE", "tiny-module"),
+            ("TEST_TARGET", "//tiny:test"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the failing test fails the run: {stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("1 passed; 1 failed"),
+        "the binary runs both tests: {stdout}"
+    );
+
+    let payloads = payloads(&outputs);
+    for payload in &payloads {
+        assert_payload(payload, "//tiny:test");
+    }
+    let events = written_events(&payloads);
+    for kind in ["test_suite_end", "test_module_end", "test_session_end"] {
+        assert_eq!(events_of(&events, kind).len(), 1, "{kind}");
+    }
+    let passed = tests_named(&events, "tiny_crate", "passes");
+    assert_eq!(passed.len(), 1);
+    assert_eq!(meta(passed[0], "test.status"), "pass");
+    let failed = tests_named(&events, "tiny_crate", "fails");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(meta(failed[0], "test.status"), "fail");
+    for event in &events {
+        assert_eq!(meta(event, "test.module"), "tiny-module", "{:?}", event["type"]);
+    }
+    for test in events_of(&events, "test") {
+        assert_eq!(meta(test, "test.source.file"), "tests/tiny_tests.rs");
     }
 }

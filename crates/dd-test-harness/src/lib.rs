@@ -20,6 +20,7 @@ use dd_test_core::env::flag;
 use dd_test_core::ids::now_nanos;
 use dd_test_core::panic as panics;
 use dd_test_core::protocol::Hello;
+use dd_test_core::runfiles;
 use dd_test_core::worker::{self, RetryRunner, WorkerJob, WorkerReport, WorkerTask};
 use dd_test_core::{debug, warn};
 use std::collections::HashMap;
@@ -264,6 +265,11 @@ fn make_owned(test: &TestDescAndFn) -> TestDescAndFn {
 fn start_session(crate_name: &str, working_dir: &Path) -> Result<Session, String> {
     let agent = locate_agent(AGENT_PATH).ok_or("the dd-test-wrapper agent was not found")?;
     let client = AgentClient::spawn(&agent)?;
+    let working_dir = if flag("DD_TEST_OPTIMIZATION_PAYLOADS_IN_FILES").unwrap_or(false) {
+        runfiles::normalize_working_dir(working_dir)
+    } else {
+        working_dir.to_path_buf()
+    };
     let hello = Hello {
         module: ["DD_TEST_MODULE", "CARGO_PKG_NAME"]
             .iter()
@@ -551,6 +557,9 @@ fn source_file(path: &str, working_dir: &Path, repo_root: Option<&Path>) -> Opti
     if path.is_empty() {
         return None;
     }
+    let Some(repo_root) = repo_root else {
+        return Some(path.replace('\\', "/"));
+    };
     let path = Path::new(path);
     let absolute = if path.is_absolute() {
         Some(path.to_path_buf())
@@ -562,13 +571,20 @@ fn source_file(path: &str, working_dir: &Path, repo_root: Option<&Path>) -> Opti
     };
     let relative = absolute
         .as_deref()
-        .and_then(|p| p.strip_prefix(repo_root?).ok())
+        .and_then(|p| p.strip_prefix(repo_root).ok())
         .unwrap_or(path);
     Some(relative.to_string_lossy().replace('\\', "/"))
 }
 
-/// The crate name, from the `<crate>-<metadata hash>` executable name Cargo uses.
+/// The crate name, from `DD_TEST_CRATE_NAME` or the `<crate>-<metadata hash>`
+/// executable name Cargo uses.
 fn crate_name() -> String {
+    if let Ok(configured) = std::env::var("DD_TEST_CRATE_NAME") {
+        let configured = configured.trim();
+        if !configured.is_empty() {
+            return configured.to_string();
+        }
+    }
     let stem = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))

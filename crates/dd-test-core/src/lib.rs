@@ -18,4 +18,5 @@ pub mod json;
 pub mod panic;
 pub mod process;
 pub mod protocol;
+pub mod runfiles;
 pub mod worker;

@@ -91,11 +91,11 @@ All settings are environment variables. Boolean values accept `true`, `false`, `
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `DD_API_KEY` | none | Your Datadog API key. Required to report results. |
+| `DD_API_KEY` | none | Your Datadog API key. Required to report results, unless `DD_TEST_OPTIMIZATION_PAYLOADS_IN_FILES` is `true`. |
 | `DD_SITE` | `datadoghq.com` | Your Datadog site. |
 | `DD_SERVICE` | repository name, or the test module when there is no repository URL | The service your tests belong to. |
 | `DD_ENV` | `none` | The environment, such as `ci` or `local`. |
-| `DD_TEST_SESSION_NAME` | CI job name and test command, or the test command | A name that groups test sessions in Datadog. |
+| `DD_TEST_SESSION_NAME` | CI job name and test command, or the test command | A name that groups test sessions in Datadog. Under `bazel test`, the Bazel target is used when this is not set. |
 | `DD_TAGS` | none | Custom tags for every test event, as `key:value` pairs separated by commas or by spaces (do not mix delimiters). Tags named `test.configuration.<name>` also add test configuration. |
 | `DD_CIVISIBILITY_ENABLED` | `true` | Set to `false` to run tests without reporting to Datadog. |
 | `DD_TRACE_DEBUG` | `false` | Print debug logs. |
@@ -138,6 +138,9 @@ Git metadata is detected from your CI provider and your local checkout. These va
 | `DD_INSTRUMENTATION_TELEMETRY_URL` | `DD_CIVISIBILITY_AGENTLESS_URL`, or derived from `DD_SITE` | Override the telemetry URL. |
 | `DD_TEST_AGENT` | the installed wrapper | Path of the `dd-test-wrapper` binary that test binaries start. Set it when you run test binaries on another machine, or after moving the binary. |
 | `DD_TEST_MODULE` | the Cargo package name | The test module of every test. Set it when you run test binaries without Cargo or nextest. |
+| `DD_TEST_CRATE_NAME` | the test binary name | The crate name of every test, which names the test suites. Set it when you run test binaries without Cargo. The test module is still `DD_TEST_MODULE` when that is set, then `CARGO_PKG_NAME`, then this value. |
+| `DD_TEST_OPTIMIZATION_PAYLOADS_IN_FILES` | `false` | Write the payloads as JSON files under `TEST_UNDECLARED_OUTPUTS_DIR` instead of sending them, so a build that runs its tests without network access can upload them. |
+| `DD_TEST_OPTIMIZATION_BAZEL_TARGET_METADATA_FILE` | none | Runfiles path of a Bazel target metadata file. The run copies it to `TEST_UNDECLARED_OUTPUTS_DIR` as `bazel_target_metadata.json`. |
 | `DD_TEST_READ_CACHE_DIR` | your user cache directory | Absolute directory path where test binaries of a run share Datadog responses and git metadata. |
 
 ## What is supported
