@@ -53,6 +53,19 @@ jobs:
       - run: cargo fmt --all --check
       - run: rustfmt --check --edition 2021 --config-path rustfmt.toml crates/dd-test-harness/src/lib.rs
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: shellcheck .github/scripts/*.sh scripts/*.sh
+
+  install-script:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/test-install.sh
 
   licenses:
     runs-on: ubuntu-latest
