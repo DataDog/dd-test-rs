@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::protocol::{Bootstrap, Finish, Hello, Message, TestRecord};
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -130,7 +131,7 @@ fn reply_error(error: RecvTimeoutError, timeout: Duration) -> String {
 /// harness, then `dd-test-wrapper` on `PATH`.
 pub fn locate_agent(built_by: Option<&str>) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("DD_TEST_AGENT").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(path));
+        return Some(executable(&path, crate::runfiles::resolve));
     }
     if let Some(path) = built_by.map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(path);
@@ -151,14 +152,48 @@ pub fn locate_agent(built_by: Option<&str>) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-#[cfg(all(test, unix))]
+/// The agent `value` names, through the runfiles when it names a runfile, and
+/// from the working directory when it is a bare executable name.
+fn executable(value: &OsStr, resolve: impl Fn(&str) -> Option<PathBuf>) -> PathBuf {
+    let Some(resolved) = value.to_str().and_then(resolve) else {
+        return PathBuf::from(value);
+    };
+    match resolved.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new(".").join(resolved),
+        _ => resolved,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::Instant;
 
     #[test]
+    fn runs_a_bare_agent_name_from_the_working_directory() {
+        let resolved = |_: &str| Some(PathBuf::from("dd-test-wrapper"));
+        assert_eq!(
+            executable(OsStr::new("dd-test-wrapper"), resolved),
+            PathBuf::from("./dd-test-wrapper"),
+            "a bare name is not a program to find on `PATH`"
+        );
+        let resolved = |_: &str| Some(PathBuf::from("tools/dd-test-wrapper"));
+        assert_eq!(
+            executable(OsStr::new("runfiles/tools/dd-test-wrapper"), resolved),
+            PathBuf::from("tools/dd-test-wrapper")
+        );
+        assert_eq!(
+            executable(OsStr::new("dd-test-wrapper"), |_| None),
+            PathBuf::from("dd-test-wrapper"),
+            "a value the runfiles do not know is left as it is"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_late_bootstrap_cancels_the_session() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
         let dir = std::env::temp_dir().join(format!("dd-test-backend-{:x}", crate::ids::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let agent = dir.join("agent");

@@ -4,6 +4,7 @@
 use dd_test_core::env::parse_bool;
 use std::collections::BTreeMap;
 use std::env;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -26,6 +27,11 @@ pub struct Config {
     pub debug: bool,
     pub telemetry_enabled: bool,
     pub telemetry_url: Option<String>,
+    /// Writes the payloads to files instead of sending them, for a build that runs without network.
+    pub payloads_in_files: bool,
+    /// `TEST_UNDECLARED_OUTPUTS_DIR`, where the payloads go.
+    pub outputs_dir: Option<PathBuf>,
+    pub bazel_target_metadata_file: Option<PathBuf>,
 }
 
 impl Config {
@@ -44,7 +50,7 @@ impl Config {
             intake_url: non_empty("DD_CIVISIBILITY_AGENTLESS_URL").map(|u| u.trim_end_matches('/').to_string()),
             service: non_empty("DD_SERVICE"),
             env: non_empty("DD_ENV"),
-            session_name: non_empty("DD_TEST_SESSION_NAME"),
+            session_name: non_empty("DD_TEST_SESSION_NAME").or_else(|| non_empty("DD_CIVISIBILITY_TEST_SESSION_NAME")),
             tags: non_empty("DD_TAGS").map(|v| parse_tags(&v)).unwrap_or_default(),
             flaky_retry_enabled: flag("DD_CIVISIBILITY_FLAKY_RETRY_ENABLED", true),
             flaky_retry_count: count("DD_CIVISIBILITY_FLAKY_RETRY_COUNT").unwrap_or(5),
@@ -55,6 +61,10 @@ impl Config {
             debug: flag("DD_TRACE_DEBUG", false),
             telemetry_enabled: flag("DD_INSTRUMENTATION_TELEMETRY_ENABLED", true),
             telemetry_url: non_empty("DD_INSTRUMENTATION_TELEMETRY_URL").map(|u| u.trim_end_matches('/').to_string()),
+            payloads_in_files: flag("DD_TEST_OPTIMIZATION_PAYLOADS_IN_FILES", false),
+            outputs_dir: non_empty("TEST_UNDECLARED_OUTPUTS_DIR").map(PathBuf::from),
+            bazel_target_metadata_file: non_empty("DD_TEST_OPTIMIZATION_BAZEL_TARGET_METADATA_FILE")
+                .map(|raw| dd_test_core::runfiles::resolve_with(&raw, &get).unwrap_or_else(|| PathBuf::from(raw))),
         }
     }
 }
@@ -119,5 +129,72 @@ mod tests {
             [pair("flag", ""), pair("team", "ci"), pair("url", "http://x:1")]
         );
         assert!(config(&[]).tags.is_empty());
+    }
+
+    #[test]
+    fn reads_the_file_mode_settings() {
+        let c = config(&[
+            ("DD_TEST_OPTIMIZATION_PAYLOADS_IN_FILES", "true"),
+            ("TEST_UNDECLARED_OUTPUTS_DIR", " /tmp/outputs "),
+            (
+                "DD_TEST_OPTIMIZATION_BAZEL_TARGET_METADATA_FILE",
+                "/tmp/../tmp/file.json",
+            ),
+        ]);
+        assert!(c.payloads_in_files);
+        assert_eq!(c.outputs_dir, Some(PathBuf::from("/tmp/outputs")));
+        assert_eq!(
+            c.bazel_target_metadata_file,
+            Some(PathBuf::from("/tmp/../tmp/file.json")),
+            "a path that does not resolve keeps the value it was given"
+        );
+
+        let empty = config(&[]);
+        assert!(!empty.payloads_in_files);
+        assert_eq!((empty.outputs_dir, empty.bazel_target_metadata_file), (None, None));
+    }
+
+    #[test]
+    fn resolves_the_target_metadata_file_through_the_runfiles() {
+        let dir = std::env::temp_dir().join(format!("dd-test-config-{:x}", dd_test_core::ids::new_id()));
+        let root = dir.join("runfiles");
+        let target = root.join("_main/file.json");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "{}").unwrap();
+        let c = config(&[
+            ("DD_TEST_OPTIMIZATION_BAZEL_TARGET_METADATA_FILE", "_main/file.json"),
+            ("RUNFILES_DIR", root.to_str().unwrap()),
+            ("TEST_WORKSPACE", "_main"),
+        ]);
+        assert_eq!(c.bazel_target_metadata_file, Some(target));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_the_session_name_of_either_variable() {
+        let name = |vars: &[(&str, &str)]| config(vars).session_name;
+        assert_eq!(name(&[("DD_TEST_SESSION_NAME", "one")]).as_deref(), Some("one"));
+        assert_eq!(
+            name(&[("DD_CIVISIBILITY_TEST_SESSION_NAME", "two")]).as_deref(),
+            Some("two")
+        );
+        assert_eq!(
+            name(&[
+                ("DD_TEST_SESSION_NAME", " "),
+                ("DD_CIVISIBILITY_TEST_SESSION_NAME", "two")
+            ])
+            .as_deref(),
+            Some("two"),
+            "an empty name falls through to the other variable"
+        );
+        assert_eq!(
+            name(&[
+                ("DD_TEST_SESSION_NAME", "one"),
+                ("DD_CIVISIBILITY_TEST_SESSION_NAME", "two")
+            ])
+            .as_deref(),
+            Some("one")
+        );
+        assert_eq!(name(&[]), None);
     }
 }
