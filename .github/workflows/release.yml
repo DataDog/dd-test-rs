@@ -102,7 +102,7 @@ jobs:
           set -o pipefail
           cargo +stable test --test integration adds 2>&1 | tee "$RUNNER_TEMP/smoke.log"
           grep -F "tests are not reported to Datadog: DD_API_KEY is not set" "$RUNNER_TEMP/smoke.log"
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-about@0.9.3
       - name: Package
