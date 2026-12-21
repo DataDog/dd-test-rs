@@ -76,6 +76,10 @@ impl Uploader {
         }
     }
 
+    pub fn clone_sender(&self) -> Option<SyncSender<Span>> {
+        self.sender.clone()
+    }
+
     /// Sends the last batch and waits until every event is handled.
     pub fn close(&mut self) {
         drop(self.sender.take());

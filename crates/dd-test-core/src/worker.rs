@@ -25,7 +25,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const ENV_TEST: &str = "DD_TEST_INTERNAL_RETRY_TEST";
 const ENV_OCCURRENCE: &str = "DD_TEST_INTERNAL_RETRY_OCCURRENCE";
 const ENV_RESULT: &str = "DD_TEST_INTERNAL_RETRY_RESULT";
+const ENV_TRACE_ID: &str = "DD_TEST_INTERNAL_RETRY_TRACE_ID";
+const ENV_SPAN_ID: &str = "DD_TEST_INTERNAL_RETRY_SPAN_ID";
+const ENV_TRACE_AGENT_URL: &str = "DD_TEST_INTERNAL_RETRY_TRACE_AGENT_URL";
 const ENV_VARS: [&str; 3] = [ENV_TEST, ENV_OCCURRENCE, ENV_RESULT];
+const OPTIONAL_ENV_VARS: [&str; 3] = [ENV_TRACE_ID, ENV_SPAN_ID, ENV_TRACE_AGENT_URL];
 
 /// Most bytes of a detail a report holds, before JSON escaping.
 ///
@@ -51,6 +55,10 @@ pub struct WorkerJob {
     pub task: WorkerTask,
     /// The file the process writes its report to.
     pub result: PathBuf,
+    /// Pre-generated test span IDs for correlating APM spans emitted during the retry.
+    pub trace_context: Option<(u64, u64)>,
+    /// Local APM trace receiver URL served by the parent's `dd-test-agent`.
+    pub trace_agent_url: Option<String>,
 }
 
 /// Removes the variables that describe a retry job, and returns the job they describe.
@@ -65,15 +73,30 @@ pub fn take_from_env() -> Option<Result<WorkerJob, String>> {
     let test = std::env::var(ENV_TEST).ok();
     let occurrence = std::env::var(ENV_OCCURRENCE).ok();
     let result = std::env::var_os(ENV_RESULT).map(PathBuf::from);
-    for key in ENV_VARS {
+    let trace_id = std::env::var(ENV_TRACE_ID).ok().and_then(|v| v.parse::<u64>().ok());
+    let span_id = std::env::var(ENV_SPAN_ID).ok().and_then(|v| v.parse::<u64>().ok());
+    let trace_agent_url = std::env::var(ENV_TRACE_AGENT_URL).ok().filter(|v| !v.is_empty());
+    for key in ENV_VARS.iter().chain(OPTIONAL_ENV_VARS.iter()) {
         if std::env::var_os(key).is_some() {
             std::env::remove_var(key);
         }
     }
-    Some(read_job(test, occurrence, result))
+    Some(read_job(
+        test,
+        occurrence,
+        result,
+        trace_id.zip(span_id),
+        trace_agent_url,
+    ))
 }
 
-fn read_job(test: Option<String>, occurrence: Option<String>, result: Option<PathBuf>) -> Result<WorkerJob, String> {
+fn read_job(
+    test: Option<String>,
+    occurrence: Option<String>,
+    result: Option<PathBuf>,
+    trace_context: Option<(u64, u64)>,
+    trace_agent_url: Option<String>,
+) -> Result<WorkerJob, String> {
     let test = test
         .filter(|test| !test.is_empty())
         .ok_or("the retry job names no test")?;
@@ -87,6 +110,8 @@ fn read_job(test: Option<String>, occurrence: Option<String>, result: Option<Pat
     Ok(WorkerJob {
         task: WorkerTask { test, occurrence },
         result,
+        trace_context,
+        trace_agent_url,
     })
 }
 
@@ -486,12 +511,17 @@ impl Retries {
 
     /// Runs one execution in a new process. When it cannot, the retries of this test run in the
     /// test process from now on, and this returns why the first time only.
-    pub fn run(&mut self, should_panic: &ShouldPanic) -> Result<AttemptExecution, Option<&SpawnFallback>> {
+    pub fn run(
+        &mut self,
+        should_panic: &ShouldPanic,
+        trace_context: Option<(u64, u64)>,
+        trace_agent_url: Option<&str>,
+    ) -> Result<AttemptExecution, Option<&SpawnFallback>> {
         if self.fallback.is_some() {
             return Err(None);
         }
         let attempt = match &*self.runner {
-            Ok(runner) => runner.run(&self.task, self.nocapture, should_panic),
+            Ok(runner) => runner.run(&self.task, self.nocapture, should_panic, trace_context, trace_agent_url),
             Err(reason) => Err(reason.clone()),
         };
         match attempt {
@@ -535,6 +565,8 @@ impl RetryRunner {
         task: &WorkerTask,
         nocapture: bool,
         should_panic: &ShouldPanic,
+        trace_context: Option<(u64, u64)>,
+        trace_agent_url: Option<&str>,
     ) -> Result<AttemptExecution, SpawnFallback> {
         let result = TempFile::create(&self.temp_dir, "result").map_err(SpawnFallback::TempFile)?;
         let capture = match nocapture {
@@ -551,6 +583,22 @@ impl RetryRunner {
             .env(ENV_RESULT, result.path())
             .current_dir(&self.working_dir)
             .stdin(Stdio::null());
+        if let Some((trace_id, span_id)) = trace_context {
+            command
+                .env(ENV_TRACE_ID, trace_id.to_string())
+                .env(ENV_SPAN_ID, span_id.to_string());
+        }
+        if let Some(url) = trace_agent_url {
+            if let Some((_, existing)) = self.env.iter().find(|(k, _)| k == "DD_TRACE_AGENT_URL") {
+                if existing != url {
+                    debug!(
+                        "overriding inherited DD_TRACE_AGENT_URL ({}) with local sidecar receiver ({url}) in retry worker",
+                        existing.to_string_lossy()
+                    );
+                }
+            }
+            command.env(ENV_TRACE_AGENT_URL, url).env("DD_TRACE_AGENT_URL", url);
+        }
         match &capture {
             Some(capture) => {
                 let stdout = capture.handle().map_err(SpawnFallback::TempFile)?;
@@ -1497,14 +1545,16 @@ mod tests {
             occurrence: 0,
         };
         let mut retries = Retries::new(runner, task, false);
-        let first = retries.run(&ShouldPanic::No).expect_err("the runner holds no path");
+        let first = retries
+            .run(&ShouldPanic::No, None, None)
+            .expect_err("the runner holds no path");
         assert_eq!(
             first.map(ToString::to_string),
             Some("the path of the test binary is unknown: no path".to_string())
         );
         assert_eq!(
             retries
-                .run(&ShouldPanic::No)
+                .run(&ShouldPanic::No, None, None)
                 .expect_err("the retries fell back")
                 .map(ToString::to_string),
             None,

@@ -15,6 +15,7 @@ extern crate test as real;
 pub use real::*;
 
 use dd_test_core::backend::{locate_agent, AgentClient};
+use dd_test_core::context::{self, ContextGuard};
 use dd_test_core::engine::{self, Action, AttemptExecution, BodyOutcome, ProcessExit, RawResult, Session, TestInfo};
 use dd_test_core::env::flag;
 use dd_test_core::ids::now_nanos;
@@ -38,6 +39,64 @@ const LIBRARY_VERSION: &str = match option_env!("DD_TEST_LIBRARY_VERSION") {
     None => "unknown",
 };
 const AGENT_PATH: Option<&str> = option_env!("DD_TEST_AGENT_PATH");
+
+/// C-ABI lookup for an in-process APM tracer (e.g. `datadog-opentelemetry`) to query the
+/// active test's `(trace_id, span_id)` on the current thread. Returns 1 when a test is active
+/// and writes both IDs; returns 0 otherwise or on ABI version mismatch.
+#[no_mangle]
+pub extern "C" fn dd_test_current_context(abi_version: u32, trace_id_out: *mut u64, span_id_out: *mut u64) -> u8 {
+    if abi_version != context::ABI_VERSION || trace_id_out.is_null() || span_id_out.is_null() {
+        return 0;
+    }
+    match context::current() {
+        Some((trace_id, span_id)) => {
+            // SAFETY: caller guarantees valid non-null writable pointers for the duration of the call.
+            unsafe {
+                *trace_id_out = trace_id;
+                *span_id_out = span_id;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+/// C-ABI hook for an in-process APM tracer to register a flush callback invoked before the
+/// test binary finishes reporting its session (or before a retry worker exits).
+#[no_mangle]
+pub extern "C" fn dd_test_register_flush(abi_version: u32, flush_fn: extern "C" fn()) -> u8 {
+    if abi_version != context::ABI_VERSION {
+        return 0;
+    }
+    u8::from(context::register_flush(flush_fn))
+}
+
+/// C-ABI lookup for the local APM trace receiver URL served by `dd-test-agent`.
+/// Writes a pointer and byte length to static UTF-8 bytes and returns 1, or returns 0 if none.
+#[no_mangle]
+pub extern "C" fn dd_test_trace_agent_url(abi_version: u32, ptr_out: *mut *const u8, len_out: *mut usize) -> u8 {
+    if abi_version != context::ABI_VERSION || ptr_out.is_null() || len_out.is_null() {
+        return 0;
+    }
+    match context::trace_agent_url() {
+        Some(url) => {
+            // SAFETY: `url` has `'static` lifetime inside `OnceLock<String>` and pointers are non-null.
+            unsafe {
+                *ptr_out = url.as_ptr();
+                *len_out = url.len();
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[used]
+static DD_TEST_ABI_KEEP_CTX: extern "C" fn(u32, *mut u64, *mut u64) -> u8 = dd_test_current_context;
+#[used]
+static DD_TEST_ABI_KEEP_FLUSH: extern "C" fn(u32, extern "C" fn()) -> u8 = dd_test_register_flush;
+#[used]
+static DD_TEST_ABI_KEEP_URL: extern "C" fn(u32, *mut *const u8, *mut usize) -> u8 = dd_test_trace_agent_url;
 
 fn enabled() -> bool {
     dd_test_core::log::set_debug(flag("DD_TRACE_DEBUG").unwrap_or(false));
@@ -182,10 +241,17 @@ fn run_task(job: &WorkerJob, tests: &[&TestDescAndFn]) -> WorkerReport {
     };
     let should_panic = expected_panic(&test.desc.should_panic);
     panics::install_hook();
+    if let Some(url) = &job.trace_agent_url {
+        context::set_trace_agent_url(url.clone());
+    }
+    let trace_context = job.trace_context;
     let name = test.desc.name.as_slice().to_string();
     let thread = std::thread::Builder::new().name(name).spawn(move || {
         panics::clear();
+        let _ctx = trace_context.map(|(trace_id, span_id)| ContextGuard::enter(trace_id, span_id));
         let executed = AttemptExecution::in_process(&should_panic, || catch_unwind(AssertUnwindSafe(body)));
+        drop(_ctx);
+        context::flush_all();
         WorkerReport::completed(executed, &should_panic)
     });
     let handle = match thread {
@@ -299,6 +365,13 @@ fn prepare(args: &[String], tests: &mut [TestDescAndFn]) -> Option<Arc<Session>>
 
     let crate_name = crate_name();
     let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // Check that no pre-`main` constructor spawned external threads before `start_session()`
+    // spawns our own `dd-test-agent-reader` thread (which only reads the agent stdout pipe,
+    // decodes JSON, and sends on an `mpsc` channel, never calling `getenv`). Setting
+    // `DD_TRACE_AGENT_URL` here before libtest starts worker threads routes unmodified tracers
+    // and child processes to the local CI-intake sidecar; if external threads already existed,
+    // we skip `set_var` and rely on the UB-free `dd_test_trace_agent_url` C-ABI hook.
+    let no_external_threads_before_session = is_single_threaded_process();
     let session = match start_session(&crate_name, &working_dir) {
         Ok(session) => Arc::new(session),
         Err(error) => {
@@ -306,6 +379,14 @@ fn prepare(args: &[String], tests: &mut [TestDescAndFn]) -> Option<Arc<Session>>
             return None;
         }
     };
+    if let Some(url) = session.trace_agent_url() {
+        context::set_trace_agent_url(url.to_string());
+        if no_external_threads_before_session {
+            std::env::set_var("DD_TRACE_AGENT_URL", url);
+        } else {
+            debug!("process already multithreaded before test_main; skipping DD_TRACE_AGENT_URL set_var (using C-ABI URL hook only)");
+        }
+    }
 
     let mut source_files = HashMap::new();
     let infos: Vec<TestInfo> = selected
@@ -432,21 +513,25 @@ fn instrument(
     let call = Mutex::new(call);
     let retry = Mutex::new(retry);
     dyn_test_fn(move || {
-        let raw: RawResult = session.run(&info, &plan, retryable, &mut |execution| {
-            if execution == 1 {
-                return in_process(&info.should_panic, &call);
+        let raw: RawResult = session.run(&info, &plan, retryable, &mut |ctx| {
+            if ctx.execution == 1 {
+                return in_process(&info.should_panic, &call, ctx.trace_id, ctx.span_id);
             }
             let mut retries = retry.lock().unwrap_or_else(|e| e.into_inner());
             let Some(retries) = retries.as_mut() else {
-                return in_process(&info.should_panic, &call);
+                return in_process(&info.should_panic, &call, ctx.trace_id, ctx.span_id);
             };
-            match retries.run(&info.should_panic) {
+            match retries.run(
+                &info.should_panic,
+                Some((ctx.trace_id, ctx.span_id)),
+                session.trace_agent_url(),
+            ) {
                 Ok(executed) => executed,
                 Err(reason) => {
                     if let Some(reason) = reason {
                         warn!("retries of {} run in the test process: {reason}", info.name);
                     }
-                    in_process(&info.should_panic, &call)
+                    in_process(&info.should_panic, &call, ctx.trace_id, ctx.span_id)
                 }
             }
         });
@@ -460,8 +545,9 @@ fn instrument(
     })
 }
 
-fn in_process(should_panic: &engine::ShouldPanic, call: &Mutex<Call>) -> AttemptExecution {
+fn in_process(should_panic: &engine::ShouldPanic, call: &Mutex<Call>, trace_id: u64, span_id: u64) -> AttemptExecution {
     let mut call = call.lock().unwrap_or_else(|e| e.into_inner());
+    let _ctx = ContextGuard::enter(trace_id, span_id);
     AttemptExecution::in_process(should_panic, || catch_unwind(AssertUnwindSafe(&mut *call)))
 }
 
@@ -613,4 +699,82 @@ fn file_name(path: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string())
+}
+
+/// Returns `true` when we can verify the current process has only a single thread so
+/// `std::env::set_var` cannot race with another thread's `getenv`.
+#[cfg(target_os = "linux")]
+fn is_single_threaded_process() -> bool {
+    std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Threads:")?.trim().parse::<usize>().ok())
+    }) == Some(1)
+}
+
+/// Returns `true` when we can verify the current process has only a single thread on macOS
+/// via `proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, ...)`, checking `pti_threadnum == 1`.
+///
+/// `ProcTaskInfo` matches Apple XNU's `struct proc_taskinfo` in `<sys/proc_info.h>` (96 bytes
+/// on 64-bit Darwin: six `u64` fields at offsets 0..48 followed by twelve `i32` fields at
+/// offsets 48..96, with `pti_threadnum` at offset 84).
+#[cfg(target_os = "macos")]
+fn is_single_threaded_process() -> bool {
+    use std::ffi::{c_int, c_void};
+    use std::mem::{size_of, MaybeUninit};
+
+    const PROC_PIDTASKINFO: c_int = 4;
+
+    #[repr(C)]
+    struct ProcTaskInfo {
+        pti_virtual_size: u64,
+        pti_resident_size: u64,
+        pti_total_user: u64,
+        pti_total_system: u64,
+        pti_threads_user: u64,
+        pti_threads_system: u64,
+        pti_policy: i32,
+        pti_faults: i32,
+        pti_pageins: i32,
+        pti_cow_faults: i32,
+        pti_messages_sent: i32,
+        pti_messages_received: i32,
+        pti_syscalls_mach: i32,
+        pti_syscalls_unix: i32,
+        pti_csw: i32,
+        pti_threadnum: i32,
+        pti_numrunning: i32,
+        pti_priority: i32,
+    }
+
+    const _: () = assert!(size_of::<ProcTaskInfo>() == 96);
+
+    extern "C" {
+        fn getpid() -> c_int;
+        fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, buffersize: c_int) -> c_int;
+    }
+
+    let mut info = MaybeUninit::<ProcTaskInfo>::zeroed();
+    let expected = size_of::<ProcTaskInfo>();
+    // SAFETY: `info` is a valid writable buffer of `expected` bytes matching `struct proc_taskinfo`.
+    let ret = unsafe {
+        proc_pidinfo(
+            getpid(),
+            PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast::<c_void>(),
+            expected as c_int,
+        )
+    };
+    if ret < 0 || ret as usize != expected {
+        return false;
+    }
+    // SAFETY: `proc_pidinfo` returned `size_of::<ProcTaskInfo>()`, fully initializing `info`.
+    let info = unsafe { info.assume_init() };
+    info.pti_threadnum == 1
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn is_single_threaded_process() -> bool {
+    false
 }

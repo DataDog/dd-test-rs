@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::api::{self, RequestContext, Settings};
+use crate::apm_receiver::ApmReceiver;
 use crate::ci::{self, ProcessEnv, Tags};
 use crate::codeowners::Codeowners;
 use crate::config::Config;
@@ -65,6 +66,7 @@ struct SuiteState {
 /// One test session: one test binary, or the run of a `cargo nextest run`.
 pub struct AgentSession {
     uploader: Uploader,
+    apm_receiver: Option<ApmReceiver>,
     telemetry: Option<Arc<Telemetry>>,
     provider: String,
     service: String,
@@ -194,8 +196,17 @@ impl AgentSession {
                 upload(transport.as_ref(), telemetry.as_deref(), &metadata, &spans);
             }
         });
+        let apm_receiver = uploader.clone_sender().and_then(|tx| match ApmReceiver::start(tx) {
+            Ok(receiver) => Some(receiver),
+            Err(error) => {
+                warn!("APM span correlation disabled for this session: {error}");
+                None
+            }
+        });
+        bootstrap.trace_agent_url = apm_receiver.as_ref().map(|r| r.url().to_string());
         let session = AgentSession {
             uploader,
+            apm_receiver,
             telemetry,
             provider: tags
                 .get("ci.provider.name")
@@ -338,6 +349,11 @@ impl AgentSession {
         // Before sending the test events, so the run does not include the time
         // its uploads take.
         let end = now_nanos();
+        // Stop the local APM receiver before closing the uploader so all receiver-side
+        // SyncSender clones are dropped and Uploader::close() drains cleanly.
+        if let Some(mut receiver) = self.apm_receiver.take() {
+            receiver.stop();
+        }
         let has_codeowner = self.codeowners.is_some();
         if let Some(run) = self.run.take() {
             self.uploader.close();
@@ -417,6 +433,9 @@ impl AgentSession {
     /// does not count it as an unfinished test. The finalizer of the run keeps
     /// its role, and this process takes it over when it is gone.
     pub fn cancel(&mut self) {
+        if let Some(mut receiver) = self.apm_receiver.take() {
+            receiver.stop();
+        }
         if let Some(run) = self.run.take() {
             self.finalizer.set(Some(run.withdraw()));
         }
@@ -673,6 +692,7 @@ fn load_features(
         auto_test_retries,
         early_flake_detection,
         test_management,
+        trace_agent_url: None,
     }
 }
 

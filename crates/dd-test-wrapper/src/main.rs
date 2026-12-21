@@ -121,12 +121,23 @@ fn injection(rustc: &OsString, args: &[OsString]) -> Option<Vec<OsString>> {
     match harness::ensure(&request) {
         Ok(built) => {
             debug(format!("{crate_name}: using harness {}", built.rlib.display()));
-            Some(vec![
+            let mut extra: Vec<OsString> = vec![
                 "--extern".into(),
                 format!("test={}", built.rlib.display()).into(),
                 "-L".into(),
                 format!("dependency={}", built.dir.display()).into(),
-            ])
+            ];
+            if exports_dynamic_symbols(request.target.as_deref()) {
+                for symbol in [
+                    "dd_test_current_context",
+                    "dd_test_register_flush",
+                    "dd_test_trace_agent_url",
+                ] {
+                    extra.push("-C".into());
+                    extra.push(format!("link-arg=-Wl,--export-dynamic-symbol={symbol}").into());
+                }
+            }
+            Some(extra)
         }
         Err(error) => {
             eprintln!(
@@ -134,6 +145,15 @@ fn injection(rustc: &OsString, args: &[OsString]) -> Option<Vec<OsString>> {
             );
             None
         }
+    }
+}
+
+/// Whether the test binary target uses a GNU/ELF dynamic linker where `dlsym(RTLD_DEFAULT, ...)`
+/// only resolves symbols explicitly exported to `.dynsym`.
+fn exports_dynamic_symbols(target: Option<&str>) -> bool {
+    match target {
+        Some(triple) => triple.contains("linux") && !triple.contains("musl"),
+        None => cfg!(all(target_os = "linux", not(target_env = "musl"))),
     }
 }
 

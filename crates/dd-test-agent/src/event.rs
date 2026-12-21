@@ -10,6 +10,7 @@ pub enum Kind {
     Suite,
     Module,
     Session,
+    Span,
 }
 
 impl Kind {
@@ -19,6 +20,7 @@ impl Kind {
             Kind::Suite => "test_suite_end",
             Kind::Module => "test_module_end",
             Kind::Session => "test_session_end",
+            Kind::Span => "span",
         }
     }
 
@@ -35,6 +37,8 @@ pub struct Span {
     pub kind: Kind,
     pub trace_id: u64,
     pub span_id: u64,
+    pub parent_id: u64,
+    pub span_type: Option<String>,
     pub session_id: u64,
     pub module_id: u64,
     pub suite_id: u64,
@@ -54,6 +58,8 @@ impl Span {
             kind,
             trace_id: 0,
             span_id: 0,
+            parent_id: 0,
+            span_type: None,
             session_id: 0,
             module_id: 0,
             suite_id: 0,
@@ -77,18 +83,23 @@ impl Span {
     }
 
     fn event(&self) -> Event<'_> {
-        let test = self.kind == Kind::Test;
+        let has_trace_ids = matches!(self.kind, Kind::Test | Kind::Span);
+        let is_test_level = self.kind != Kind::Span;
+        let content_type = match self.kind {
+            Kind::Span => self.span_type.as_deref().unwrap_or("custom"),
+            other => other.event_type(),
+        };
         Event {
             kind: self.kind.event_type(),
             version: self.kind.version(),
             content: Content {
-                trace_id: test.then_some(self.trace_id),
-                span_id: test.then_some(self.span_id),
-                parent_id: test.then_some(0),
-                test_session_id: self.session_id,
-                test_module_id: (self.kind != Kind::Session).then_some(self.module_id),
+                trace_id: has_trace_ids.then_some(self.trace_id),
+                span_id: has_trace_ids.then_some(self.span_id),
+                parent_id: has_trace_ids.then_some(self.parent_id),
+                test_session_id: is_test_level.then_some(self.session_id),
+                test_module_id: (is_test_level && self.kind != Kind::Session).then_some(self.module_id),
                 test_suite_id: matches!(self.kind, Kind::Test | Kind::Suite).then_some(self.suite_id),
-                kind: self.kind.event_type(),
+                kind: content_type,
                 name: &self.name,
                 resource: &self.resource,
                 service: &self.service,
@@ -118,13 +129,14 @@ struct Content<'a> {
     span_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parent_id: Option<u64>,
-    test_session_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_session_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     test_module_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     test_suite_id: Option<u64>,
     #[serde(rename = "type")]
-    kind: &'static str,
+    kind: &'a str,
     name: &'a str,
     resource: &'a str,
     service: &'a str,
@@ -195,5 +207,36 @@ mod tests {
         assert_eq!(payload["events"][0]["version"], 2);
         assert!(payload["events"][1]["content"].get("trace_id").is_none());
         assert!(payload["events"][1]["content"].get("test_suite_id").is_some());
+    }
+
+    #[test]
+    fn encodes_apm_span_events() {
+        let mut apm = Span::new(Kind::Span, "http.request", "GET /items", "checkout", 42);
+        apm.trace_id = 100;
+        apm.span_id = 200;
+        apm.parent_id = 300;
+        apm.span_type = Some("web".into());
+        apm.duration = 900;
+        apm.error = true;
+        apm.set("_dd.origin", "ciapp-test");
+
+        let metadata = Metadata {
+            runtime_id: "r".into(),
+            library_version: "0".into(),
+            env: "ci".into(),
+            session_name: "unit".into(),
+        };
+        let payload: serde_json::Value = rmp_serde::from_slice(&encode_payload(&metadata, &[apm])).unwrap();
+        let ev = &payload["events"][0];
+        assert_eq!(ev["type"], "span");
+        assert_eq!(ev["version"], 1);
+        assert_eq!(ev["content"]["type"], "web");
+        assert_eq!(ev["content"]["trace_id"], 100);
+        assert_eq!(ev["content"]["span_id"], 200);
+        assert_eq!(ev["content"]["parent_id"], 300);
+        assert_eq!(ev["content"]["error"], 1);
+        assert!(ev["content"].get("test_session_id").is_none());
+        assert!(ev["content"].get("test_module_id").is_none());
+        assert!(ev["content"].get("test_suite_id").is_none());
     }
 }
