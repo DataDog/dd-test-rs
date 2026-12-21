@@ -1005,12 +1005,12 @@ pub(crate) fn decode_v1_traces(body: &[u8]) -> Result<Vec<Span>, String> {
     Ok(out)
 }
 
-fn read_line_with_stop(reader: &mut BufReader<TcpStream>, buf: &mut String, stop: &AtomicBool) -> Option<usize> {
+fn read_line_with_stop<R: BufRead>(reader: &mut R, buf: &mut String, stop: &AtomicBool) -> Option<usize> {
+    buf.clear();
     loop {
-        buf.clear();
         match reader.read_line(buf) {
-            Ok(0) => return None,
-            Ok(n) => return Some(n),
+            Ok(0) => return (!buf.is_empty()).then_some(buf.len()),
+            Ok(_) => return Some(buf.len()),
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                 if stop.load(Ordering::SeqCst) {
                     return None;
@@ -1532,5 +1532,50 @@ mod tests {
         health.read_to_string(&mut health_resp).unwrap();
         receiver.stop();
         assert!(health_resp.starts_with("HTTP/1.1 200 OK"), "{health_resp}");
+    }
+
+    #[test]
+    fn read_line_with_stop_preserves_partial_line_across_timeouts() {
+        use std::collections::VecDeque;
+
+        struct FragmentedReader {
+            steps: VecDeque<std::io::Result<&'static [u8]>>,
+        }
+
+        impl Read for FragmentedReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(Ok(bytes)) => {
+                        let n = bytes.len().min(out.len());
+                        out[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        let stop = AtomicBool::new(false);
+        let mut reader = BufReader::new(FragmentedReader {
+            steps: VecDeque::from([
+                Ok(&b"POST /v1.0"[..]),
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+                Ok(&b"/traces "[..]),
+                Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "would block")),
+                Ok(&b"HTTP/1.1\r\nHost: localhost\r\n"[..]),
+            ]),
+        });
+
+        let mut line = String::from("stale content");
+        let n = read_line_with_stop(&mut reader, &mut line, &stop);
+        assert_eq!(line, "POST /v1.0/traces HTTP/1.1\r\n");
+        assert_eq!(n, Some(line.len()));
+
+        let n2 = read_line_with_stop(&mut reader, &mut line, &stop);
+        assert_eq!(line, "Host: localhost\r\n");
+        assert_eq!(n2, Some(line.len()));
+
+        assert_eq!(read_line_with_stop(&mut reader, &mut line, &stop), None);
     }
 }

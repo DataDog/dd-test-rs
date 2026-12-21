@@ -30,7 +30,39 @@ thread_local! {
     static CURRENT: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
 }
 
-static FLUSH_HOOKS: Mutex<Vec<FlushCallback>> = Mutex::new(Vec::new());
+struct FlushRegistry {
+    hooks: Mutex<Vec<FlushCallback>>,
+}
+
+impl FlushRegistry {
+    const fn new() -> Self {
+        Self {
+            hooks: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn register(&self, callback: FlushCallback) -> bool {
+        let mut hooks = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        let addr = callback as *const () as usize;
+        if hooks.iter().any(|existing| (*existing as *const () as usize) == addr) {
+            return true;
+        }
+        if hooks.len() >= MAX_FLUSH_HOOKS {
+            return false;
+        }
+        hooks.push(callback);
+        true
+    }
+
+    fn flush_all(&self) {
+        let hooks: Vec<FlushCallback> = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for hook in hooks {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook()));
+        }
+    }
+}
+
+static FLUSH_HOOKS: FlushRegistry = FlushRegistry::new();
 static TRACE_AGENT_URL: OnceLock<String> = OnceLock::new();
 
 /// Records the local APM trace receiver URL served by `dd-test-agent` without
@@ -70,32 +102,18 @@ pub fn current() -> Option<(u64, u64)> {
 /// Registers a flush callback invoked before the test session (or retry worker) finishes.
 /// Duplicate callbacks are ignored and still return `true`.
 pub fn register_flush(callback: FlushCallback) -> bool {
-    let mut hooks = FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
-    let addr = callback as *const () as usize;
-    if hooks.iter().any(|existing| (*existing as *const () as usize) == addr) {
-        return true;
-    }
-    if hooks.len() >= MAX_FLUSH_HOOKS {
-        return false;
-    }
-    hooks.push(callback);
-    true
+    FLUSH_HOOKS.register(callback)
 }
 
 /// Invokes all registered flush callbacks, isolating panics so test reporting still finishes.
 pub fn flush_all() {
-    let hooks: Vec<FlushCallback> = FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for hook in hooks {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook()));
-    }
+    FLUSH_HOOKS.flush_all();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static FLUSH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn context_guard_sets_and_restores_on_drop_and_unwind() {
@@ -145,25 +163,21 @@ mod tests {
 
     #[test]
     fn flush_hooks_deduplicate_and_run() {
-        let _guard = FLUSH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let registry = FlushRegistry::new();
         FLUSH_CALLS.store(0, Ordering::SeqCst);
-        assert!(register_flush(test_flush));
-        assert!(register_flush(test_flush));
-        flush_all();
+        assert!(registry.register(test_flush));
+        assert!(registry.register(test_flush));
+        registry.flush_all();
         assert_eq!(FLUSH_CALLS.load(Ordering::SeqCst), 1);
-        FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     #[test]
     fn flush_all_isolates_panicking_callback_and_runs_subsequent_callbacks() {
-        let _guard = FLUSH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let registry = FlushRegistry::new();
         AFTER_PANIC_CALLS.store(0, Ordering::SeqCst);
-        assert!(register_flush(panicking_flush));
-        assert!(register_flush(after_panic_flush));
-        flush_all();
+        assert!(registry.register(panicking_flush));
+        assert!(registry.register(after_panic_flush));
+        registry.flush_all();
         assert_eq!(AFTER_PANIC_CALLS.load(Ordering::SeqCst), 1);
-        FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
