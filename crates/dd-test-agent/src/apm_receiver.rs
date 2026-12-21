@@ -1083,12 +1083,20 @@ fn read_http_request(reader: &mut BufReader<TcpStream>, stop: &AtomicBool) -> Op
     };
 
     if gzip {
-        let mut decoded = Vec::new();
-        GzDecoder::new(body.as_slice()).read_to_end(&mut decoded).ok()?;
-        body = decoded;
+        body = gunzip_bounded(&body, MAX_BODY_BYTES)?;
     }
 
     Some((method, path, body, close))
+}
+
+fn gunzip_bounded(compressed: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut decoded = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    GzDecoder::new(compressed).take(limit).read_to_end(&mut decoded).ok()?;
+    if decoded.len() > max_bytes {
+        return None;
+    }
+    Some(decoded)
 }
 
 fn read_chunked_body(reader: &mut BufReader<TcpStream>, stop: &AtomicBool) -> Option<Vec<u8>> {
@@ -1465,5 +1473,64 @@ mod tests {
             3,
         ];
         assert!(decode_v1_traces(&truncated).is_err());
+    }
+
+    #[test]
+    fn gunzip_bounded_accepts_up_to_limit_and_rejects_oversized_payloads() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let compress = |raw: &[u8]| {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(raw).unwrap();
+            encoder.finish().unwrap()
+        };
+
+        let exact = vec![b'a'; 1024];
+        let exact_gz = compress(&exact);
+        assert_eq!(gunzip_bounded(&exact_gz, 1024), Some(exact));
+
+        let too_large = vec![b'b'; 1025];
+        let too_large_gz = compress(&too_large);
+        assert_eq!(gunzip_bounded(&too_large_gz, 1024), None);
+
+        // Highly compressible payload exceeding MAX_BODY_BYTES (16 MiB) from a tiny gzip body.
+        let bomb = vec![0u8; MAX_BODY_BYTES + 1024];
+        let bomb_gz = compress(&bomb);
+        assert!(
+            bomb_gz.len() < 100 * 1024,
+            "compressed gzip payload should stay tiny: {} bytes",
+            bomb_gz.len()
+        );
+        assert_eq!(gunzip_bounded(&bomb_gz, MAX_BODY_BYTES), None);
+
+        // End-to-end: ApmReceiver drops the oversized gzip request and remains healthy.
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let mut receiver = ApmReceiver::start(tx).unwrap();
+        let addr = receiver.addr;
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let request = format!(
+            "POST /v1.0/traces HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bomb_gz.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.write_all(&bomb_gz).unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        assert!(
+            response.is_empty(),
+            "oversized gzip request should be dropped: {response}"
+        );
+
+        // Follow-up /info request still succeeds.
+        let mut health = TcpStream::connect(addr).unwrap();
+        health
+            .write_all(b"GET /info HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut health_resp = String::new();
+        health.read_to_string(&mut health_resp).unwrap();
+        receiver.stop();
+        assert!(health_resp.starts_with("HTTP/1.1 200 OK"), "{health_resp}");
     }
 }

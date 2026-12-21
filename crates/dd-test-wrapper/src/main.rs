@@ -127,15 +127,10 @@ fn injection(rustc: &OsString, args: &[OsString]) -> Option<Vec<OsString>> {
                 "-L".into(),
                 format!("dependency={}", built.dir.display()).into(),
             ];
-            if exports_dynamic_symbols(request.target.as_deref()) {
-                for symbol in [
-                    "dd_test_current_context",
-                    "dd_test_register_flush",
-                    "dd_test_trace_agent_url",
-                ] {
-                    extra.push("-C".into());
-                    extra.push(format!("link-arg=-Wl,--export-dynamic-symbol={symbol}").into());
-                }
+            let target = effective_target(request.target.as_deref(), built.host.as_deref());
+            if exports_dynamic_symbols(target) {
+                extra.push("-C".into());
+                extra.push("link-arg=-Wl,--export-dynamic".into());
             }
             Some(extra)
         }
@@ -146,6 +141,12 @@ fn injection(rustc: &OsString, args: &[OsString]) -> Option<Vec<OsString>> {
             None
         }
     }
+}
+
+/// Resolves the effective compilation target from an explicit `--target` flag or the selected
+/// `rustc`'s host triple.
+fn effective_target<'a>(explicit: Option<&'a str>, rustc_host: Option<&'a str>) -> Option<&'a str> {
+    explicit.or(rustc_host)
 }
 
 /// Whether the test binary target uses a GNU/ELF dynamic linker where `dlsym(RTLD_DEFAULT, ...)`
@@ -433,5 +434,41 @@ mod tests {
         ] {
             assert!(!uses_custom_test_runner(source), "{source}");
         }
+    }
+
+    #[test]
+    fn exports_dynamic_symbols_resolves_explicit_and_rustc_host_targets() {
+        // Without explicit --target, the selected rustc's host triple decides whether
+        // dynamic symbol export is needed (critical when a musl wrapper drives a GNU rustc).
+        assert!(exports_dynamic_symbols(effective_target(
+            None,
+            Some("x86_64-unknown-linux-gnu")
+        )));
+        assert!(exports_dynamic_symbols(effective_target(
+            None,
+            Some("aarch64-unknown-linux-gnu")
+        )));
+        assert!(!exports_dynamic_symbols(effective_target(
+            None,
+            Some("x86_64-unknown-linux-musl")
+        )));
+        assert!(!exports_dynamic_symbols(effective_target(
+            None,
+            Some("aarch64-apple-darwin")
+        )));
+        assert!(!exports_dynamic_symbols(effective_target(
+            None,
+            Some("x86_64-pc-windows-msvc")
+        )));
+
+        // Explicit --target overrides the rustc host triple in both directions.
+        assert!(!exports_dynamic_symbols(effective_target(
+            Some("x86_64-unknown-linux-musl"),
+            Some("x86_64-unknown-linux-gnu")
+        )));
+        assert!(exports_dynamic_symbols(effective_target(
+            Some("aarch64-unknown-linux-gnu"),
+            Some("x86_64-unknown-linux-musl")
+        )));
     }
 }

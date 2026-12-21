@@ -19,11 +19,18 @@ pub const ABI_VERSION: u32 = 1;
 /// Maximum number of distinct flush callbacks accepted per process.
 const MAX_FLUSH_HOOKS: usize = 32;
 
+/// Callback signature accepted by [`register_flush`] and `dd_test_register_flush`.
+///
+/// Uses `extern "C-unwind"` so Rust callbacks that unwind can be caught and isolated
+/// by [`flush_all`] instead of aborting the test binary. ABI-compatible with
+/// non-panicking `extern "C" fn()` callbacks.
+pub type FlushCallback = extern "C-unwind" fn();
+
 thread_local! {
     static CURRENT: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
 }
 
-static FLUSH_HOOKS: Mutex<Vec<extern "C" fn()>> = Mutex::new(Vec::new());
+static FLUSH_HOOKS: Mutex<Vec<FlushCallback>> = Mutex::new(Vec::new());
 static TRACE_AGENT_URL: OnceLock<String> = OnceLock::new();
 
 /// Records the local APM trace receiver URL served by `dd-test-agent` without
@@ -62,7 +69,7 @@ pub fn current() -> Option<(u64, u64)> {
 
 /// Registers a flush callback invoked before the test session (or retry worker) finishes.
 /// Duplicate callbacks are ignored and still return `true`.
-pub fn register_flush(callback: extern "C" fn()) -> bool {
+pub fn register_flush(callback: FlushCallback) -> bool {
     let mut hooks = FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
     let addr = callback as *const () as usize;
     if hooks.iter().any(|existing| (*existing as *const () as usize) == addr) {
@@ -77,7 +84,7 @@ pub fn register_flush(callback: extern "C" fn()) -> bool {
 
 /// Invokes all registered flush callbacks, isolating panics so test reporting still finishes.
 pub fn flush_all() {
-    let hooks: Vec<extern "C" fn()> = FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let hooks: Vec<FlushCallback> = FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for hook in hooks {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook()));
     }
@@ -87,6 +94,8 @@ pub fn flush_all() {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FLUSH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn context_guard_sets_and_restores_on_drop_and_unwind() {
@@ -120,17 +129,41 @@ mod tests {
     }
 
     static FLUSH_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static AFTER_PANIC_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-    extern "C" fn test_flush() {
+    extern "C-unwind" fn test_flush() {
         FLUSH_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "C-unwind" fn panicking_flush() {
+        panic!("flush callback panic");
+    }
+
+    extern "C-unwind" fn after_panic_flush() {
+        AFTER_PANIC_CALLS.fetch_add(1, Ordering::SeqCst);
     }
 
     #[test]
     fn flush_hooks_deduplicate_and_run() {
+        let _guard = FLUSH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         FLUSH_CALLS.store(0, Ordering::SeqCst);
         assert!(register_flush(test_flush));
         assert!(register_flush(test_flush));
         flush_all();
         assert_eq!(FLUSH_CALLS.load(Ordering::SeqCst), 1);
+        FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    #[test]
+    fn flush_all_isolates_panicking_callback_and_runs_subsequent_callbacks() {
+        let _guard = FLUSH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        AFTER_PANIC_CALLS.store(0, Ordering::SeqCst);
+        assert!(register_flush(panicking_flush));
+        assert!(register_flush(after_panic_flush));
+        flush_all();
+        assert_eq!(AFTER_PANIC_CALLS.load(Ordering::SeqCst), 1);
+        FLUSH_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }

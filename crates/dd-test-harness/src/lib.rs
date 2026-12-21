@@ -63,8 +63,13 @@ pub extern "C" fn dd_test_current_context(abi_version: u32, trace_id_out: *mut u
 
 /// C-ABI hook for an in-process APM tracer to register a flush callback invoked before the
 /// test binary finishes reporting its session (or before a retry worker exits).
+///
+/// The callback uses `extern "C-unwind"` so panics from Rust `extern "C-unwind" fn()`
+/// callbacks are caught and isolated by `context::flush_all()`. It is ABI-compatible with
+/// `extern "C" fn()` callers; callers that cannot use `extern "C-unwind"` must not unwind
+/// across the C-ABI boundary.
 #[no_mangle]
-pub extern "C" fn dd_test_register_flush(abi_version: u32, flush_fn: extern "C" fn()) -> u8 {
+pub extern "C" fn dd_test_register_flush(abi_version: u32, flush_fn: context::FlushCallback) -> u8 {
     if abi_version != context::ABI_VERSION {
         return 0;
     }
@@ -94,7 +99,7 @@ pub extern "C" fn dd_test_trace_agent_url(abi_version: u32, ptr_out: *mut *const
 #[used]
 static DD_TEST_ABI_KEEP_CTX: extern "C" fn(u32, *mut u64, *mut u64) -> u8 = dd_test_current_context;
 #[used]
-static DD_TEST_ABI_KEEP_FLUSH: extern "C" fn(u32, extern "C" fn()) -> u8 = dd_test_register_flush;
+static DD_TEST_ABI_KEEP_FLUSH: extern "C" fn(u32, context::FlushCallback) -> u8 = dd_test_register_flush;
 #[used]
 static DD_TEST_ABI_KEEP_URL: extern "C" fn(u32, *mut *const u8, *mut usize) -> u8 = dd_test_trace_agent_url;
 
