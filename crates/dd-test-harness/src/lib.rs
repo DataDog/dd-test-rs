@@ -43,14 +43,24 @@ const AGENT_PATH: Option<&str> = option_env!("DD_TEST_AGENT_PATH");
 /// C-ABI lookup for an in-process APM tracer (e.g. `datadog-opentelemetry`) to query the
 /// active test's `(trace_id, span_id)` on the current thread. Returns 1 when a test is active
 /// and writes both IDs; returns 0 otherwise or on ABI version mismatch.
+///
+/// # Safety
+///
+/// `trace_id_out` and `span_id_out` may be null (in which case this function returns 0 without
+/// writing). If both are non-null, each must be properly aligned and valid for writes of `u64`
+/// for the duration of the call, and must not alias any live reference.
 #[no_mangle]
-pub extern "C" fn dd_test_current_context(abi_version: u32, trace_id_out: *mut u64, span_id_out: *mut u64) -> u8 {
+pub unsafe extern "C" fn dd_test_current_context(
+    abi_version: u32,
+    trace_id_out: *mut u64,
+    span_id_out: *mut u64,
+) -> u8 {
     if abi_version != context::ABI_VERSION || trace_id_out.is_null() || span_id_out.is_null() {
         return 0;
     }
     match context::current() {
         Some((trace_id, span_id)) => {
-            // SAFETY: caller guarantees valid non-null writable pointers for the duration of the call.
+            // SAFETY: caller guarantees non-null pointers are properly aligned and valid for writes.
             unsafe {
                 *trace_id_out = trace_id;
                 *span_id_out = span_id;
@@ -78,14 +88,21 @@ pub extern "C" fn dd_test_register_flush(abi_version: u32, flush_fn: context::Fl
 
 /// C-ABI lookup for the local APM trace receiver URL served by `dd-test-agent`.
 /// Writes a pointer and byte length to static UTF-8 bytes and returns 1, or returns 0 if none.
+///
+/// # Safety
+///
+/// `ptr_out` and `len_out` may be null (in which case this function returns 0 without writing).
+/// If both are non-null, each must be properly aligned and valid for writes (`*const u8` and
+/// `usize`, respectively) for the duration of the call, and must not alias any live reference.
 #[no_mangle]
-pub extern "C" fn dd_test_trace_agent_url(abi_version: u32, ptr_out: *mut *const u8, len_out: *mut usize) -> u8 {
+pub unsafe extern "C" fn dd_test_trace_agent_url(abi_version: u32, ptr_out: *mut *const u8, len_out: *mut usize) -> u8 {
     if abi_version != context::ABI_VERSION || ptr_out.is_null() || len_out.is_null() {
         return 0;
     }
     match context::trace_agent_url() {
         Some(url) => {
-            // SAFETY: `url` has `'static` lifetime inside `OnceLock<String>` and pointers are non-null.
+            // SAFETY: `url` has `'static` lifetime inside `OnceLock<String>`, and caller guarantees
+            // non-null pointers are properly aligned and valid for writes.
             unsafe {
                 *ptr_out = url.as_ptr();
                 *len_out = url.len();
@@ -97,11 +114,11 @@ pub extern "C" fn dd_test_trace_agent_url(abi_version: u32, ptr_out: *mut *const
 }
 
 #[used]
-static DD_TEST_ABI_KEEP_CTX: extern "C" fn(u32, *mut u64, *mut u64) -> u8 = dd_test_current_context;
+static DD_TEST_ABI_KEEP_CTX: unsafe extern "C" fn(u32, *mut u64, *mut u64) -> u8 = dd_test_current_context;
 #[used]
 static DD_TEST_ABI_KEEP_FLUSH: extern "C" fn(u32, context::FlushCallback) -> u8 = dd_test_register_flush;
 #[used]
-static DD_TEST_ABI_KEEP_URL: extern "C" fn(u32, *mut *const u8, *mut usize) -> u8 = dd_test_trace_agent_url;
+static DD_TEST_ABI_KEEP_URL: unsafe extern "C" fn(u32, *mut *const u8, *mut usize) -> u8 = dd_test_trace_agent_url;
 
 fn enabled() -> bool {
     dd_test_core::log::set_debug(flag("DD_TRACE_DEBUG").unwrap_or(false));
