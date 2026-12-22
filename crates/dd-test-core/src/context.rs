@@ -4,22 +4,22 @@
 //! Thread-local active test span context and process-wide flush hooks.
 //!
 //! `dd-test-harness` enters a [`ContextGuard`] around every test execution and
-//! exports two tiny C-ABI symbols (`dd_test_current_context` and
-//! `dd_test_register_flush`) so an in-process APM tracer such as
-//! `datadog-opentelemetry` can correlate its spans with the running test and
-//! flush buffered spans before the test binary exits, without any compile-time
-//! coupling between crates.
+//! exports three versioned C-ABI symbols (`dd_test_rs_harness_v1_current_context`,
+//! `dd_test_rs_harness_v1_register_flush`, and `dd_test_rs_harness_v1_trace_agent_url`)
+//! so an in-process APM tracer such as `datadog-opentelemetry` can correlate its
+//! spans with the running test and flush buffered spans before the test binary
+//! exits, without any compile-time coupling between crates.
 
 use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
 
-/// C-ABI version expected by the `dd_test_*` symbols.
+/// C-ABI version expected by the `dd_test_rs_harness_v1_*` symbols.
 pub const ABI_VERSION: u32 = 1;
 
 /// Maximum number of distinct flush callbacks accepted per process.
 const MAX_FLUSH_HOOKS: usize = 32;
 
-/// Callback signature accepted by [`register_flush`] and `dd_test_register_flush`.
+/// Callback signature accepted by [`register_flush`] and `dd_test_rs_harness_v1_register_flush`.
 ///
 /// Uses `extern "C-unwind"` so Rust callbacks that unwind can be caught and isolated
 /// by [`flush_all`] instead of aborting the test binary. ABI-compatible with

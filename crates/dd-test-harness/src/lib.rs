@@ -41,22 +41,22 @@ const LIBRARY_VERSION: &str = match option_env!("DD_TEST_LIBRARY_VERSION") {
 const AGENT_PATH: Option<&str> = option_env!("DD_TEST_AGENT_PATH");
 
 /// C-ABI lookup for an in-process APM tracer (e.g. `datadog-opentelemetry`) to query the
-/// active test's `(trace_id, span_id)` on the current thread. Returns 1 when a test is active
-/// and writes both IDs; returns 0 otherwise or on ABI version mismatch.
+/// active test's `(trace_id, span_id)` on the current thread. Returns `true` when a test is active
+/// and writes both IDs; returns `false` otherwise or on ABI version mismatch.
 ///
 /// # Safety
 ///
-/// `trace_id_out` and `span_id_out` may be null (in which case this function returns 0 without
-/// writing). If both are non-null, each must be properly aligned and valid for writes of `u64`
-/// for the duration of the call, and must not alias any live reference.
+/// `trace_id_out` and `span_id_out` may be null (in which case this function returns `false`
+/// without writing). If both are non-null, each must be properly aligned and valid for writes of
+/// `u64` for the duration of the call, and must not alias any live reference.
 #[no_mangle]
-pub unsafe extern "C" fn dd_test_current_context(
+pub unsafe extern "C" fn dd_test_rs_harness_v1_current_context(
     abi_version: u32,
     trace_id_out: *mut u64,
     span_id_out: *mut u64,
-) -> u8 {
+) -> bool {
     if abi_version != context::ABI_VERSION || trace_id_out.is_null() || span_id_out.is_null() {
-        return 0;
+        return false;
     }
     match context::current() {
         Some((trace_id, span_id)) => {
@@ -65,9 +65,9 @@ pub unsafe extern "C" fn dd_test_current_context(
                 *trace_id_out = trace_id;
                 *span_id_out = span_id;
             }
-            1
+            true
         }
-        None => 0,
+        None => false,
     }
 }
 
@@ -79,25 +79,30 @@ pub unsafe extern "C" fn dd_test_current_context(
 /// `extern "C" fn()` callers; callers that cannot use `extern "C-unwind"` must not unwind
 /// across the C-ABI boundary.
 #[no_mangle]
-pub extern "C" fn dd_test_register_flush(abi_version: u32, flush_fn: context::FlushCallback) -> u8 {
+pub extern "C" fn dd_test_rs_harness_v1_register_flush(abi_version: u32, flush_fn: context::FlushCallback) -> bool {
     if abi_version != context::ABI_VERSION {
-        return 0;
+        return false;
     }
-    u8::from(context::register_flush(flush_fn))
+    context::register_flush(flush_fn)
 }
 
 /// C-ABI lookup for the local APM trace receiver URL served by `dd-test-agent`.
-/// Writes a pointer and byte length to static UTF-8 bytes and returns 1, or returns 0 if none.
+/// Writes a pointer and byte length to static UTF-8 bytes and returns `true`, or returns `false`
+/// if none.
 ///
 /// # Safety
 ///
-/// `ptr_out` and `len_out` may be null (in which case this function returns 0 without writing).
-/// If both are non-null, each must be properly aligned and valid for writes (`*const u8` and
-/// `usize`, respectively) for the duration of the call, and must not alias any live reference.
+/// `ptr_out` and `len_out` may be null (in which case this function returns `false` without
+/// writing). If both are non-null, each must be properly aligned and valid for writes (`*const u8`
+/// and `usize`, respectively) for the duration of the call, and must not alias any live reference.
 #[no_mangle]
-pub unsafe extern "C" fn dd_test_trace_agent_url(abi_version: u32, ptr_out: *mut *const u8, len_out: *mut usize) -> u8 {
+pub unsafe extern "C" fn dd_test_rs_harness_v1_trace_agent_url(
+    abi_version: u32,
+    ptr_out: *mut *const u8,
+    len_out: *mut usize,
+) -> bool {
     if abi_version != context::ABI_VERSION || ptr_out.is_null() || len_out.is_null() {
-        return 0;
+        return false;
     }
     match context::trace_agent_url() {
         Some(url) => {
@@ -107,18 +112,21 @@ pub unsafe extern "C" fn dd_test_trace_agent_url(abi_version: u32, ptr_out: *mut
                 *ptr_out = url.as_ptr();
                 *len_out = url.len();
             }
-            1
+            true
         }
-        None => 0,
+        None => false,
     }
 }
 
 #[used]
-static DD_TEST_ABI_KEEP_CTX: unsafe extern "C" fn(u32, *mut u64, *mut u64) -> u8 = dd_test_current_context;
+static DD_TEST_ABI_KEEP_CTX: unsafe extern "C" fn(u32, *mut u64, *mut u64) -> bool =
+    dd_test_rs_harness_v1_current_context;
 #[used]
-static DD_TEST_ABI_KEEP_FLUSH: extern "C" fn(u32, context::FlushCallback) -> u8 = dd_test_register_flush;
+static DD_TEST_ABI_KEEP_FLUSH: extern "C" fn(u32, context::FlushCallback) -> bool =
+    dd_test_rs_harness_v1_register_flush;
 #[used]
-static DD_TEST_ABI_KEEP_URL: unsafe extern "C" fn(u32, *mut *const u8, *mut usize) -> u8 = dd_test_trace_agent_url;
+static DD_TEST_ABI_KEEP_URL: unsafe extern "C" fn(u32, *mut *const u8, *mut usize) -> bool =
+    dd_test_rs_harness_v1_trace_agent_url;
 
 fn enabled() -> bool {
     dd_test_core::log::set_debug(flag("DD_TRACE_DEBUG").unwrap_or(false));
@@ -392,7 +400,7 @@ fn prepare(args: &[String], tests: &mut [TestDescAndFn]) -> Option<Arc<Session>>
     // decodes JSON, and sends on an `mpsc` channel, never calling `getenv`). Setting
     // `DD_TRACE_AGENT_URL` here before libtest starts worker threads routes unmodified tracers
     // and child processes to the local CI-intake sidecar; if external threads already existed,
-    // we skip `set_var` and rely on the UB-free `dd_test_trace_agent_url` C-ABI hook.
+    // we skip `set_var` and rely on the UB-free `dd_test_rs_harness_v1_trace_agent_url` C-ABI hook.
     let no_external_threads_before_session = is_single_threaded_process();
     let session = match start_session(&crate_name, &working_dir) {
         Ok(session) => Arc::new(session),

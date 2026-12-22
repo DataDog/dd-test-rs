@@ -2252,9 +2252,9 @@ const RTLD_DEFAULT: *mut std::ffi::c_void = -2isize as *mut std::ffi::c_void;
 #[cfg(not(target_os = "macos"))]
 const RTLD_DEFAULT: *mut std::ffi::c_void = std::ptr::null_mut();
 
-type CurrentContextFn = unsafe extern "C" fn(u32, *mut u64, *mut u64) -> u8;
-type RegisterFlushFn = unsafe extern "C" fn(u32, extern "C" fn()) -> u8;
-type TraceAgentUrlFn = unsafe extern "C" fn(u32, *mut *const u8, *mut usize) -> u8;
+type CurrentContextFn = unsafe extern "C" fn(abi_version: u32, trace_id_out: *mut u64, span_id_out: *mut u64) -> bool;
+type RegisterFlushFn = unsafe extern "C" fn(abi_version: u32, flush_fn: extern "C" fn()) -> bool;
+type TraceAgentUrlFn = unsafe extern "C" fn(abi_version: u32, url_out: *mut *const u8, url_len_out: *mut usize) -> bool;
 
 static PENDING: Mutex<Option<(String, u64, u64)>> = Mutex::new(None);
 
@@ -2344,12 +2344,12 @@ extern "C" fn flush_to_receiver() {
 #[test]
 fn correlates_via_dlsym_and_flushes_at_session_end() {
     unsafe {
-        let ctx_ptr = dlsym(RTLD_DEFAULT, c"dd_test_current_context".as_ptr());
-        assert!(!ctx_ptr.is_null(), "dd_test_current_context not exported");
-        let flush_ptr = dlsym(RTLD_DEFAULT, c"dd_test_register_flush".as_ptr());
-        assert!(!flush_ptr.is_null(), "dd_test_register_flush not exported");
-        let url_ptr = dlsym(RTLD_DEFAULT, c"dd_test_trace_agent_url".as_ptr());
-        assert!(!url_ptr.is_null(), "dd_test_trace_agent_url not exported");
+        let ctx_ptr = dlsym(RTLD_DEFAULT, c"dd_test_rs_harness_v1_current_context".as_ptr());
+        assert!(!ctx_ptr.is_null(), "dd_test_rs_harness_v1_current_context not exported");
+        let flush_ptr = dlsym(RTLD_DEFAULT, c"dd_test_rs_harness_v1_register_flush".as_ptr());
+        assert!(!flush_ptr.is_null(), "dd_test_rs_harness_v1_register_flush not exported");
+        let url_ptr = dlsym(RTLD_DEFAULT, c"dd_test_rs_harness_v1_trace_agent_url".as_ptr());
+        assert!(!url_ptr.is_null(), "dd_test_rs_harness_v1_trace_agent_url not exported");
 
         let get_ctx: CurrentContextFn = std::mem::transmute(ctx_ptr);
         let reg_flush: RegisterFlushFn = std::mem::transmute(flush_ptr);
@@ -2357,14 +2357,14 @@ fn correlates_via_dlsym_and_flushes_at_session_end() {
 
         let mut trace_id = 0u64;
         let mut span_id = 0u64;
-        assert_eq!(get_ctx(99, &mut trace_id, &mut span_id), 0, "wrong ABI version must fail");
-        assert_eq!(get_ctx(1, &mut trace_id, &mut span_id), 1);
+        assert!(!get_ctx(99, &mut trace_id, &mut span_id), "wrong ABI version must fail");
+        assert!(get_ctx(1, &mut trace_id, &mut span_id));
         assert_ne!(trace_id, 0);
         assert_ne!(span_id, 0);
 
         let mut ptr: *const u8 = std::ptr::null();
         let mut len: usize = 0;
-        assert_eq!(get_url(1, &mut ptr, &mut len), 1);
+        assert!(get_url(1, &mut ptr, &mut len));
         let url = std::str::from_utf8(std::slice::from_raw_parts(ptr, len))
             .unwrap()
             .to_string();
@@ -2376,7 +2376,7 @@ fn correlates_via_dlsym_and_flushes_at_session_end() {
         );
 
         *PENDING.lock().unwrap() = Some((url, trace_id, span_id));
-        assert_eq!(reg_flush(1, flush_to_receiver), 1);
+        assert!(reg_flush(1, flush_to_receiver));
     }
 }
 "#,
