@@ -456,9 +456,13 @@ fn resolve_libtest_api(
     if overridden {
         return probe().map(|api| (api, true));
     }
+    // Probe before accepting Static: a newer toolchain whose release string was
+    // spoofed to <=1.87 still compiles in Static mode, so the compile-failure
+    // fallback would never run and agent finalization would stay inside the
+    // last timed test.
     match libtest_api_for_release(release) {
+        Some(LibtestApi::Static) | None => probe().map(|api| (api, true)),
         Some(api) => Ok((api, false)),
-        None => probe().map(|api| (api, true)),
     }
 }
 
@@ -1392,6 +1396,15 @@ mod tests {
     #[test]
     fn resolve_libtest_api_skips_probe_on_known_stable_and_falls_back_otherwise() {
         let mut probed = false;
+        let (api, did_probe) = resolve_libtest_api("1.88.0", false, || {
+            probed = true;
+            Ok(LibtestApi::Static)
+        })
+        .unwrap();
+        assert_eq!((api, did_probe), (LibtestApi::ExitCallback, false));
+        assert!(!probed, "1.88+ stable release must not spawn rustc probes");
+
+        let mut probed = false;
         let (api, did_probe) = resolve_libtest_api("1.98.1", false, || {
             probed = true;
             Ok(LibtestApi::Static)
@@ -1408,6 +1421,27 @@ mod tests {
         .unwrap();
         assert_eq!((api, did_probe), (LibtestApi::EnvArgs, false));
         assert!(!probed);
+
+        let mut probed = false;
+        let (api, did_probe) = resolve_libtest_api("1.87.0", false, || {
+            probed = true;
+            Ok(LibtestApi::ExitCallback)
+        })
+        .unwrap();
+        assert_eq!((api, did_probe), (LibtestApi::ExitCallback, true));
+        assert!(
+            probed,
+            "Static release string must probe so spoofed newer toolchains still discover ExitCallback"
+        );
+
+        let mut probed = false;
+        let (api, did_probe) = resolve_libtest_api("1.81.0", false, || {
+            probed = true;
+            Ok(LibtestApi::Static)
+        })
+        .unwrap();
+        assert_eq!((api, did_probe), (LibtestApi::Static, true));
+        assert!(probed, "Static release string must probe");
 
         let mut probed = false;
         let (api, did_probe) = resolve_libtest_api("1.99.0", true, || {
