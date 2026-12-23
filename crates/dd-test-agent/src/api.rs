@@ -1544,4 +1544,118 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn known_tests_preserves_results_when_merged_cache_write_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let page1_calls = Arc::new(AtomicUsize::new(0));
+        let page2_calls = Arc::new(AtomicUsize::new(0));
+        let owner_at_page2 = Arc::new(Barrier::new(2));
+        let waiters_ready = Arc::new(Barrier::new(4));
+        let p1 = Arc::clone(&page1_calls);
+        let p2 = Arc::clone(&page2_calls);
+        let at_p2 = Arc::clone(&owner_at_page2);
+        let ready = Arc::clone(&waiters_ready);
+
+        let server = MockServer::start(move |path, body| {
+            if path != "/api/v2/ci/libraries/tests" {
+                return (202, json!({}));
+            }
+            match body
+                .pointer("/data/attributes/page_info/page_state")
+                .and_then(Value::as_str)
+            {
+                None => {
+                    p1.fetch_add(1, Ordering::SeqCst);
+                    (
+                        200,
+                        json!({
+                            "data": {
+                                "attributes": {
+                                    "tests": {"m": {"s": ["t1"]}},
+                                    "page_info": {"has_next": true, "cursor": "c2"}
+                                }
+                            }
+                        }),
+                    )
+                }
+                Some("c2") => {
+                    if p2.fetch_add(1, Ordering::SeqCst) == 0 {
+                        at_p2.wait();
+                        ready.wait();
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    (
+                        200,
+                        json!({
+                            "data": {
+                                "attributes": {
+                                    "tests": {"m": {"s": ["t2", "t3"]}},
+                                    "page_info": {"has_next": false}
+                                }
+                            }
+                        }),
+                    )
+                }
+                _ => (400, json!({})),
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("dd-test-api-write-fail-{:x}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = server.url.clone();
+        let setup_config = test_config(&url);
+        let setup_cache = test_cache(&dir, &setup_config);
+        let blocked_merged = setup_cache.entry_path(
+            "/api/v2/ci/libraries/tests",
+            &known_tests_request(&test_context(), None),
+        );
+        std::fs::create_dir(&blocked_merged).unwrap();
+
+        let owner = {
+            let (dir, url) = (dir.clone(), url.clone());
+            std::thread::spawn(move || {
+                let config = test_config(&url);
+                let cache = test_cache(&dir, &config);
+                let transport = Transport::new(&config, Some(cache.clone())).unwrap();
+                fetch_known_tests(&transport, Some(&cache), &test_context(), None)
+            })
+        };
+
+        owner_at_page2.wait();
+
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let (dir, url, ready) = (dir.clone(), url.clone(), Arc::clone(&waiters_ready));
+                std::thread::spawn(move || {
+                    let config = test_config(&url);
+                    let cache = test_cache(&dir, &config);
+                    let transport = Transport::new(&config, Some(cache.clone())).unwrap();
+                    ready.wait();
+                    fetch_known_tests(&transport, Some(&cache), &test_context(), None)
+                })
+            })
+            .collect();
+
+        let expected: HashSet<TestKey> = [
+            TestKey::new("m", "s", "t1"),
+            TestKey::new("m", "s", "t2"),
+            TestKey::new("m", "s", "t3"),
+        ]
+        .into_iter()
+        .collect();
+
+        assert_eq!(owner.join().unwrap().unwrap(), expected);
+        for waiter in waiters {
+            assert_eq!(
+                waiter.join().unwrap().unwrap(),
+                expected,
+                "waiters must still obtain known tests when the merged cache entry cannot be written"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

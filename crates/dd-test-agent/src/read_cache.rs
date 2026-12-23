@@ -114,6 +114,13 @@ struct LockToken {
     heartbeat: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct FailedFetch {
+    pid: u32,
+    nonce: u64,
+    failed_at: i64,
+}
+
 impl Lock {
     fn same_owner(&self, other: &Lock) -> bool {
         self.pid == other.pid && self.nonce == other.nonce
@@ -177,10 +184,12 @@ impl ReadCache {
     /// Like [`ReadCache::get_or_fetch`], but gives `live` a heartbeat callback
     /// to signal progress while holding the lock. Waiters remain attached as
     /// long as the owner advances the heartbeat within `WAIT_TIMEOUT`, up to
-    /// `STALE_AFTER`. If the owner fails and releases the lock without storing
-    /// a response, waiters re-compete so one elected waiter resumes under the
-    /// lock while the others stay attached. If the elected retry also fails,
-    /// remaining waiters return an error instead of running unlocked fetches.
+    /// `STALE_AFTER`. If the owner releases the lock without storing a
+    /// response, waiters re-compete so one elected waiter resumes under the
+    /// lock while the others stay attached. If the elected retry's fetch also
+    /// fails, remaining waiters return an error instead of running unlocked
+    /// fetches; if the fetch succeeded and only writing the cache entry failed,
+    /// waiters fall back to fetching for themselves.
     pub fn get_or_fetch_with_progress<E: From<String>>(
         &self,
         endpoint: &str,
@@ -231,9 +240,13 @@ impl ReadCache {
             return Ok(hit);
         }
         let lock_path = self.dir.join(format!("{key}.lock"));
+        let err_path = self.dir.join(format!("{key}.err"));
+        let is_reelect = matches!(on_lock_released, OnLockReleased::Reelect { .. });
         let started = Instant::now();
         let mut last_progress = started;
         let mut last_seen_lock: Option<LockToken> = None;
+        let mut prev_owner: Option<LockToken> = None;
+        let mut reelect_started_at: Option<i64> = None;
         let mut seen_owners = 0usize;
         let mut reelections = 0usize;
         let mut backoff = INITIAL_BACKOFF;
@@ -256,13 +269,22 @@ impl ReadCache {
                                 }
                             };
                             let result = live(&mut heartbeat);
-                            if let Ok((response, bytes)) = &result {
-                                self.write(&key, self.ttl, response, *bytes);
-                            }
-                            debug!(
-                                "read_cache: miss [endpoint:{endpoint} key:{key} stored:{}]",
-                                result.is_ok()
-                            );
+                            let stored = match &result {
+                                Ok((response, bytes)) => {
+                                    let stored = self.write(&key, self.ttl, response, *bytes);
+                                    if is_reelect && owns_lock(&lock_path, &lock) {
+                                        let _ = fs::remove_file(&err_path);
+                                    }
+                                    stored
+                                }
+                                Err(_) => {
+                                    if is_reelect && owns_lock(&lock_path, &lock) {
+                                        record_fetch_failure(&err_path, &lock);
+                                    }
+                                    false
+                                }
+                            };
+                            debug!("read_cache: miss [endpoint:{endpoint} key:{key} stored:{stored}]");
                             result
                         }
                     };
@@ -312,6 +334,9 @@ impl ReadCache {
                     OnLockReleased::Reelect { max_reelections, error } => {
                         if reelections < max_reelections && seen_owners <= max_reelections {
                             reelections += 1;
+                            prev_owner = last_seen_lock;
+                            last_seen_lock = None;
+                            reelect_started_at = Some(now_nanos());
                             waiting = false;
                             backoff = INITIAL_BACKOFF;
                             debug!(
@@ -319,11 +344,18 @@ impl ReadCache {
                             );
                             continue;
                         }
+                        if observed_fetch_failure(&err_path, last_seen_lock, prev_owner, reelect_started_at) {
+                            debug!(
+                                "read_cache: owner failed after retry [endpoint:{endpoint} key:{key} waited:{:?}]",
+                                started.elapsed()
+                            );
+                            return Err(error());
+                        }
                         debug!(
-                            "read_cache: owner failed after retry [endpoint:{endpoint} key:{key} waited:{:?}]",
+                            "read_cache: cache write failed, falling back [endpoint:{endpoint} key:{key} waited:{:?}]",
                             started.elapsed()
                         );
-                        return Err(error());
+                        return live(&mut || {});
                     }
                     OnLockReleased::Fallback => {
                         debug!(
@@ -335,6 +367,11 @@ impl ReadCache {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_path(&self, endpoint: &str, request: &Value) -> PathBuf {
+        self.dir.join(format!("{}.json", self.key(endpoint, request)))
     }
 
     /// Hashes the scope, the endpoint and the request without its random `data.id`.
@@ -384,7 +421,7 @@ impl ReadCache {
         fresh.then_some((entry.response, entry.bytes))
     }
 
-    fn write(&self, key: &str, ttl: Duration, response: &Value, bytes: usize) {
+    fn write(&self, key: &str, ttl: Duration, response: &Value, bytes: usize) -> bool {
         let entry = Entry {
             key: key.to_string(),
             created_at: now_nanos(),
@@ -403,7 +440,9 @@ impl ReadCache {
         if let Err(error) = result {
             let _ = fs::remove_file(&temp);
             debug!("read_cache: write failed [key:{key} error:{error}]");
+            return false;
         }
+        true
     }
 
     /// Removes cache files older than any TTL, within a small budget.
@@ -457,9 +496,9 @@ pub fn default_dir() -> PathBuf {
         .join("read-cache")
 }
 
-/// Matches the names the cache cleans up: `<key>.json`, `<key>.lock` and
-/// `<key>.tmp.<pid>.<nonce>`. Takeover guards are never removed, since an agent
-/// may hold one.
+/// Matches the names the cache cleans up: `<key>.json`, `<key>.lock`,
+/// `<key>.err` and `<key>.tmp.<pid>.<nonce>`. Takeover guards are never
+/// removed, since an agent may hold one.
 fn is_cache_file(name: &str) -> bool {
     let Some((key, suffix)) = name.split_once('.') else {
         return false;
@@ -470,7 +509,7 @@ fn is_cache_file(name: &str) -> bool {
             .and_then(|rest| rest.split_once('.'))
             .is_some_and(|(pid, nonce)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && hex(nonce))
     };
-    key.len() == 64 && hex(key) && (suffix == "json" || suffix == "lock" || temp(suffix))
+    key.len() == 64 && hex(key) && (suffix == "json" || suffix == "lock" || suffix == "err" || temp(suffix))
 }
 
 /// Takes the lock, or takes over a stale one. A waiter only takes over stale
@@ -630,12 +669,57 @@ fn refresh(path: &Path, lock: &Lock) -> std::io::Result<()> {
     Ok(())
 }
 
-fn release(path: &Path, lock: &Lock) {
-    let current = fs::read(path)
+fn owns_lock(path: &Path, lock: &Lock) -> bool {
+    fs::read(path)
         .ok()
-        .and_then(|text| serde_json::from_slice::<Lock>(&text).ok());
-    if current.as_ref().is_some_and(|c| c.same_owner(lock)) {
+        .and_then(|text| serde_json::from_slice::<Lock>(&text).ok())
+        .is_some_and(|current| current.same_owner(lock))
+}
+
+fn release(path: &Path, lock: &Lock) {
+    if owns_lock(path, lock) {
         let _ = fs::remove_file(path);
+    }
+}
+
+fn record_fetch_failure(err_path: &Path, lock: &Lock) {
+    let failed = FailedFetch {
+        pid: lock.pid,
+        nonce: lock.nonce,
+        failed_at: now_nanos(),
+    };
+    let temp = temp_path(err_path);
+    let result = serde_json::to_vec(&failed)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| write_new(&temp, &bytes).map_err(|e| e.to_string()))
+        .and_then(|_| fs::rename(&temp, err_path).map_err(|e| e.to_string()));
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp);
+        debug!(
+            "read_cache: failure marker write failed [path:{} error:{error}]",
+            err_path.display()
+        );
+    }
+}
+
+fn observed_fetch_failure(
+    err_path: &Path,
+    last_seen_lock: Option<LockToken>,
+    prev_owner: Option<LockToken>,
+    reelect_started_at: Option<i64>,
+) -> bool {
+    let Ok(bytes) = fs::read(err_path) else {
+        return false;
+    };
+    let Ok(failed) = serde_json::from_slice::<FailedFetch>(&bytes) else {
+        return false;
+    };
+    match last_seen_lock {
+        Some(token) => failed.pid == token.pid && failed.nonce == token.nonce,
+        None => {
+            let is_prev = prev_owner.is_some_and(|prev| failed.pid == prev.pid && failed.nonce == prev.nonce);
+            !is_prev && reelect_started_at.is_some_and(|t| failed.failed_at >= t)
+        }
     }
 }
 
@@ -885,7 +969,12 @@ mod tests {
     #[test]
     fn recognizes_its_own_files() {
         let key = "a".repeat(64);
-        for name in [format!("{key}.json"), format!("{key}.lock"), format!("{key}.tmp.42.1f")] {
+        for name in [
+            format!("{key}.json"),
+            format!("{key}.lock"),
+            format!("{key}.err"),
+            format!("{key}.tmp.42.1f"),
+        ] {
             assert!(is_cache_file(&name), "{name}");
         }
         for name in [
@@ -1401,6 +1490,83 @@ mod tests {
             "only initial owner and one elected retry may execute live"
         );
         assert!(cache(&dir).get("/p", &request("check")).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // A subsequent caller after the failed batch recovers cleanly under the
+        // lock and clears the failure marker.
+        let err_path = dir.join(format!("{}.err", cache(&dir).key("/p", &request("check"))));
+        assert!(err_path.exists());
+        let recovered = cache(&dir).get_or_fetch_with_progress("/p", &request("after"), |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, String>((json!({"n": 99}), 9))
+        });
+        assert_eq!(recovered, Ok((json!({"n": 99}), 9)));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(!err_path.exists(), "successful fetch clears the failure marker");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_waiters_fallback_when_cache_write_fails() {
+        let dir = temp_dir("progress-write-fail-fallback");
+        create_dir(&dir).unwrap();
+        // A directory in place of `<key>.json` makes cache writes fail on both
+        // Unix and Windows (even as root) while keeping lock files functional.
+        let blocked_entry = cache(&dir).entry_path("/p", &request("owner"));
+        fs::create_dir(&blocked_entry).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let owner_entered = Arc::new(Barrier::new(2));
+        let release_owner = Arc::new(Barrier::new(2));
+
+        let owner = {
+            let (dir, calls, owner_entered, release_owner) = (
+                dir.clone(),
+                Arc::clone(&calls),
+                Arc::clone(&owner_entered),
+                Arc::clone(&release_owner),
+            );
+            std::thread::spawn(move || {
+                cache(&dir).get_or_fetch_with_progress("/p", &request("owner"), |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    owner_entered.wait();
+                    release_owner.wait();
+                    Ok::<_, String>((json!({"n": 7}), 5))
+                })
+            })
+        };
+
+        owner_entered.wait();
+        let started = Instant::now();
+        let waiters: Vec<_> = (0..3)
+            .map(|i| {
+                let (dir, calls) = (dir.clone(), Arc::clone(&calls));
+                std::thread::spawn(move || {
+                    cache(&dir).get_or_fetch_with_progress("/p", &request(&format!("w{i}")), |_| {
+                        let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 1 {
+                            std::thread::sleep(Duration::from_millis(80));
+                        }
+                        Ok::<_, String>((json!({"n": 7}), 5))
+                    })
+                })
+            })
+            .collect();
+
+        std::thread::sleep(Duration::from_millis(60));
+        release_owner.wait();
+
+        assert_eq!(owner.join().unwrap(), Ok((json!({"n": 7}), 5)));
+        for waiter in waiters {
+            assert_eq!(
+                waiter.join().unwrap(),
+                Ok((json!({"n": 7}), 5)),
+                "waiters must fall back instead of inferring a backend failure when cache writes fail"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        let err_path = dir.join(format!("{}.err", cache(&dir).key("/p", &request("check"))));
+        assert!(!err_path.exists());
         assert!(started.elapsed() < Duration::from_secs(5));
         let _ = fs::remove_dir_all(&dir);
     }
