@@ -1367,7 +1367,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dd-test-git-ceiling-{:x}", new_id()));
         let pkg_a = dir.join("pkg-a");
         let pkg_b = dir.join("pkg-b");
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        // An invalid gitfile preserves the cache-key marker while stopping Git
+        // from walking past the fixture into an enclosing checkout.
+        std::fs::write(dir.join(".git"), "gitdir: missing\n").unwrap();
         std::fs::create_dir_all(&pkg_a).unwrap();
         std::fs::create_dir_all(&pkg_b).unwrap();
         std::fs::write(pkg_a.join("CODEOWNERS"), "* @team-a\n").unwrap();

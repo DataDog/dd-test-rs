@@ -564,8 +564,21 @@ pub fn locate_agent(built_by: Option<&str>) -> Option<PathBuf> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
+
+    /// Writes an executable script in a child process so the test process never
+    /// holds a writable file descriptor to the script inode while sibling test
+    /// threads fork and exec (which otherwise causes `ETXTBSY` on Linux).
+    fn write_executable_script(path: &Path, script: &str) {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "--"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
 
     #[test]
     fn a_late_bootstrap_cancels_the_session() {
@@ -573,8 +586,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let agent = dir.join("agent");
         let received = dir.join("stdin");
-        std::fs::write(&agent, format!("#!/bin/sh\ncat > '{}'\n", received.display())).unwrap();
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_script(&agent, &format!("#!/bin/sh\ncat > '{}'\n", received.display()));
 
         let mut client = AgentClient::spawn(&agent).unwrap();
         client.bootstrap_timeout = Duration::from_millis(100);
@@ -640,8 +652,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nif [ \"$1\" = \"daemon\" ]; then exit 1; fi\nread line\nprintf '%s\\n' '{bootstrap}'\nread line\nprintf '%s\\n' '{finished}'\n"
         );
-        std::fs::write(&agent, script).unwrap();
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_script(&agent, &script);
 
         let client = AgentClient::connect_or_spawn(&agent, Some(std::process::id())).unwrap();
         let hello = Hello {
@@ -654,7 +665,7 @@ mod tests {
             working_dir: ".".into(),
             parent_pid: Some(std::process::id()),
         };
-        assert!(client.bootstrap(&hello).is_ok());
+        client.bootstrap(&hello).expect("bootstrap should fall back to pipe");
         client.finish(Finish::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -733,8 +744,7 @@ mod tests {
         let finished = Message::Finished.encode();
         let script =
             format!("#!/bin/sh\nread line\nprintf '%s\\n' '{bootstrap}'\nread line\nprintf '%s\\n' '{finished}'\n");
-        std::fs::write(&agent, script).unwrap();
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_script(&agent, &script);
 
         let client = AgentClient::from_unix_stream(stream, Some(agent)).unwrap();
         let hello = Hello {
@@ -747,7 +757,7 @@ mod tests {
             working_dir: ".".into(),
             parent_pid: Some(std::process::id()),
         };
-        assert!(client.bootstrap(&hello).is_ok());
+        client.bootstrap(&hello).expect("bootstrap should fall back to pipe");
         client.finish(Finish::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
