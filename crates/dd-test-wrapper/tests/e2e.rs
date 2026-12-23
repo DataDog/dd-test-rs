@@ -2223,3 +2223,95 @@ fn reports_no_code_owners_without_a_codeowners_file() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn falls_back_to_probing_when_a_compiler_launcher_overrides_the_rustc_version() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let real_rustc = match std::env::var("DD_TEST_E2E_TOOLCHAIN") {
+        Ok(toolchain) => {
+            let out = Command::new("rustup")
+                .args(["which", "--toolchain", &toolchain, "rustc"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "rustup which rustc failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        }
+        Err(_) => std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string()),
+    };
+
+    let version_out = Command::new(&real_rustc).arg("-vV").output().unwrap();
+    assert!(version_out.status.success(), "rustc -vV failed");
+    let version = String::from_utf8_lossy(&version_out.stdout);
+    let minor: u32 = version
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .and_then(|release| release.trim().split('.').nth(1))
+        .and_then(|part| part.parse().ok())
+        .expect("rustc minor version");
+    // Pick a stable release string from a different libtest API bucket so the
+    // release-selected harness compile fails and exercises the probe fallback.
+    let override_release = if minor >= 100 { "1.99.1" } else { "1.100.0" };
+
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "dd-test-launcher-override-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let cache_dir = dir.0.join("cache");
+    let target_dir = dir.0.join("target");
+    let launcher = dir.0.join("rustc-launcher.sh");
+    let escaped_rustc = real_rustc.replace('\'', "'\\''");
+    std::fs::write(
+        &launcher,
+        format!("#!/bin/sh\nRUSTC_OVERRIDE_VERSION_STRING={override_release} exec '{escaped_rustc}' \"$@\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (mut command, read_cache, recorded) = fixture_command(
+        Recorded::default(),
+        &["test", "--lib", "--", "--exact", "tests::returns_ok"],
+        &[],
+    );
+    command
+        .env("RUSTC", &launcher)
+        .env("DD_TEST_HARNESS_CACHE_DIR", &cache_dir)
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env_remove("RUSTC_OVERRIDE_VERSION_STRING");
+
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "cargo test failed:\n{stderr}");
+    assert!(
+        !stderr.contains("Datadog test harness unavailable"),
+        "wrapper fell back to uninstrumented tests:\n{stderr}"
+    );
+
+    let run = Run {
+        output,
+        recorded,
+        read_cache,
+    };
+    wait_until(&run, "instrumented returns_ok test", |recorded| {
+        tests_named(&recorded.events, "basic::tests", "returns_ok")
+            .iter()
+            .any(|event| meta(event, "test.status") == "pass")
+    });
+}

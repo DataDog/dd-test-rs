@@ -410,15 +410,27 @@ fn build(request: &Request, staging: &Path, key: &str, release: &str) -> Result<
     let harness_src = write_sources(&staging.join("src/harness"), HARNESS_SOURCES)?;
     let metadata = format!("dd-test-{key}");
 
-    let api = resolve_libtest_api(release, release_version_is_overridden(), || {
+    let (api, probed) = resolve_libtest_api(release, release_version_is_overridden(), || {
         probe_libtest_api(request, staging)
     })?;
 
     compile(&mut core_command(request, staging, &core_src, &metadata), "core")?;
 
-    compile(
-        &mut harness_command(request, staging, &harness_src, &metadata, release, api),
-        "harness",
+    let mut attempt = 0;
+    compile_harness_with_fallback(
+        api,
+        probed,
+        || probe_libtest_api(request, staging),
+        |api| {
+            if attempt > 0 {
+                let _ = std::fs::remove_file(staging.join(format!("lib{HARNESS_CRATE}.rlib")));
+            }
+            attempt += 1;
+            compile(
+                &mut harness_command(request, staging, &harness_src, &metadata, release, api),
+                "harness",
+            )
+        },
     )?;
     let _ = std::fs::remove_dir_all(staging.join("src"));
     let _ = std::fs::remove_dir_all(staging.join("probe"));
@@ -440,13 +452,30 @@ fn resolve_libtest_api(
     release: &str,
     overridden: bool,
     probe: impl FnOnce() -> Result<LibtestApi, String>,
-) -> Result<LibtestApi, String> {
+) -> Result<(LibtestApi, bool), String> {
     if overridden {
-        return probe();
+        return probe().map(|api| (api, true));
     }
     match libtest_api_for_release(release) {
-        Some(api) => Ok(api),
-        None => probe(),
+        Some(api) => Ok((api, false)),
+        None => probe().map(|api| (api, true)),
+    }
+}
+
+fn compile_harness_with_fallback(
+    api: LibtestApi,
+    probed: bool,
+    probe: impl FnOnce() -> Result<LibtestApi, String>,
+    mut compile_harness: impl FnMut(LibtestApi) -> Result<(), String>,
+) -> Result<(), String> {
+    let error = match compile_harness(api) {
+        Ok(()) => return Ok(()),
+        Err(error) if probed => return Err(error),
+        Err(error) => error,
+    };
+    match probe() {
+        Ok(probed_api) if probed_api != api => compile_harness(probed_api),
+        _ => Err(error),
     }
 }
 
@@ -1363,43 +1392,133 @@ mod tests {
     #[test]
     fn resolve_libtest_api_skips_probe_on_known_stable_and_falls_back_otherwise() {
         let mut probed = false;
-        let api = resolve_libtest_api("1.98.1", false, || {
+        let (api, did_probe) = resolve_libtest_api("1.98.1", false, || {
             probed = true;
             Ok(LibtestApi::Static)
         })
         .unwrap();
-        assert_eq!(api, LibtestApi::ExitCallback);
+        assert_eq!((api, did_probe), (LibtestApi::ExitCallback, false));
         assert!(!probed, "known stable release must not spawn rustc probes");
 
         let mut probed = false;
-        let api = resolve_libtest_api("1.100.1", false, || {
+        let (api, did_probe) = resolve_libtest_api("1.100.1", false, || {
             probed = true;
             Ok(LibtestApi::Static)
         })
         .unwrap();
-        assert_eq!(api, LibtestApi::EnvArgs);
+        assert_eq!((api, did_probe), (LibtestApi::EnvArgs, false));
         assert!(!probed);
 
         let mut probed = false;
-        let api = resolve_libtest_api("1.99.0", true, || {
+        let (api, did_probe) = resolve_libtest_api("1.99.0", true, || {
             probed = true;
             Ok(LibtestApi::EnvArgs)
         })
         .unwrap();
-        assert_eq!(api, LibtestApi::EnvArgs);
+        assert_eq!((api, did_probe), (LibtestApi::EnvArgs, true));
         assert!(probed, "overridden release string must fall back to probing");
 
         let mut probed = false;
-        let api = resolve_libtest_api("1.101.0-nightly", false, || {
+        let (api, did_probe) = resolve_libtest_api("1.101.0-nightly", false, || {
             probed = true;
             Ok(LibtestApi::EnvArgs)
         })
         .unwrap();
-        assert_eq!(api, LibtestApi::EnvArgs);
+        assert_eq!((api, did_probe), (LibtestApi::EnvArgs, true));
         assert!(probed, "nightly release must fall back to probing");
 
         let err = resolve_libtest_api("1.101.0-beta.1", false, || Err("probe failed".to_string())).unwrap_err();
         assert_eq!(err, "probe failed");
+    }
+
+    #[test]
+    fn compile_harness_retries_with_probed_api_when_release_selected_build_fails() {
+        // Fast-path success does not probe.
+        let mut probed = false;
+        let mut attempts = Vec::new();
+        compile_harness_with_fallback(
+            LibtestApi::ExitCallback,
+            false,
+            || {
+                probed = true;
+                Ok(LibtestApi::EnvArgs)
+            },
+            |api| {
+                attempts.push(api);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!probed);
+        assert_eq!(attempts, vec![LibtestApi::ExitCallback]);
+
+        // Release-selected build failure probes and retries once when the probed API differs.
+        let mut probed = false;
+        let mut attempts = Vec::new();
+        compile_harness_with_fallback(
+            LibtestApi::ExitCallback,
+            false,
+            || {
+                probed = true;
+                Ok(LibtestApi::EnvArgs)
+            },
+            |api| {
+                attempts.push(api);
+                if api == LibtestApi::EnvArgs {
+                    Ok(())
+                } else {
+                    Err("wrong libtest api".to_string())
+                }
+            },
+        )
+        .unwrap();
+        assert!(probed);
+        assert_eq!(attempts, vec![LibtestApi::ExitCallback, LibtestApi::EnvArgs]);
+
+        // If the probed API matches the failed release-selected API, do not retry and keep the original error.
+        let mut attempts = Vec::new();
+        let err = compile_harness_with_fallback(
+            LibtestApi::ExitCallback,
+            false,
+            || Ok(LibtestApi::ExitCallback),
+            |api| {
+                attempts.push(api);
+                Err("compile failed".to_string())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "compile failed");
+        assert_eq!(attempts, vec![LibtestApi::ExitCallback]);
+
+        // If probing itself fails, preserve the original compile error.
+        let err = compile_harness_with_fallback(
+            LibtestApi::ExitCallback,
+            false,
+            || Err("probe failed".to_string()),
+            |_| Err("compile failed".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(err, "compile failed");
+
+        // Already-probed build failure does not probe or retry.
+        let mut probed = false;
+        let mut attempts = Vec::new();
+        let err = compile_harness_with_fallback(
+            LibtestApi::EnvArgs,
+            true,
+            || {
+                probed = true;
+                Ok(LibtestApi::Static)
+            },
+            |api| {
+                attempts.push(api);
+                Err("probed compile failed".to_string())
+            },
+        )
+        .unwrap_err();
+        assert!(!probed);
+        assert_eq!(err, "probed compile failed");
+        assert_eq!(attempts, vec![LibtestApi::EnvArgs]);
     }
 
     #[test]
