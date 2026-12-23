@@ -131,7 +131,7 @@ impl SharedState {
     }
 
     fn repo_key(&self, env: &dyn ci::Env, working_dir: &Path) -> RepoKey {
-        if env.is_set("GIT_CEILING_DIRECTORIES") {
+        if env.is_set("GIT_CEILING_DIRECTORIES") || env.is_set("GIT_WORK_TREE") {
             return (None, working_dir.to_path_buf());
         }
         let checkout_root = find_git_root(working_dir);
@@ -620,9 +620,11 @@ impl AgentSession {
     /// after the test binary was told its results are delivered, so a slow
     /// telemetry endpoint or upload does not hold it up.
     pub fn close(&self) {
-        if self.owns_telemetry {
-            if let Some(t) = &self.telemetry {
+        if let Some(t) = &self.telemetry {
+            if self.owns_telemetry {
                 t.stop();
+            } else {
+                t.flush();
             }
         }
         if let Some(finalizer) = self.finalizer.take() {
@@ -1393,6 +1395,57 @@ mod tests {
 
         let cached_a = shared.repo_for_with_env(&ceiling_env, &pkg_a, None);
         let cached_b = shared.repo_for_with_env(&ceiling_env, &pkg_b, None);
+
+        assert_eq!(cached_a.repo_root, pkg_a);
+        assert_eq!(cached_b.repo_root, pkg_b);
+        assert_eq!(
+            cached_a.codeowners.as_deref().map(|c| c.owners("src/lib.rs")),
+            Some(vec!["@team-a"])
+        );
+        assert_eq!(
+            cached_b.codeowners.as_deref().map(|c| c.owners("src/lib.rs")),
+            Some(vec!["@team-b"])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_state_keys_by_working_dir_when_git_work_tree_is_set() {
+        struct MapEnv(BTreeMap<String, String>);
+        impl ci::Env for MapEnv {
+            fn get(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn vars(&self) -> Vec<(String, String)> {
+                self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dd-test-git-work-tree-{:x}", new_id()));
+        let pkg_a = dir.join("pkg-a");
+        let pkg_b = dir.join("pkg-b");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".git"), "gitdir: missing\n").unwrap();
+        std::fs::create_dir_all(&pkg_a).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        std::fs::write(pkg_a.join("CODEOWNERS"), "* @team-a\n").unwrap();
+        std::fs::write(pkg_b.join("CODEOWNERS"), "* @team-b\n").unwrap();
+
+        let pkg_a = canonical(&pkg_a);
+        let pkg_b = canonical(&pkg_b);
+        let empty_env = MapEnv(BTreeMap::new());
+        let work_tree_env = MapEnv(BTreeMap::from([("GIT_WORK_TREE".to_string(), ".".to_string())]));
+
+        let config = Config::from_lookup(|_| None);
+        let shared = SharedState::new_with_env(config, Some(std::process::id()), &work_tree_env);
+
+        assert_eq!(shared.repo_key(&empty_env, &pkg_a), shared.repo_key(&empty_env, &pkg_b));
+        assert_eq!(shared.repo_key(&work_tree_env, &pkg_a), (None, pkg_a.clone()));
+        assert_eq!(shared.repo_key(&work_tree_env, &pkg_b), (None, pkg_b.clone()));
+
+        let cached_a = shared.repo_for_with_env(&work_tree_env, &pkg_a, None);
+        let cached_b = shared.repo_for_with_env(&work_tree_env, &pkg_b, None);
 
         assert_eq!(cached_a.repo_root, pkg_a);
         assert_eq!(cached_b.repo_root, pkg_b);

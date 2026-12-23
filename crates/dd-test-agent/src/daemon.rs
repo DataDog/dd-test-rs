@@ -40,8 +40,8 @@ pub fn run(socket_path: &Path, parent_pid: u32) -> i32 {
 
 pub(crate) fn serve_socket(socket_path: &Path, parent_pid: u32, config: Config, idle_timeout: Duration) -> i32 {
     if let Some(parent) = socket_path.parent() {
-        if let Err(error) = DirBuilder::new().recursive(true).mode(0o700).create(parent) {
-            warn!("could not create daemon socket directory: {error}");
+        if let Err(error) = ensure_private_socket_dir(parent) {
+            warn!("{error}");
             return 1;
         }
     }
@@ -211,10 +211,42 @@ fn serve_connection(stream: UnixStream, shared: Arc<SharedState>) {
     });
 }
 
+fn ensure_private_socket_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|error| format!("could not create daemon socket directory: {error}"))?;
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|error| format!("could not inspect daemon socket directory: {error}"))?;
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(format!(
+            "refusing to use non-private daemon socket directory {}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 fn lock_file_path(socket_path: &Path) -> PathBuf {
     let mut os = socket_path.as_os_str().to_os_string();
     os.push(".lock");
     PathBuf::from(os)
+}
+
+fn lock_matches_path(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(locked) = file.metadata() else {
+        return false;
+    };
+    let Ok(current) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    locked.dev() == current.dev() && locked.ino() == current.ino()
 }
 
 fn try_acquire_lock(path: &Path) -> Option<File> {
@@ -227,11 +259,10 @@ fn try_acquire_lock(path: &Path) -> Option<File> {
         .open(path)
         .ok()?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        Some(file)
-    } else {
-        None
+    if rc != 0 {
+        return None;
     }
+    lock_matches_path(&file, path).then_some(file)
 }
 
 /// Tracks whether the parent process that owns this invocation is still alive,
@@ -429,11 +460,15 @@ mod tests {
         assert_eq!(done, Message::Finished);
     }
 
+    fn create_private_dir(path: &Path) {
+        DirBuilder::new().recursive(true).mode(0o700).create(path).unwrap();
+    }
+
     #[test]
     fn serves_concurrent_and_sequential_connections_then_exits_on_idle() {
         let (url, _settings, uploads) = fake_intake();
         let dir = std::env::temp_dir().join(format!("ddt-test-{:x}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        create_private_dir(&dir);
         let socket = dir.join("d.sock");
 
         let socket_for_daemon = socket.clone();
@@ -475,7 +510,7 @@ mod tests {
     fn incomplete_session_uploads_when_client_disconnects_abruptly() {
         let (url, _settings, uploads) = fake_intake();
         let dir = std::env::temp_dir().join(format!("ddt-disc-{:x}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        create_private_dir(&dir);
         let socket = dir.join("d.sock");
 
         let socket_for_daemon = socket.clone();
@@ -524,7 +559,7 @@ mod tests {
     fn cleans_up_stale_socket_left_by_crashed_daemon() {
         let (url, _settings, uploads) = fake_intake();
         let dir = std::env::temp_dir().join(format!("ddt-stale-{:x}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        create_private_dir(&dir);
         let socket = dir.join("d.sock");
         // Leave a stale file at the socket path with no lock holder.
         std::fs::write(&socket, b"stale").unwrap();
@@ -563,7 +598,7 @@ mod tests {
         });
 
         let dir = std::env::temp_dir().join(format!("ddt-warn-{:x}", new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        create_private_dir(&dir);
         let socket = dir.join("d.sock");
         let socket_for_daemon = socket.clone();
         let config = test_config(&url);
@@ -641,6 +676,59 @@ mod tests {
         );
 
         assert_eq!(handle.join().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_socket_rejects_non_private_directory() {
+        let dir = std::env::temp_dir().join(format!("ddt-nonpriv-{:x}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = dir.join("d.sock");
+
+        let rc = serve_socket(
+            &socket,
+            std::process::id(),
+            test_config("http://127.0.0.1:9"),
+            Duration::from_millis(50),
+        );
+        assert_eq!(rc, 1);
+        assert!(!socket.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_verification_rejects_unlinked_or_replaced_lock_file() {
+        let dir = std::env::temp_dir().join(format!("ddt-lock-{:x}", new_id()));
+        create_private_dir(&dir);
+        let lock_path = dir.join("d.sock.lock");
+
+        let old_lock = try_acquire_lock(&lock_path).expect("initial lock should succeed");
+        assert!(lock_matches_path(&old_lock, &lock_path));
+        assert!(
+            try_acquire_lock(&lock_path).is_none(),
+            "second lock on same file should fail while held"
+        );
+
+        std::fs::remove_file(&lock_path).unwrap();
+        assert!(
+            !lock_matches_path(&old_lock, &lock_path),
+            "unlinked lock file must no longer match path"
+        );
+
+        let replacement = try_acquire_lock(&lock_path).expect("lock on replacement file should succeed");
+        assert!(
+            !lock_matches_path(&old_lock, &lock_path),
+            "old lock file inode must not match replacement lock file"
+        );
+        assert!(lock_matches_path(&replacement, &lock_path));
+        assert!(
+            try_acquire_lock(&lock_path).is_none(),
+            "contending lock on replacement file should fail while held"
+        );
+
+        drop(replacement);
+        drop(old_lock);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

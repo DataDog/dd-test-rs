@@ -471,21 +471,28 @@ fn daemon_env_hash_from(
 }
 
 #[cfg(unix)]
-fn daemon_socket_path(program: &Path, parent_pid: u32) -> Option<PathBuf> {
+fn ensure_private_daemon_dir(dir: &Path, uid: u32) -> bool {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
-    let uid = current_euid();
-    let dir = std::env::temp_dir().join(format!("ddt-{uid}"));
     if std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&dir)
+        .create(dir)
         .is_err()
     {
-        return None;
+        return false;
     }
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    if !meta.is_dir() || meta.uid() != uid {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0
+}
+
+#[cfg(unix)]
+fn daemon_socket_path(program: &Path, parent_pid: u32) -> Option<PathBuf> {
+    let uid = current_euid();
+    let dir = std::env::temp_dir().join(format!("ddt-{uid}"));
+    if !ensure_private_daemon_dir(&dir, uid) {
         return None;
     }
     let hash = daemon_env_hash(program, parent_pid);
@@ -795,5 +802,37 @@ mod tests {
         let start = Instant::now();
         warn_flush.wait(WARN_FLUSH_TIMEOUT);
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn ensure_private_daemon_dir_rejects_non_private_permissions_and_symlinks() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let base = std::env::temp_dir().join(format!("dd-test-priv-dir-{:x}", crate::ids::new_id()));
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        let uid = current_euid();
+
+        let private_dir = base.join("private");
+        assert!(ensure_private_daemon_dir(&private_dir, uid));
+
+        let shared_dir = base.join("shared");
+        std::fs::create_dir(&shared_dir).unwrap();
+        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!ensure_private_daemon_dir(&shared_dir, uid));
+
+        let group_writable = base.join("group-writable");
+        std::fs::create_dir(&group_writable).unwrap();
+        std::fs::set_permissions(&group_writable, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(!ensure_private_daemon_dir(&group_writable, uid));
+
+        let link_path = base.join("link");
+        std::os::unix::fs::symlink(&private_dir, &link_path).unwrap();
+        assert!(!ensure_private_daemon_dir(&link_path, uid));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
