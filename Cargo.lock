@@ -30,6 +30,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -241,9 +250,9 @@ dependencies = [
  "hyper-util",
  "libc",
  "libdd-capabilities-impl",
- "libdd-common 7.0.0",
  "libdd-http-client",
  "libdd-telemetry",
+ "libdd-types",
  "ring",
  "rmp-serde",
  "rustls",
@@ -880,9 +889,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libdd-capabilities"
-version = "4.0.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f9cb2c9db9807ae5c3f2eca9ba14561f51c3a85d31837bd60a7baaeba7f5420"
+checksum = "ebd351a5b324c0dc9eaca9a78a6c86660e01154fc1bfbd3f8995365342a13861"
 dependencies = [
  "anyhow",
  "bytes",
@@ -894,16 +903,18 @@ dependencies = [
 
 [[package]]
 name = "libdd-capabilities-impl"
-version = "6.0.0"
+version = "9.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64bd2696705ee3451cc56464926287620165a596356224ceba2cb085b82e5f20"
+checksum = "ee03f19d1f9d6703c7d11e8cfccb62979a16b7056ceacdd3700a22535eb8eafe"
 dependencies = [
  "anyhow",
  "bytes",
  "http",
  "http-body-util",
  "libdd-capabilities",
- "libdd-common 7.0.0",
+ "libdd-networking",
+ "libdd-process-utils",
+ "libdd-types",
  "tokio",
 ]
 
@@ -944,45 +955,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "libdd-common"
-version = "7.0.0"
+name = "libdd-ddsketch"
+version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07f750b5392281ae57764e1ad924d868d880f3b6c4f9529373adfb4823becff0"
+checksum = "96945c980cc9729a26c3354b46af7f7547f2868a2d5cef173086c8ec9d14c8d8"
 dependencies = [
- "anyhow",
- "bytes",
- "cc",
- "const_format",
- "futures",
- "futures-util",
- "hex",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "libc",
- "nix",
- "pin-project",
- "regex",
- "rustls",
- "rustls-platform-verifier 0.6.2",
- "serde",
- "static_assertions",
- "thiserror 2.0.21",
- "tokio",
- "tower-service",
- "windows-sys 0.52.0",
+ "prost",
 ]
 
 [[package]]
-name = "libdd-ddsketch"
-version = "1.1.2"
+name = "libdd-env"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b625dfe5a456a5dd83fe2fc6ad14fd6b97c930c44041f4f899453707dbfb22c"
+checksum = "fd9f6058603951e6a4bf8627b3786a0d4096daac0c7b96fa6cd924ef99f0f288"
+
+[[package]]
+name = "libdd-host-identity"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f67eda1e906ba7811651cd1607b73b7908dad5c3e66b97cd2ce69bf114492e3"
 dependencies = [
- "prost",
+ "http",
+ "libc",
+ "libdd-env",
+ "libdd-regex",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -993,35 +990,84 @@ checksum = "9326a88440ba7f56d0d15aec2e1fc1df1bf5dcaf1088c16fbb4c433e17998caf"
 dependencies = [
  "bytes",
  "fastrand",
- "libdd-common 6.0.0",
+ "libdd-common",
  "reqwest",
  "thiserror 2.0.21",
  "tokio",
 ]
 
 [[package]]
-name = "libdd-shared-runtime"
-version = "5.0.0"
+name = "libdd-networking"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "748e2a65ee90cf24bc6c4476fb83a67baa58ab439da70667ad43f48551201c3c"
+checksum = "2c9f1d42dcf16007e1bc28adf02e30660cfe12f648c81c03463a428aa796ff4a"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "libdd-process-utils",
+ "libdd-types",
+ "libdd-weak-waker",
+ "pin-project",
+ "rustls",
+ "rustls-platform-verifier 0.6.2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower-service",
+]
+
+[[package]]
+name = "libdd-process-utils"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "582c6d218c945d59cbefe64c9e520469936e43b6786066eabc62f122f5093e82"
+dependencies = [
+ "libc",
+ "nix",
+ "thiserror 2.0.21",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "libdd-regex"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb74be0acea39d469b6d10400b77e730b61ba9789b857ab4802fa5aaecd9b63c"
+dependencies = [
+ "regex",
+]
+
+[[package]]
+name = "libdd-shared-runtime"
+version = "9.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03ac2fed2045177e33a1ef0d099ce12023e8cc66b200f5d29591db8e0994b134"
 dependencies = [
  "async-trait",
  "futures",
  "futures-util",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common 7.0.0",
+ "libdd-regex",
+ "libdd-types",
+ "libdd-weak-waker",
  "tokio",
- "tokio-util",
  "tracing",
  "wasm-bindgen-futures",
 ]
 
 [[package]]
 name = "libdd-telemetry"
-version = "9.0.0"
+version = "13.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20804e3e4eb2a3344dc7276997ccbc92863ac3571a8367b95b1bcdaa7748d284"
+checksum = "603f2350d2f5ef5dedd1de79c4f54a82a9af9e21da215e19af8fe489366e7cb8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1032,20 +1078,48 @@ dependencies = [
  "http",
  "libc",
  "libdd-capabilities",
- "libdd-common 7.0.0",
  "libdd-ddsketch",
+ "libdd-host-identity",
+ "libdd-networking",
  "libdd-shared-runtime",
+ "libdd-types",
  "serde",
+ "serde-json-core",
  "serde_json",
  "strum",
  "strum_macros",
  "sys-info",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
  "uuid",
  "web-time",
  "winver",
+]
+
+[[package]]
+name = "libdd-types"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57cecf3b23be027f454ccfa7fd5d7f3f6056e97f5aeda5e301b15c8365ed6a54"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "const_format",
+ "hex",
+ "http",
+ "serde",
+ "static_assertions",
+]
+
+[[package]]
+name = "libdd-weak-waker"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e32a5cc1b17d47daa7943bb9d9299a8394e84a828dd368a6b6470b2c3ce70a38"
+dependencies = [
+ "futures-util",
 ]
 
 [[package]]
@@ -1548,6 +1622,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ryu"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1608,6 +1688,16 @@ checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
+]
+
+[[package]]
+name = "serde-json-core"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b81787e655bd59cecadc91f7b6b8651330b2be6c33246039a65e5cd6f4e0828"
+dependencies = [
+ "ryu",
+ "serde",
 ]
 
 [[package]]

@@ -103,10 +103,16 @@ pub struct AttemptExecution {
 
 impl AttemptExecution {
     pub fn in_process(should_panic: &ShouldPanic, run: impl FnOnce() -> RawResult) -> AttemptExecution {
+        let capture_details = matches!(should_panic, ShouldPanic::No);
+        let capture = panics::capture(capture_details);
         let start = now_nanos();
         let clock = Instant::now();
         let raw = run();
         let duration = clock.elapsed();
+        drop(capture);
+        if !capture_details && raw.is_err() {
+            panics::clear();
+        }
         AttemptExecution {
             start,
             duration,
@@ -308,7 +314,10 @@ impl Session {
         loop {
             panics::clear();
             executions += 1;
-            let executed = attempt(executions);
+            let executed = {
+                let _capture = panics::capture(matches!(test.should_panic, ShouldPanic::No));
+                attempt(executions)
+            };
             let failure = classify(&test.should_panic, &executed.outcome);
             let passed = failure.is_none();
             any_pass |= passed;
@@ -951,6 +960,71 @@ mod tests {
         let error = panic_error(&mut |_| ran(std::panic::catch_unwind(|| std::panic::panic_any(7u8)).map(Ok)));
         assert_eq!(error.message, "Box<dyn Any>");
         assert!(error.stack.is_some());
+    }
+
+    #[test]
+    fn should_panic_tests_do_not_capture_panic_backtraces() {
+        panics::install_hook();
+        let executed = AttemptExecution::in_process(&ShouldPanic::Yes, || {
+            std::panic::catch_unwind(|| panic!("expected")).map(Ok)
+        });
+        assert_eq!(
+            executed.outcome,
+            BodyOutcome::Panicked(PanicOutcome {
+                message: "expected".to_string(),
+                location: None,
+                backtrace: None,
+                opaque: false,
+            })
+        );
+        assert!(panics::take().is_none());
+    }
+
+    #[test]
+    fn should_panic_in_process_attempt_clears_stale_panic_details() {
+        panics::install_hook();
+        let first = AttemptExecution::in_process(&ShouldPanic::No, || {
+            let _ = std::panic::catch_unwind(|| panic!("same message"));
+            Ok(Ok(()))
+        });
+        assert_eq!(first.outcome, BodyOutcome::Ok);
+
+        let second = AttemptExecution::in_process(&ShouldPanic::Yes, || {
+            std::panic::catch_unwind(|| panic!("same message")).map(Ok)
+        });
+        assert_eq!(
+            second.outcome,
+            BodyOutcome::Panicked(PanicOutcome {
+                message: "same message".to_string(),
+                location: None,
+                backtrace: None,
+                opaque: false,
+            })
+        );
+        assert!(panics::take().is_none());
+    }
+
+    #[test]
+    fn body_outcome_from_raw_does_not_reuse_stale_details_when_capture_is_off() {
+        panics::install_hook();
+        let first = AttemptExecution::in_process(&ShouldPanic::No, || {
+            let _ = std::panic::catch_unwind(|| panic!("same message"));
+            Ok(Ok(()))
+        });
+        assert_eq!(first.outcome, BodyOutcome::Ok);
+
+        let raw = std::panic::catch_unwind(|| panic!("same message")).map(Ok);
+        let outcome = BodyOutcome::from_raw(raw, &ShouldPanic::No);
+        assert_eq!(
+            outcome,
+            BodyOutcome::Panicked(PanicOutcome {
+                message: "same message".to_string(),
+                location: None,
+                backtrace: None,
+                opaque: false,
+            })
+        );
+        assert!(panics::take().is_none());
     }
 
     #[test]
