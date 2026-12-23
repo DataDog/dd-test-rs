@@ -97,15 +97,8 @@ type Metrics = (&'static str, &'static str, &'static str);
 struct ReadResponse {
     value: Value,
     bytes: usize,
-    /// Present when served by a live HTTP call (all attempts and retry backoffs,
-    /// excluding JSON decoding); `None` when served from [`ReadCache`].
-    request_duration: Option<Duration>,
-}
-
-impl ReadResponse {
-    fn is_live(&self) -> bool {
-        self.request_duration.is_some()
-    }
+    /// `true` when served by a live HTTP call, `false` when served from [`ReadCache`].
+    live: bool,
 }
 
 fn read(
@@ -116,12 +109,12 @@ fn read(
     body: &Value,
     (requests, request_ms, errors): Metrics,
 ) -> Result<ReadResponse, String> {
-    let mut request_duration = None;
+    let mut live_call = false;
     let mut live = || {
         telemetry::request(telemetry, requests, request_ms, errors, || {
-            let (value, bytes, duration) = transport.post_json_timed(path, body)?;
-            request_duration = Some(duration);
-            Ok((value, bytes))
+            let result = transport.post_json(path, body)?;
+            live_call = true;
+            Ok(result)
         })
         .map_err(|e| e.message)
     };
@@ -132,7 +125,7 @@ fn read(
     Ok(ReadResponse {
         value,
         bytes,
-        request_duration,
+        live: live_call,
     })
 }
 
@@ -170,7 +163,7 @@ pub fn fetch_settings(
         ),
     )?;
     let settings = parse_settings(&response.value)?;
-    if response.is_live() {
+    if response.live {
         if let Some(t) = telemetry {
             let mut tags = Vec::new();
             if settings.code_coverage {
@@ -265,91 +258,133 @@ pub fn fetch_known_tests(
     ctx: &RequestContext,
     telemetry: Option<&Telemetry>,
 ) -> Result<HashSet<TestKey>, String> {
+    let Some(cache) = cache else {
+        return fetch_known_tests_live(transport, ctx, telemetry).map(|(known, _)| known);
+    };
+    // Cache the merged pagination result under one entry so concurrent test
+    // binaries coordinate on a single lock and only the owner emits the
+    // pagination summary with the full request duration across all pages.
+    let cache_key = known_tests_request(ctx, None);
+    let mut live_known = None;
+    let (cached, _) = cache.get_or_fetch("/api/v2/ci/libraries/tests", &cache_key, || {
+        let (known, total_bytes) = fetch_known_tests_live(transport, ctx, telemetry)?;
+        let encoded = encode_known_tests(&known);
+        live_known = Some(known);
+        Ok::<_, String>((encoded, total_bytes))
+    })?;
+    if let Some(known) = live_known {
+        return Ok(known);
+    }
+    let mut known = HashSet::new();
+    collect_known_tests(cached.get("tests"), &mut known);
+    Ok(known)
+}
+
+fn known_tests_request(ctx: &RequestContext, page_info: Option<Value>) -> Value {
+    let mut attributes = json!({
+        "service": ctx.service,
+        "env": ctx.env,
+        "repository_url": ctx.repository_url,
+        "sha": ctx.sha,
+        "configurations": ctx.configurations(),
+    });
+    if let Some(page_info) = page_info {
+        attributes["page_info"] = page_info;
+    }
+    json!({
+        "data": {
+            "id": request_id(),
+            "type": "ci_app_libraries_tests_request",
+            "attributes": attributes,
+        }
+    })
+}
+
+fn fetch_known_tests_live(
+    transport: &Transport,
+    ctx: &RequestContext,
+    telemetry: Option<&Telemetry>,
+) -> Result<(HashSet<TestKey>, usize), String> {
     let fetch_started = Instant::now();
     let mut known = HashSet::new();
     let mut page_state: Option<String> = None;
     let mut pages_fetched = 0usize;
+    let mut total_bytes = 0usize;
     let mut total_request_duration = Duration::ZERO;
-    let mut any_live = false;
     for _ in 0..MAX_KNOWN_TESTS_PAGES {
         let page_info = match &page_state {
             Some(state) => json!({ "page_state": state }),
             None => json!({}),
         };
-        let body = json!({
-            "data": {
-                "id": request_id(),
-                "type": "ci_app_libraries_tests_request",
-                "attributes": {
-                    "service": ctx.service,
-                    "env": ctx.env,
-                    "repository_url": ctx.repository_url,
-                    "sha": ctx.sha,
-                    "configurations": ctx.configurations(),
-                    "page_info": page_info,
-                }
-            }
-        });
-        let response = read(
-            transport,
-            cache,
+        let body = known_tests_request(ctx, Some(page_info));
+        let (value, bytes, duration): (Value, usize, Duration) = telemetry::request(
             telemetry,
-            "/api/v2/ci/libraries/tests",
-            &body,
-            (
-                "known_tests.request",
-                "known_tests.request_ms",
-                "known_tests.request_errors",
-            ),
-        )?;
+            "known_tests.request",
+            "known_tests.request_ms",
+            "known_tests.request_errors",
+            || transport.post_json_timed("/api/v2/ci/libraries/tests", &body),
+        )
+        .map_err(|e| e.message)?;
         pages_fetched += 1;
-        if let Some(duration) = response.request_duration {
-            any_live = true;
-            total_request_duration += duration;
-            if let Some(t) = telemetry {
-                t.distribution("known_tests.response_bytes", response.bytes as f64, &[]);
-            }
+        total_bytes += bytes;
+        total_request_duration += duration;
+        if let Some(t) = telemetry {
+            t.distribution("known_tests.response_bytes", bytes as f64, &[]);
         }
-        let attrs = response
-            .value
+        let attrs = value
             .pointer("/data/attributes")
             .ok_or("known tests response has no data.attributes")?;
-        if let Some(modules) = attrs.get("tests").and_then(Value::as_object) {
-            for (module, suites) in modules {
-                for (suite, names) in suites.as_object().into_iter().flatten() {
-                    for name in names.as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        known.insert(TestKey::new(module, suite, name));
-                    }
-                }
-            }
-        }
+        collect_known_tests(attrs.get("tests"), &mut known);
         let has_next = attrs
             .pointer("/page_info/has_next")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let cursor = attrs.pointer("/page_info/cursor").and_then(Value::as_str).unwrap_or("");
         if !has_next || cursor.is_empty() {
-            if any_live {
-                if let Some(t) = telemetry {
-                    t.distribution("known_tests.response_tests", known.len() as f64, &[]);
-                    t.distribution("known_tests.pages_fetched", pages_fetched as f64, &[]);
-                    t.distribution(
-                        "known_tests.total_request_ms",
-                        total_request_duration.as_secs_f64() * 1000.0,
-                        &[],
-                    );
-                    t.distribution(
-                        "known_tests.total_fetch_ms",
-                        fetch_started.elapsed().as_secs_f64() * 1000.0,
-                        &[],
-                    );
-                }
+            if let Some(t) = telemetry {
+                t.distribution("known_tests.response_tests", known.len() as f64, &[]);
+                t.distribution("known_tests.pages_fetched", pages_fetched as f64, &[]);
+                t.distribution(
+                    "known_tests.total_request_ms",
+                    total_request_duration.as_secs_f64() * 1000.0,
+                    &[],
+                );
+                t.distribution(
+                    "known_tests.total_fetch_ms",
+                    fetch_started.elapsed().as_secs_f64() * 1000.0,
+                    &[],
+                );
             }
-            return Ok(known);
+            return Ok((known, total_bytes));
         }
         page_state = Some(cursor.to_string());
     }
     Err("known tests pagination did not finish".into())
+}
+
+fn collect_known_tests(tests: Option<&Value>, known: &mut HashSet<TestKey>) {
+    if let Some(modules) = tests.and_then(Value::as_object) {
+        for (module, suites) in modules {
+            for (suite, names) in suites.as_object().into_iter().flatten() {
+                for name in names.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    known.insert(TestKey::new(module, suite, name));
+                }
+            }
+        }
+    }
+}
+
+fn encode_known_tests(known: &HashSet<TestKey>) -> Value {
+    let mut modules: HashMap<&str, HashMap<&str, Vec<&str>>> = HashMap::new();
+    for key in known {
+        modules
+            .entry(&key.module)
+            .or_default()
+            .entry(&key.suite)
+            .or_default()
+            .push(&key.name);
+    }
+    json!({ "tests": modules })
 }
 
 pub fn fetch_test_management(
@@ -382,7 +417,7 @@ pub fn fetch_test_management(
         ),
     )?;
     let parsed = parse_test_management(&response.value)?;
-    if response.is_live() {
+    if response.live {
         if let Some(t) = telemetry {
             t.distribution("test_management_tests.response_bytes", response.bytes as f64, &[]);
             t.distribution("test_management_tests.response_tests", parsed.total_tests as f64, &[]);
@@ -608,48 +643,53 @@ mod tests {
         {
             use std::io::{BufRead, BufReader, Read, Write};
             use std::net::TcpListener;
+            use std::sync::Arc;
 
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
+            let handler = Arc::new(handler);
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    let mut reader = BufReader::new(stream);
-                    let mut request_line = String::new();
-                    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-                        continue;
-                    }
-                    let path = request_line.split_whitespace().nth(1).unwrap_or("").to_string();
-                    let mut content_length = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
-                            break;
+                    let handler = Arc::clone(&handler);
+                    std::thread::spawn(move || {
+                        let mut reader = BufReader::new(stream);
+                        let mut request_line = String::new();
+                        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                            return;
                         }
-                        if let Some((name, value)) = line.split_once(':') {
-                            if name.eq_ignore_ascii_case("content-length") {
-                                content_length = value.trim().parse().unwrap_or(0);
+                        let path = request_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                        let mut content_length = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            if let Some((name, value)) = line.split_once(':') {
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    content_length = value.trim().parse().unwrap_or(0);
+                                }
                             }
                         }
-                    }
-                    let mut body = vec![0u8; content_length];
-                    let _ = reader.read_exact(&mut body);
-                    let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                    let (status, response_body) = handler(&path, &json);
-                    let response_bytes = serde_json::to_vec(&response_body).unwrap();
-                    let reason = match status {
-                        200 => "OK",
-                        202 => "Accepted",
-                        400 => "Bad Request",
-                        _ => "Internal Server Error",
-                    };
-                    let header = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        response_bytes.len()
-                    );
-                    let stream = reader.get_mut();
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(&response_bytes);
-                    let _ = stream.flush();
+                        let mut body = vec![0u8; content_length];
+                        let _ = reader.read_exact(&mut body);
+                        let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let (status, response_body) = handler(&path, &json);
+                        let response_bytes = serde_json::to_vec(&response_body).unwrap();
+                        let reason = match status {
+                            200 => "OK",
+                            202 => "Accepted",
+                            400 => "Bad Request",
+                            _ => "Internal Server Error",
+                        };
+                        let header = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            response_bytes.len()
+                        );
+                        let stream = reader.get_mut();
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&response_bytes);
+                        let _ = stream.flush();
+                    });
                 }
             });
             MockServer { url }
@@ -930,6 +970,140 @@ mod tests {
             "cache hits emitted distribution metrics: {:?}",
             telemetry.recorded_distributions()
         );
+
+        telemetry.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_known_tests_pagination_emits_single_full_summary() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let page1_calls = Arc::new(AtomicUsize::new(0));
+        let page2_calls = Arc::new(AtomicUsize::new(0));
+        let p1 = Arc::clone(&page1_calls);
+        let p2 = Arc::clone(&page2_calls);
+        let server = MockServer::start(move |path, body| {
+            if path != "/api/v2/ci/libraries/tests" {
+                return (202, json!({}));
+            }
+            match body
+                .pointer("/data/attributes/page_info/page_state")
+                .and_then(Value::as_str)
+            {
+                None => {
+                    p1.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    (
+                        200,
+                        json!({
+                            "data": {
+                                "attributes": {
+                                    "tests": {"m": {"s": ["t1"]}},
+                                    "page_info": {"has_next": true, "cursor": "c2"}
+                                }
+                            }
+                        }),
+                    )
+                }
+                Some("c2") => {
+                    p2.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    (
+                        200,
+                        json!({
+                            "data": {
+                                "attributes": {
+                                    "tests": {"m": {"s": ["t2", "t3"]}},
+                                    "page_info": {"has_next": false}
+                                }
+                            }
+                        }),
+                    )
+                }
+                _ => (400, json!({})),
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("dd-test-api-concurrent-pages-{:x}", new_id()));
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let url = server.url.clone();
+                let dir = dir.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let config = test_config(&url);
+                    let cache = test_cache(&dir, &config);
+                    let transport = Transport::new(&config, Some(cache.clone())).unwrap();
+                    let telemetry = Telemetry::start(&config, "svc", "test", "1.91.1", "0.3.0").unwrap();
+                    let ctx = test_context();
+                    barrier.wait();
+                    let known = fetch_known_tests(&transport, Some(&cache), &ctx, Some(&telemetry)).unwrap();
+                    let counts = telemetry.recorded_counts();
+                    let dists = telemetry.recorded_distributions();
+                    telemetry.stop();
+                    (known, counts, dists)
+                })
+            })
+            .collect();
+
+        let expected: HashSet<TestKey> = [
+            TestKey::new("m", "s", "t1"),
+            TestKey::new("m", "s", "t2"),
+            TestKey::new("m", "s", "t3"),
+        ]
+        .into_iter()
+        .collect();
+
+        let mut all_dists = Vec::new();
+        let mut emitters = 0usize;
+        for handle in handles {
+            let (known, counts, dists) = handle.join().unwrap();
+            assert_eq!(known, expected);
+            if !counts.is_empty() || !dists.is_empty() {
+                emitters += 1;
+            }
+            all_dists.extend(dists);
+        }
+
+        assert_eq!(page1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page2_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(emitters, 1, "only the cache owner should emit telemetry");
+
+        let val = |metric: &str| {
+            all_dists
+                .iter()
+                .filter(|(name, _, _)| *name == metric)
+                .map(|(_, v, _)| *v)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(val("known_tests.pages_fetched"), vec![2.0]);
+        assert_eq!(val("known_tests.response_tests"), vec![3.0]);
+        assert_eq!(val("known_tests.response_bytes").len(), 2);
+        let req_ms = val("known_tests.total_request_ms");
+        let fetch_ms = val("known_tests.total_fetch_ms");
+        assert_eq!(req_ms.len(), 1);
+        assert_eq!(fetch_ms.len(), 1);
+        assert!(
+            req_ms[0] >= 50.0,
+            "total_request_ms ({}) must cover both 30ms page requests",
+            req_ms[0]
+        );
+        assert!(fetch_ms[0] >= req_ms[0]);
+
+        // Subsequent cache hit returns the full merged set and emits zero telemetry.
+        let config = test_config(&server.url);
+        let cache = test_cache(&dir, &config);
+        let transport = Transport::new(&config, Some(cache.clone())).unwrap();
+        let telemetry = Telemetry::start(&config, "svc", "test", "1.91.1", "0.3.0").unwrap();
+        let cached_known = fetch_known_tests(&transport, Some(&cache), &test_context(), Some(&telemetry)).unwrap();
+        assert_eq!(cached_known, expected);
+        assert!(telemetry.recorded_counts().is_empty());
+        assert!(telemetry.recorded_distributions().is_empty());
+        assert_eq!(page1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page2_calls.load(Ordering::SeqCst), 1);
 
         telemetry.stop();
         let _ = std::fs::remove_dir_all(&dir);
