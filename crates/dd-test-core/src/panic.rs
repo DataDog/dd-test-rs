@@ -4,7 +4,9 @@
 use std::any::Any;
 use std::backtrace::Backtrace;
 use std::cell::{Cell, RefCell};
+use std::marker::PhantomData;
 use std::panic;
+use std::rc::Rc;
 use std::sync::Once;
 
 pub struct PanicDetails {
@@ -21,6 +23,7 @@ thread_local! {
 /// Restores the previous panic capture state on this thread when dropped.
 pub struct CaptureGuard {
     previous: bool,
+    _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl Drop for CaptureGuard {
@@ -33,7 +36,10 @@ impl Drop for CaptureGuard {
 /// thread until the returned guard is dropped.
 pub fn capture(enabled: bool) -> CaptureGuard {
     let previous = CAPTURING.with(|capturing| capturing.replace(enabled));
-    CaptureGuard { previous }
+    CaptureGuard {
+        previous,
+        _thread_bound: PhantomData,
+    }
 }
 
 /// Records the details of panics on threads actively capturing them, then runs the previous hook.
@@ -119,5 +125,23 @@ mod tests {
 
         let _ = panic::catch_unwind(|| panic!("after drop"));
         assert!(take().is_none(), "capture stops after the guard is dropped");
+    }
+
+    #[test]
+    fn capture_guard_is_not_send() {
+        struct Wrapper<T>(PhantomData<T>);
+        trait NotSend {
+            fn is_send() -> bool {
+                false
+            }
+        }
+        impl<T> NotSend for Wrapper<T> {}
+        impl<T: Send> Wrapper<T> {
+            fn is_send() -> bool {
+                true
+            }
+        }
+        assert!(Wrapper::<bool>::is_send());
+        assert!(!Wrapper::<CaptureGuard>::is_send());
     }
 }
