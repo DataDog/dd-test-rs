@@ -20,6 +20,8 @@ pub const MAX_QUEUED_EVENTS: usize = FLUSH_EVENTS;
 pub struct Uploader {
     sender: Option<SyncSender<Span>>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    on_full: Option<mpsc::Sender<()>>,
 }
 
 impl Uploader {
@@ -74,11 +76,25 @@ impl Uploader {
         Uploader {
             sender: Some(sender),
             thread,
+            #[cfg(test)]
+            on_full: None,
         }
     }
 
     pub fn send(&self, span: Span) {
         if let Some(sender) = &self.sender {
+            #[cfg(test)]
+            let span = if let Some(on_full) = &self.on_full {
+                match sender.try_send(span) {
+                    Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => return,
+                    Err(mpsc::TrySendError::Full(span)) => {
+                        let _ = on_full.send(());
+                        span
+                    }
+                }
+            } else {
+                span
+            };
             let _ = sender.send(span);
         }
     }
@@ -136,7 +152,7 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let (batches_tx, batches_rx) = mpsc::channel();
         let mut first_started = Some(first_started_tx);
-        let uploader = Uploader::start(move |spans| {
+        let mut uploader = Uploader::start(move |spans| {
             if let Some(started) = first_started.take() {
                 let _ = started.send(());
                 let _ = release_rx.recv();
@@ -160,20 +176,18 @@ mod tests {
             _ => panic!("the queue should be full"),
         };
 
-        let (sending_tx, sending_rx) = mpsc::channel();
+        let (full_tx, full_rx) = mpsc::channel();
+        uploader.on_full = Some(full_tx);
         let (unblocked_tx, unblocked_rx) = mpsc::channel();
         let sender_thread = std::thread::spawn(move || {
-            let mut uploader = uploader;
-            let _ = sending_tx.send(());
             uploader.send(extra);
             let _ = unblocked_tx.send(());
             uploader.close();
         });
 
-        // Wait until the sender thread is about to call `Uploader::send`, then
-        // confirm it stays blocked while the callback is still gated and the
-        // queue is full.
-        assert_eq!(sending_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+        // Wait until `Uploader::send` observes the full queue, then confirm it
+        // stays blocked while the callback is still gated.
+        assert_eq!(full_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
         assert_eq!(
             unblocked_rx.recv_timeout(Duration::from_millis(50)),
             Err(RecvTimeoutError::Timeout),
