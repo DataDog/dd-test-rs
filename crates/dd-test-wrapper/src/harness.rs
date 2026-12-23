@@ -410,30 +410,9 @@ fn build(request: &Request, staging: &Path, key: &str, release: &str) -> Result<
     let harness_src = write_sources(&staging.join("src/harness"), HARNESS_SOURCES)?;
     let metadata = format!("dd-test-{key}");
 
-    let api = if has_libtest_item(request, staging, "test::test_main_env_args")? {
-        LibtestApi::EnvArgs
-    } else if has_libtest_item(request, staging, "test::test_main_with_exit_callback::<fn()>")? {
-        LibtestApi::ExitCallback
-    } else {
-        LibtestApi::Static
-    };
+    let api = resolve_libtest_api(release, || probe_libtest_api(request, staging))?;
 
-    compile(
-        rustc(request)
-            .args(["--crate-name", CORE_CRATE, "--crate-type", "rlib", "--edition", "2021"])
-            .args([
-                "-C",
-                "opt-level=1",
-                "-C",
-                &format!("metadata={metadata}"),
-                "--cap-lints",
-                "allow",
-            ])
-            .arg("--out-dir")
-            .arg(staging)
-            .arg(core_src.join("lib.rs")),
-        "core",
-    )?;
+    compile(&mut core_command(request, staging, &core_src, &metadata), "core")?;
 
     compile(
         &mut harness_command(request, staging, &harness_src, &metadata, release, api),
@@ -445,7 +424,7 @@ fn build(request: &Request, staging: &Path, key: &str, release: &str) -> Result<
 }
 
 /// The libtest entry points the harness must provide.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LibtestApi {
     /// `test_main_static`, which exits the process on failure.
     Static,
@@ -453,6 +432,52 @@ enum LibtestApi {
     ExitCallback,
     /// `test_main_env_args` and `test_main`, which return an `ExitCode`.
     EnvArgs,
+}
+
+fn resolve_libtest_api(
+    release: &str,
+    probe: impl FnOnce() -> Result<LibtestApi, String>,
+) -> Result<LibtestApi, String> {
+    match libtest_api_for_release(release) {
+        Some(api) => Ok(api),
+        None => probe(),
+    }
+}
+
+/// Classifies the libtest API for known stable `rustc` semver releases without
+/// spawning `rustc --emit=metadata` probe processes. Returns `None` for
+/// pre-release (nightly/beta/dev), custom, or unrecognized versions so the
+/// caller falls back to probing.
+fn libtest_api_for_release(release: &str) -> Option<LibtestApi> {
+    let mut parts = release.split('.');
+    let major = parse_semver_part(parts.next()?)?;
+    let minor = parse_semver_part(parts.next()?)?;
+    let _patch = parse_semver_part(parts.next()?)?;
+    if parts.next().is_some() || major != 1 {
+        return None;
+    }
+    Some(match minor {
+        ..=87 => LibtestApi::Static,
+        88..=99 => LibtestApi::ExitCallback,
+        100.. => LibtestApi::EnvArgs,
+    })
+}
+
+fn parse_semver_part(part: &str) -> Option<u32> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
+fn probe_libtest_api(request: &Request, staging: &Path) -> Result<LibtestApi, String> {
+    if has_libtest_item(request, staging, "test::test_main_env_args")? {
+        Ok(LibtestApi::EnvArgs)
+    } else if has_libtest_item(request, staging, "test::test_main_with_exit_callback::<fn()>")? {
+        Ok(LibtestApi::ExitCallback)
+    } else {
+        Ok(LibtestApi::Static)
+    }
 }
 
 fn has_libtest_item(request: &Request, staging: &Path, item: &str) -> Result<bool, String> {
@@ -482,6 +507,23 @@ fn has_libtest_item(request: &Request, staging: &Path, item: &str) -> Result<boo
         .unwrap_or(false))
 }
 
+fn core_command(request: &Request, staging: &Path, core_src: &Path, metadata: &str) -> Command {
+    let mut core = rustc(request);
+    core.args(["--crate-name", CORE_CRATE, "--crate-type", "rlib", "--edition", "2021"])
+        .args([
+            "-C",
+            "opt-level=0",
+            "-C",
+            &format!("metadata={metadata}"),
+            "--cap-lints",
+            "allow",
+        ])
+        .arg("--out-dir")
+        .arg(staging)
+        .arg(core_src.join("lib.rs"));
+    core
+}
+
 fn harness_command(
     request: &Request,
     staging: &Path,
@@ -506,7 +548,7 @@ fn harness_command(
         ])
         .args([
             "-C",
-            "opt-level=1",
+            "opt-level=0",
             "-C",
             &format!("metadata={metadata}"),
             "--cap-lints",
@@ -1276,5 +1318,107 @@ mod tests {
         assert!(target.is_dir());
         assert!(!stale.exists(), "the only stale staging directory is removed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_libtest_api_for_known_stable_releases() {
+        for (release, expected) in [
+            ("1.81.0", Some(LibtestApi::Static)),
+            ("1.87.0", Some(LibtestApi::Static)),
+            ("1.87.9", Some(LibtestApi::Static)),
+            ("1.88.0", Some(LibtestApi::ExitCallback)),
+            ("1.98.1", Some(LibtestApi::ExitCallback)),
+            ("1.99.0", Some(LibtestApi::ExitCallback)),
+            ("1.99.3", Some(LibtestApi::ExitCallback)),
+            ("1.100.0", Some(LibtestApi::EnvArgs)),
+            ("1.100.1", Some(LibtestApi::EnvArgs)),
+            ("1.105.0", Some(LibtestApi::EnvArgs)),
+            // Pre-releases, non-1.x, and malformed versions fall back to probing.
+            ("1.96.0-nightly", None),
+            ("1.100.0-beta.1", None),
+            ("1.101.0-dev", None),
+            ("1.98.1+custom", None),
+            ("2.0.0", None),
+            ("0.12.0", None),
+            ("1.98", None),
+            ("1.98.1.0", None),
+            ("1.98.a", None),
+            ("1.+98.0", None),
+            ("", None),
+        ] {
+            assert_eq!(libtest_api_for_release(release), expected, "release={release}");
+        }
+    }
+
+    #[test]
+    fn resolve_libtest_api_skips_probe_on_known_stable_and_falls_back_otherwise() {
+        let mut probed = false;
+        let api = resolve_libtest_api("1.98.1", || {
+            probed = true;
+            Ok(LibtestApi::Static)
+        })
+        .unwrap();
+        assert_eq!(api, LibtestApi::ExitCallback);
+        assert!(!probed, "known stable release must not spawn rustc probes");
+
+        let mut probed = false;
+        let api = resolve_libtest_api("1.100.1", || {
+            probed = true;
+            Ok(LibtestApi::Static)
+        })
+        .unwrap();
+        assert_eq!(api, LibtestApi::EnvArgs);
+        assert!(!probed);
+
+        let mut probed = false;
+        let api = resolve_libtest_api("1.101.0-nightly", || {
+            probed = true;
+            Ok(LibtestApi::EnvArgs)
+        })
+        .unwrap();
+        assert_eq!(api, LibtestApi::EnvArgs);
+        assert!(probed, "nightly release must fall back to probing");
+
+        let err = resolve_libtest_api("1.101.0-beta.1", || Err("probe failed".to_string())).unwrap_err();
+        assert_eq!(err, "probe failed");
+    }
+
+    #[test]
+    fn core_and_harness_compile_with_opt_level_0() {
+        let request = Request {
+            rustc: PathBuf::from("rustc"),
+            target: None,
+            sysroot: None,
+            cache_dir: PathBuf::from("/tmp/cache"),
+            agent: PathBuf::from("/tmp/agent"),
+        };
+        let staging = PathBuf::from("/tmp/staging");
+        let core_src = PathBuf::from("/tmp/staging/src/core");
+        let harness_src = PathBuf::from("/tmp/staging/src/harness");
+
+        for (label, cmd) in [
+            ("core", core_command(&request, &staging, &core_src, "dd-test-meta")),
+            (
+                "harness",
+                harness_command(
+                    &request,
+                    &staging,
+                    &harness_src,
+                    "dd-test-meta",
+                    "1.98.1",
+                    LibtestApi::ExitCallback,
+                ),
+            ),
+        ] {
+            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(
+                args.windows(2).any(|w| w == ["-C", "opt-level=0"]),
+                "{label} command must pass -C opt-level=0: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a == "opt-level=1"),
+                "{label} command must not pass opt-level=1: {args:?}"
+            );
+        }
     }
 }
