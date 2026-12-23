@@ -128,14 +128,7 @@ impl TelemetryInner {
         for ((name, tags), count) in rejected_counts {
             *buffer.counts.entry((name, tags)).or_insert(0) += count;
         }
-        let mut dropped = 0usize;
-        for point in rejected_distributions.into_iter().rev() {
-            if buffer.distributions.len() >= MAX_PENDING_DISTRIBUTIONS {
-                dropped += 1;
-                continue;
-            }
-            buffer.distributions.push_front(point);
-        }
+        let dropped = restore_distributions(&mut buffer.distributions, rejected_distributions);
         if dropped > 0 {
             debug!("telemetry distribution points dropped (buffer full): {dropped}");
         }
@@ -311,6 +304,18 @@ fn spawn_flusher(inner: Arc<TelemetryInner>, flush_interval: Duration) -> Option
             None
         }
     }
+}
+
+fn restore_distributions(buffer: &mut VecDeque<PendingDistribution>, rejected: VecDeque<PendingDistribution>) -> usize {
+    let mut dropped = 0usize;
+    for point in rejected.into_iter().rev() {
+        if buffer.len() >= MAX_PENDING_DISTRIBUTIONS {
+            let _ = buffer.pop_back();
+            dropped += 1;
+        }
+        buffer.push_front(point);
+    }
+    dropped
 }
 
 fn parse_tags(tags: &[&str]) -> Vec<Tag> {
@@ -850,5 +855,34 @@ mod tests {
             elapsed < Duration::from_millis(750),
             "stop exceeded shutdown deadline: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn restore_distributions_preserves_older_samples_ahead_of_newer_arrivals() {
+        let older_count = 100;
+        let newer_count = MAX_PENDING_DISTRIBUTIONS;
+        let rejected: VecDeque<PendingDistribution> = (0..older_count)
+            .map(|i| PendingDistribution {
+                name: "endpoint_payload.bytes",
+                value: i as f64,
+                tags: parse_tags(&["batch:older"]),
+            })
+            .collect();
+        let mut buffer: VecDeque<PendingDistribution> = (0..newer_count)
+            .map(|i| PendingDistribution {
+                name: "endpoint_payload.bytes",
+                value: (older_count + i) as f64,
+                tags: parse_tags(&["batch:newer"]),
+            })
+            .collect();
+
+        let dropped = restore_distributions(&mut buffer, rejected);
+
+        assert_eq!(dropped, older_count);
+        assert_eq!(buffer.len(), MAX_PENDING_DISTRIBUTIONS);
+
+        let values: Vec<f64> = buffer.iter().map(|p| p.value).collect();
+        let expected: Vec<f64> = (0..MAX_PENDING_DISTRIBUTIONS).map(|i| i as f64).collect();
+        assert_eq!(values, expected);
     }
 }
