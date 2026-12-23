@@ -160,13 +160,25 @@ mod tests {
             _ => panic!("the queue should be full"),
         };
 
+        let (sending_tx, sending_rx) = mpsc::channel();
         let (unblocked_tx, unblocked_rx) = mpsc::channel();
         let sender_thread = std::thread::spawn(move || {
             let mut uploader = uploader;
+            let _ = sending_tx.send(());
             uploader.send(extra);
             let _ = unblocked_tx.send(());
             uploader.close();
         });
+
+        // Wait until the sender thread is about to call `Uploader::send`, then
+        // confirm it stays blocked while the callback is still gated and the
+        // queue is full.
+        assert_eq!(sending_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+        assert_eq!(
+            unblocked_rx.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout),
+            "Uploader::send should block while the queue is full"
+        );
 
         release_tx.send(()).unwrap();
         assert_eq!(unblocked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
