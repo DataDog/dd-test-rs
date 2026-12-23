@@ -134,6 +134,11 @@ enum Acquire {
     Bypass,
 }
 
+enum OnLockReleased<E> {
+    Fallback,
+    Reelect { max_reelections: usize, error: fn() -> E },
+}
+
 impl ReadCache {
     pub fn new(dir: PathBuf, scope: &Scope, config: &Config, library_version: &str) -> ReadCache {
         let intake = config.intake_url.clone().unwrap_or_else(|| config.site.clone());
@@ -159,7 +164,14 @@ impl ReadCache {
         request: &Value,
         live: impl FnOnce() -> Result<(Value, usize), E>,
     ) -> Result<(Value, usize), E> {
-        self.get_or_fetch_with_timeout(endpoint, request, WAIT_TIMEOUT, STALE_AFTER, 0, |_| live())
+        self.get_or_fetch_with_timeout(
+            endpoint,
+            request,
+            WAIT_TIMEOUT,
+            STALE_AFTER,
+            OnLockReleased::Fallback,
+            |_| live(),
+        )
     }
 
     /// Like [`ReadCache::get_or_fetch`], but gives `live` a heartbeat callback
@@ -167,8 +179,9 @@ impl ReadCache {
     /// long as the owner advances the heartbeat within `WAIT_TIMEOUT`, up to
     /// `STALE_AFTER`. If the owner fails and releases the lock without storing
     /// a response, waiters re-compete so one elected waiter resumes under the
-    /// lock while the others stay attached.
-    pub fn get_or_fetch_with_progress<E>(
+    /// lock while the others stay attached. If the elected retry also fails,
+    /// remaining waiters return an error instead of running unlocked fetches.
+    pub fn get_or_fetch_with_progress<E: From<String>>(
         &self,
         endpoint: &str,
         request: &Value,
@@ -179,7 +192,10 @@ impl ReadCache {
             request,
             WAIT_TIMEOUT,
             STALE_AFTER,
-            MAX_PROGRESS_REELECTIONS,
+            OnLockReleased::Reelect {
+                max_reelections: MAX_PROGRESS_REELECTIONS,
+                error: || E::from("cached request failed after retry".to_string()),
+            },
             live,
         )
     }
@@ -202,7 +218,7 @@ impl ReadCache {
         request: &Value,
         stall_timeout: Duration,
         max_wait: Duration,
-        max_reelections: usize,
+        on_lock_released: OnLockReleased<E>,
         live: impl FnOnce(&mut dyn FnMut()) -> Result<(Value, usize), E>,
     ) -> Result<(Value, usize), E> {
         let key = self.key(endpoint, request);
@@ -292,18 +308,31 @@ impl ReadCache {
                 if let Some(hit) = self.read(&key, self.ttl) {
                     return Ok(hit);
                 }
-                if reelections < max_reelections && seen_owners <= max_reelections {
-                    reelections += 1;
-                    waiting = false;
-                    backoff = INITIAL_BACKOFF;
-                    debug!("read_cache: re-electing owner [endpoint:{endpoint} key:{key} attempt:{reelections}]");
-                    continue;
+                match on_lock_released {
+                    OnLockReleased::Reelect { max_reelections, error } => {
+                        if reelections < max_reelections && seen_owners <= max_reelections {
+                            reelections += 1;
+                            waiting = false;
+                            backoff = INITIAL_BACKOFF;
+                            debug!(
+                                "read_cache: re-electing owner [endpoint:{endpoint} key:{key} attempt:{reelections}]"
+                            );
+                            continue;
+                        }
+                        debug!(
+                            "read_cache: owner failed after retry [endpoint:{endpoint} key:{key} waited:{:?}]",
+                            started.elapsed()
+                        );
+                        return Err(error());
+                    }
+                    OnLockReleased::Fallback => {
+                        debug!(
+                            "read_cache: waiter fallback [endpoint:{endpoint} key:{key} waited:{:?}]",
+                            started.elapsed()
+                        );
+                        return live(&mut || {});
+                    }
                 }
-                debug!(
-                    "read_cache: waiter fallback [endpoint:{endpoint} key:{key} waited:{:?}]",
-                    started.elapsed()
-                );
-                return live(&mut || {});
             }
         }
     }
@@ -992,6 +1021,13 @@ mod tests {
         let _ = fs::remove_file(&file);
     }
 
+    fn progress_reelect() -> OnLockReleased<String> {
+        OnLockReleased::Reelect {
+            max_reelections: MAX_PROGRESS_REELECTIONS,
+            error: || "cached request failed after retry".to_string(),
+        }
+    }
+
     #[test]
     fn heartbeat_keeps_waiters_attached_past_stall_timeout() {
         let dir = temp_dir("heartbeat-keep-attached");
@@ -1006,7 +1042,7 @@ mod tests {
                     &request("owner"),
                     Duration::from_millis(350),
                     Duration::from_secs(10),
-                    MAX_PROGRESS_REELECTIONS,
+                    progress_reelect(),
                     |heartbeat| {
                         calls.fetch_add(1, Ordering::SeqCst);
                         owner_entered.wait();
@@ -1027,7 +1063,7 @@ mod tests {
             &request("waiter"),
             Duration::from_millis(350),
             Duration::from_secs(10),
-            MAX_PROGRESS_REELECTIONS,
+            progress_reelect(),
             |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, String>((json!({"n": 99}), 9))
@@ -1063,7 +1099,7 @@ mod tests {
                     &request("owner"),
                     Duration::from_millis(80),
                     Duration::from_secs(5),
-                    MAX_PROGRESS_REELECTIONS,
+                    progress_reelect(),
                     |_| {
                         calls.fetch_add(1, Ordering::SeqCst);
                         owner_entered.wait();
@@ -1081,7 +1117,7 @@ mod tests {
             &request("waiter"),
             Duration::from_millis(80),
             Duration::from_secs(5),
-            MAX_PROGRESS_REELECTIONS,
+            progress_reelect(),
             |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, String>((json!({"n": 2}), 7))
@@ -1118,7 +1154,7 @@ mod tests {
                     &request("owner"),
                     Duration::from_millis(250),
                     Duration::from_millis(450),
-                    MAX_PROGRESS_REELECTIONS,
+                    progress_reelect(),
                     |heartbeat| {
                         calls.fetch_add(1, Ordering::SeqCst);
                         owner_entered.wait();
@@ -1139,7 +1175,7 @@ mod tests {
             &request("waiter"),
             Duration::from_millis(250),
             Duration::from_millis(450),
-            MAX_PROGRESS_REELECTIONS,
+            progress_reelect(),
             |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, String>((json!({"n": 2}), 7))
@@ -1303,6 +1339,69 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "persistent failure must terminate promptly without unbounded re-election"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_waiters_do_not_run_unlocked_after_elected_retry_fails() {
+        let dir = temp_dir("progress-no-unlocked-after-retry");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let owner_entered = Arc::new(Barrier::new(2));
+        let release_owner = Arc::new(Barrier::new(2));
+
+        let owner = {
+            let (dir, calls, owner_entered, release_owner) = (
+                dir.clone(),
+                Arc::clone(&calls),
+                Arc::clone(&owner_entered),
+                Arc::clone(&release_owner),
+            );
+            std::thread::spawn(move || {
+                cache(&dir).get_or_fetch_with_progress("/p", &request("owner"), |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    owner_entered.wait();
+                    release_owner.wait();
+                    Err::<(Value, usize), String>("initial failure".into())
+                })
+            })
+        };
+
+        owner_entered.wait();
+        let started = Instant::now();
+        let waiters: Vec<_> = (0..3)
+            .map(|i| {
+                let (dir, calls) = (dir.clone(), Arc::clone(&calls));
+                std::thread::spawn(move || {
+                    cache(&dir).get_or_fetch_with_progress("/p", &request(&format!("w{i}")), |_| {
+                        let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 1 {
+                            std::thread::sleep(Duration::from_millis(120));
+                            Err::<(Value, usize), String>("elected retry failed".into())
+                        } else {
+                            Ok::<_, String>((json!({"n": 99}), 9))
+                        }
+                    })
+                })
+            })
+            .collect();
+
+        std::thread::sleep(Duration::from_millis(60));
+        release_owner.wait();
+
+        assert!(owner.join().unwrap().is_err());
+        for waiter in waiters {
+            assert!(
+                waiter.join().unwrap().is_err(),
+                "remaining waiters must receive an error instead of running an unlocked fetch"
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "only initial owner and one elected retry may execute live"
+        );
+        assert!(cache(&dir).get("/p", &request("check")).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
         let _ = fs::remove_dir_all(&dir);
     }
 

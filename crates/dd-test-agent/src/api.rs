@@ -1389,4 +1389,159 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn known_tests_waiters_do_not_duplicate_summaries_after_elected_retry_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let page1_calls = Arc::new(AtomicUsize::new(0));
+        let page2_calls = Arc::new(AtomicUsize::new(0));
+        let owner_at_page2 = Arc::new(Barrier::new(2));
+        let waiters_ready = Arc::new(Barrier::new(4));
+        let p1 = Arc::clone(&page1_calls);
+        let p2 = Arc::clone(&page2_calls);
+        let at_p2 = Arc::clone(&owner_at_page2);
+        let ready = Arc::clone(&waiters_ready);
+
+        let server = MockServer::start(move |path, body| {
+            if path != "/api/v2/ci/libraries/tests" {
+                return (202, json!({}));
+            }
+            match body
+                .pointer("/data/attributes/page_info/page_state")
+                .and_then(Value::as_str)
+            {
+                None => {
+                    p1.fetch_add(1, Ordering::SeqCst);
+                    (
+                        200,
+                        json!({
+                            "data": {
+                                "attributes": {
+                                    "tests": {"m": {"s": ["t1"]}},
+                                    "page_info": {"has_next": true, "cursor": "c2"}
+                                }
+                            }
+                        }),
+                    )
+                }
+                Some("c2") => {
+                    let attempt = p2.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        at_p2.wait();
+                        ready.wait();
+                        std::thread::sleep(Duration::from_millis(80));
+                        (400, json!({"error": "initial failure"}))
+                    } else if attempt == 1 {
+                        std::thread::sleep(Duration::from_millis(120));
+                        (400, json!({"error": "elected retry failure"}))
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "data": {
+                                    "attributes": {
+                                        "tests": {"m": {"s": ["t2", "t3"]}},
+                                        "page_info": {"has_next": false}
+                                    }
+                                }
+                            }),
+                        )
+                    }
+                }
+                _ => (400, json!({})),
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("dd-test-api-retry-fails-{:x}", new_id()));
+        let url = server.url.clone();
+
+        let owner = {
+            let (dir, url) = (dir.clone(), url.clone());
+            std::thread::spawn(move || {
+                let config = test_config(&url);
+                let cache = test_cache(&dir, &config);
+                let transport = Transport::new(&config, Some(cache.clone())).unwrap();
+                let telemetry = Telemetry::start(&config, "svc", "test", "1.91.1", "0.3.0").unwrap();
+                let res = fetch_known_tests(&transport, Some(&cache), &test_context(), Some(&telemetry));
+                let dists = telemetry.recorded_distributions();
+                telemetry.stop();
+                (res, dists)
+            })
+        };
+
+        owner_at_page2.wait();
+
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let (dir, url, ready) = (dir.clone(), url.clone(), Arc::clone(&waiters_ready));
+                std::thread::spawn(move || {
+                    let config = test_config(&url);
+                    let cache = test_cache(&dir, &config);
+                    let transport = Transport::new(&config, Some(cache.clone())).unwrap();
+                    let telemetry = Telemetry::start(&config, "svc", "test", "1.91.1", "0.3.0").unwrap();
+                    ready.wait();
+                    let res = fetch_known_tests(&transport, Some(&cache), &test_context(), Some(&telemetry));
+                    let dists = telemetry.recorded_distributions();
+                    telemetry.stop();
+                    (res, dists)
+                })
+            })
+            .collect();
+
+        let (owner_res, owner_dists) = owner.join().unwrap();
+        assert!(owner_res.is_err());
+        assert!(!owner_dists
+            .iter()
+            .any(|(name, _, _)| *name == "known_tests.pages_fetched"));
+
+        for waiter in waiters {
+            let (res, dists) = waiter.join().unwrap();
+            assert!(
+                res.is_err(),
+                "waiters must not fall through to unlocked fetches after elected retry fails"
+            );
+            assert!(
+                !dists.iter().any(|(name, _, _)| *name == "known_tests.pages_fetched"),
+                "no pagination summary may be emitted without holding the lock"
+            );
+        }
+
+        assert_eq!(page1_calls.load(Ordering::SeqCst), 1, "page 1 must be reused");
+        assert_eq!(
+            page2_calls.load(Ordering::SeqCst),
+            2,
+            "only initial owner and elected retry may request page 2"
+        );
+
+        // Once the backend recovers, a fresh caller acquires the lock, reuses
+        // cached page 1, fetches page 2 once, and emits one pagination summary.
+        let config = test_config(&url);
+        let cache = test_cache(&dir, &config);
+        let transport = Transport::new(&config, Some(cache.clone())).unwrap();
+        let telemetry = Telemetry::start(&config, "svc", "test", "1.91.1", "0.3.0").unwrap();
+        let recovered = fetch_known_tests(&transport, Some(&cache), &test_context(), Some(&telemetry)).unwrap();
+        let dists = telemetry.recorded_distributions();
+        telemetry.stop();
+
+        let expected: HashSet<TestKey> = [
+            TestKey::new("m", "s", "t1"),
+            TestKey::new("m", "s", "t2"),
+            TestKey::new("m", "s", "t3"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(recovered, expected);
+        assert_eq!(page1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page2_calls.load(Ordering::SeqCst), 3);
+        let pages: Vec<f64> = dists
+            .iter()
+            .filter(|(name, _, _)| *name == "known_tests.pages_fetched")
+            .map(|(_, v, _)| *v)
+            .collect();
+        assert_eq!(pages, vec![1.0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
