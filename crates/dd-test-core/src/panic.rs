@@ -17,6 +17,7 @@ pub struct PanicDetails {
 
 thread_local! {
     static CAPTURING: Cell<bool> = const { Cell::new(false) };
+    static MAY_HAVE_DETAILS: Cell<bool> = const { Cell::new(false) };
     static LAST: RefCell<Option<PanicDetails>> = const { RefCell::new(None) };
 }
 
@@ -57,6 +58,9 @@ pub fn install_hook() {
                     backtrace: Backtrace::force_capture(),
                 };
                 LAST.with(|last| *last.borrow_mut() = Some(details));
+                MAY_HAVE_DETAILS.with(|pending| pending.set(true));
+            } else if MAY_HAVE_DETAILS.with(|pending| pending.replace(false)) {
+                let _ = LAST.try_with(|last| *last.borrow_mut() = None);
             }
             previous(info);
         }));
@@ -64,11 +68,17 @@ pub fn install_hook() {
 }
 
 pub fn clear() {
-    LAST.with(|last| *last.borrow_mut() = None);
+    if MAY_HAVE_DETAILS.with(|pending| pending.replace(false)) {
+        LAST.with(|last| *last.borrow_mut() = None);
+    }
 }
 
 pub fn take() -> Option<PanicDetails> {
-    LAST.with(|last| last.borrow_mut().take())
+    if MAY_HAVE_DETAILS.with(|pending| pending.replace(false)) {
+        LAST.with(|last| last.borrow_mut().take())
+    } else {
+        None
+    }
 }
 
 pub fn payload_message(payload: &(dyn Any + Send)) -> String {
@@ -143,5 +153,22 @@ mod tests {
         }
         assert!(Wrapper::<bool>::is_send());
         assert!(!Wrapper::<CaptureGuard>::is_send());
+    }
+
+    #[test]
+    fn uncaptured_panic_discards_stale_details() {
+        install_hook();
+        clear();
+
+        {
+            let _guard = capture(true);
+            let _ = panic::catch_unwind(|| panic!("same message"));
+        }
+
+        let _ = panic::catch_unwind(|| panic!("same message"));
+        assert!(
+            take().is_none(),
+            "uncaptured panic must discard stale details from an earlier captured panic"
+        );
     }
 }

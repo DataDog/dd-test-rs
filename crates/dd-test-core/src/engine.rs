@@ -1005,6 +1005,29 @@ mod tests {
     }
 
     #[test]
+    fn body_outcome_from_raw_does_not_reuse_stale_details_when_capture_is_off() {
+        panics::install_hook();
+        let first = AttemptExecution::in_process(&ShouldPanic::No, || {
+            let _ = std::panic::catch_unwind(|| panic!("same message"));
+            Ok(Ok(()))
+        });
+        assert_eq!(first.outcome, BodyOutcome::Ok);
+
+        let raw = std::panic::catch_unwind(|| panic!("same message")).map(Ok);
+        let outcome = BodyOutcome::from_raw(raw, &ShouldPanic::No);
+        assert_eq!(
+            outcome,
+            BodyOutcome::Panicked(PanicOutcome {
+                message: "same message".to_string(),
+                location: None,
+                backtrace: None,
+                opaque: false,
+            })
+        );
+        assert!(panics::take().is_none());
+    }
+
+    #[test]
     fn suppressed_early_flake_detection_failures_have_a_reason() {
         let recorder = Arc::new(Recorder {
             bootstrap: Bootstrap {
