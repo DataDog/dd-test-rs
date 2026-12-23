@@ -26,7 +26,7 @@ Do not report security vulnerabilities in public issues. See [SECURITY.md](SECUR
 
 ## Development
 
-You need Rust 1.88 or later. To test the harness with other toolchains, such as 1.81 or nightly, install them with `rustup`.
+You need Rust 1.91.1 or later. To test the harness with other toolchains, such as 1.81 or nightly, install them with `rustup`.
 
 Build and test the workspace:
 
