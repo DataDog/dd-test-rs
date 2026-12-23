@@ -62,6 +62,14 @@ pub struct TestManagementSettings {
     pub attempt_to_fix_retries: Option<u32>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TestManagementResponse {
+    pub properties: HashMap<TestKey, TestProperties>,
+    /// Number of valid test entries in the response, including entries whose
+    /// policy flags are all `false`.
+    pub total_tests: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TestKey {
     pub module: String,
@@ -166,7 +174,7 @@ pub fn parse_settings(response: &Value) -> Result<Settings, String> {
         .and_then(Value::as_object)
         .map(|map| {
             map.iter()
-                .filter_map(|(bound, count)| Some((parse_duration(bound)?, count.as_u64()? as u32)))
+                .filter_map(|(bound, count)| Some((parse_duration(bound)?, u32::try_from(count.as_u64()?).ok()?)))
                 .collect()
         })
         .unwrap_or_default();
@@ -184,6 +192,7 @@ pub fn parse_settings(response: &Value) -> Result<Settings, String> {
             faulty_session_threshold: attrs
                 .pointer("/early_flake_detection/faulty_session_threshold")
                 .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
                 .unwrap_or(30.0),
         },
         test_management: TestManagementSettings {
@@ -192,7 +201,7 @@ pub fn parse_settings(response: &Value) -> Result<Settings, String> {
                 .pointer("/test_management/attempt_to_fix_retries")
                 .and_then(Value::as_u64)
                 .filter(|n| *n >= 1)
-                .map(|n| n as u32),
+                .and_then(|n| u32::try_from(n).ok()),
         },
     })
 }
@@ -208,7 +217,7 @@ fn parse_duration(text: &str) -> Option<Duration> {
         "h" => value * 3600.0,
         _ => return None,
     };
-    Some(Duration::from_secs_f64(seconds))
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 pub fn fetch_known_tests(
@@ -286,7 +295,7 @@ pub fn fetch_test_management(
     cache: Option<&ReadCache>,
     ctx: &RequestContext,
     telemetry: Option<&Telemetry>,
-) -> Result<HashMap<TestKey, TestProperties>, String> {
+) -> Result<TestManagementResponse, String> {
     let body = json!({
         "data": {
             "id": request_id(),
@@ -310,43 +319,56 @@ pub fn fetch_test_management(
             "test_management_tests.request_errors",
         ),
     )?;
-    let properties = parse_test_management(&response)?;
+    let parsed = parse_test_management(&response)?;
     if let Some(t) = telemetry {
         t.distribution("test_management_tests.response_bytes", bytes as f64, &[]);
-        t.distribution("test_management_tests.response_tests", properties.len() as f64, &[]);
+        t.distribution("test_management_tests.response_tests", parsed.total_tests as f64, &[]);
     }
-    Ok(properties)
+    Ok(parsed)
 }
 
-pub fn parse_test_management(response: &Value) -> Result<HashMap<TestKey, TestProperties>, String> {
+pub fn parse_test_management(response: &Value) -> Result<TestManagementResponse, String> {
     let modules = response
         .pointer("/data/attributes/modules")
         .and_then(Value::as_object)
         .ok_or("test management response has no data.attributes.modules")?;
     let mut properties = HashMap::new();
+    let mut total_tests = 0;
     for (module, module_value) in modules {
         let suites = module_value.get("suites").and_then(Value::as_object);
         for (suite, suite_value) in suites.into_iter().flatten() {
             let tests = suite_value.get("tests").and_then(Value::as_object);
             for (name, test_value) in tests.into_iter().flatten() {
-                let flag = |key: &str| {
-                    test_value
-                        .pointer(&format!("/properties/{key}"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
+                let Some(props_obj) = test_value.get("properties").and_then(Value::as_object) else {
+                    continue;
                 };
-                properties.insert(
-                    TestKey::new(module, suite, name),
-                    TestProperties {
-                        quarantined: flag("quarantined"),
-                        disabled: flag("disabled"),
-                        attempt_to_fix: flag("attempt_to_fix"),
-                    },
-                );
+                let flag = |key: &str| match props_obj.get(key) {
+                    None | Some(Value::Null) => Some(false),
+                    Some(value) => value.as_bool(),
+                };
+                let (Some(quarantined), Some(disabled), Some(attempt_to_fix)) =
+                    (flag("quarantined"), flag("disabled"), flag("attempt_to_fix"))
+                else {
+                    continue;
+                };
+                total_tests += 1;
+                if quarantined || disabled || attempt_to_fix {
+                    properties.insert(
+                        TestKey::new(module, suite, name),
+                        TestProperties {
+                            quarantined,
+                            disabled,
+                            attempt_to_fix,
+                        },
+                    );
+                }
             }
         }
     }
-    Ok(properties)
+    Ok(TestManagementResponse {
+        properties,
+        total_tests,
+    })
 }
 
 #[cfg(test)]
@@ -376,14 +398,138 @@ mod tests {
     fn parses_test_management_response() {
         let response = json!({"data":{"attributes":{"modules":{"m":{"suites":{"s":{"tests":{
             "t":{"properties":{"quarantined":true,"attempt_to_fix":true}}}}}}}}}});
-        let props = parse_test_management(&response).unwrap();
+        let parsed = parse_test_management(&response).unwrap();
+        assert_eq!(parsed.total_tests, 1);
         assert_eq!(
-            props[&TestKey::new("m", "s", "t")],
+            parsed.properties[&TestKey::new("m", "s", "t")],
             TestProperties {
                 quarantined: true,
                 disabled: false,
                 attempt_to_fix: true
             }
         );
+    }
+
+    #[test]
+    fn parse_duration_rejects_overflowing_and_invalid_inputs() {
+        assert_eq!(parse_duration("999999999999999999999s"), None);
+        assert_eq!(parse_duration("999999999999999999999h"), None);
+        assert_eq!(parse_duration("NaNs"), None);
+        assert_eq!(parse_duration("infs"), None);
+        assert_eq!(parse_duration("-1s"), None);
+        assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn parse_settings_hardens_overflowing_counts_and_invalid_thresholds() {
+        let response = json!({
+            "data": {
+                "attributes": {
+                    "early_flake_detection": {
+                        "enabled": true,
+                        "slow_test_retries": {
+                            "5s": 4294967296_u64,
+                            "10s": 5,
+                            "999999999999999999999s": 3
+                        },
+                        "faulty_session_threshold": -5.0
+                    },
+                    "test_management": {
+                        "enabled": true,
+                        "attempt_to_fix_retries": 4294967296_u64
+                    }
+                }
+            }
+        });
+        let settings = parse_settings(&response).unwrap();
+        assert_eq!(
+            settings.early_flake_detection.slow_test_retries,
+            vec![(Duration::from_secs(10), 5)]
+        );
+        assert_eq!(settings.early_flake_detection.faulty_session_threshold, 30.0);
+        assert_eq!(settings.test_management.attempt_to_fix_retries, None);
+
+        let over = json!({"data":{"attributes":{"early_flake_detection":{"faulty_session_threshold":101.0}}}});
+        assert_eq!(
+            parse_settings(&over)
+                .unwrap()
+                .early_flake_detection
+                .faulty_session_threshold,
+            30.0
+        );
+
+        let zero = json!({"data":{"attributes":{"early_flake_detection":{"faulty_session_threshold":0.0}}}});
+        assert_eq!(
+            parse_settings(&zero)
+                .unwrap()
+                .early_flake_detection
+                .faulty_session_threshold,
+            0.0
+        );
+
+        let hundred = json!({"data":{"attributes":{"early_flake_detection":{"faulty_session_threshold":100.0}}}});
+        assert_eq!(
+            parse_settings(&hundred)
+                .unwrap()
+                .early_flake_detection
+                .faulty_session_threshold,
+            100.0
+        );
+    }
+
+    #[test]
+    fn parse_test_management_counts_all_false_entries_and_skips_malformed() {
+        let response = json!({
+            "data": {
+                "attributes": {
+                    "modules": {
+                        "m": {
+                            "suites": {
+                                "s": {
+                                    "tests": {
+                                        "all_false": {"properties": {"quarantined": false, "disabled": false, "attempt_to_fix": false}},
+                                        "malformed": {"properties": {"quarantined": "yes"}},
+                                        "missing": {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let parsed = parse_test_management(&response).unwrap();
+        assert!(parsed.properties.is_empty());
+        assert_eq!(parsed.total_tests, 1);
+    }
+
+    #[test]
+    fn parse_test_management_empty_or_malformed_only_has_zero_total_tests() {
+        let empty = json!({"data": {"attributes": {"modules": {}}}});
+        let parsed = parse_test_management(&empty).unwrap();
+        assert!(parsed.properties.is_empty());
+        assert_eq!(parsed.total_tests, 0);
+
+        let malformed_only = json!({
+            "data": {
+                "attributes": {
+                    "modules": {
+                        "m": {
+                            "suites": {
+                                "s": {
+                                    "tests": {
+                                        "malformed": {"properties": {"quarantined": "yes"}},
+                                        "missing": {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let parsed = parse_test_management(&malformed_only).unwrap();
+        assert!(parsed.properties.is_empty());
+        assert_eq!(parsed.total_tests, 0);
     }
 }

@@ -496,6 +496,28 @@ fn an_empty_test_management_response_disables_test_management() {
 }
 
 #[test]
+fn an_all_false_test_management_response_keeps_test_management_enabled() {
+    let run = run_fixture_against(
+        Recorded {
+            test_management: Some(
+                r#"{"data":{"attributes":{"modules":{"fixture":{"suites":{"integration":{"tests":{"adds":{"properties":{"quarantined":false,"disabled":false,"attempt_to_fix":false}}}}}}}}}}"#,
+            ),
+            ..Recorded::default()
+        },
+        &["test", "--quiet", "--test", "integration", "--", "--exact", "adds"],
+        &[],
+    );
+    assert!(run.output.status.success());
+    let recorded = run.recorded.lock().unwrap();
+    let sessions = events_of(&recorded.events, "test_session_end");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(meta(sessions[0], "test.test_management.enabled"), "true");
+    let modules = events_of(&recorded.events, "test_module_end");
+    assert_eq!(modules.len(), 1);
+    assert_eq!(meta(modules[0], "test.test_management.enabled"), "true");
+}
+
+#[test]
 fn binaries_without_matching_tests_are_not_reported() {
     let run = run_fixture(&["test", "--quiet", "--", "--exact", "adds"], &[]);
     assert!(run.output.status.success());
