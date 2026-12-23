@@ -187,9 +187,10 @@ impl ReadCache {
     /// `STALE_AFTER`. If the owner releases the lock without storing a
     /// response, waiters re-compete so one elected waiter resumes under the
     /// lock while the others stay attached. If the elected retry's fetch also
-    /// fails, remaining waiters return an error instead of running unlocked
-    /// fetches; if the fetch succeeded and only writing the cache entry failed,
-    /// waiters fall back to fetching for themselves.
+    /// fails and records a failure marker, remaining waiters return an error
+    /// instead of running unlocked fetches; if no failure marker is observed
+    /// (such as when writing the cache entry or failure marker failed), waiters
+    /// keep re-competing for the lock so retries stay coordinated.
     pub fn get_or_fetch_with_progress<E: From<String>>(
         &self,
         endpoint: &str,
@@ -334,8 +335,9 @@ impl ReadCache {
                     OnLockReleased::Reelect { max_reelections, error } => {
                         if reelections < max_reelections && seen_owners <= max_reelections {
                             reelections += 1;
-                            prev_owner = last_seen_lock;
-                            last_seen_lock = None;
+                            if let Some(seen) = last_seen_lock.take() {
+                                prev_owner = Some(seen);
+                            }
                             reelect_started_at = Some(now_nanos());
                             waiting = false;
                             backoff = INITIAL_BACKOFF;
@@ -351,11 +353,17 @@ impl ReadCache {
                             );
                             return Err(error());
                         }
+                        if let Some(seen) = last_seen_lock.take() {
+                            prev_owner = Some(seen);
+                        }
+                        reelect_started_at = Some(now_nanos());
+                        waiting = false;
+                        backoff = INITIAL_BACKOFF;
                         debug!(
-                            "read_cache: cache write failed, falling back [endpoint:{endpoint} key:{key} waited:{:?}]",
+                            "read_cache: outcome unavailable, re-competing for lock [endpoint:{endpoint} key:{key} waited:{:?}]",
                             started.elapsed()
                         );
-                        return live(&mut || {});
+                        continue;
                     }
                     OnLockReleased::Fallback => {
                         debug!(
@@ -372,6 +380,11 @@ impl ReadCache {
     #[cfg(test)]
     pub(crate) fn entry_path(&self, endpoint: &str, request: &Value) -> PathBuf {
         self.dir.join(format!("{}.json", self.key(endpoint, request)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn err_path(&self, endpoint: &str, request: &Value) -> PathBuf {
+        self.dir.join(format!("{}.err", self.key(endpoint, request)))
     }
 
     /// Hashes the scope, the endpoint and the request without its random `data.id`.
@@ -1567,6 +1580,108 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         let err_path = dir.join(format!("{}.err", cache(&dir).key("/p", &request("check"))));
         assert!(!err_path.exists());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_waiters_stay_coordinated_when_failure_marker_unavailable() {
+        let dir = temp_dir("progress-err-marker-unavailable");
+        create_dir(&dir).unwrap();
+        // A directory in place of `<key>.err` prevents writing the failure
+        // marker cross-platform (even as root) while keeping locks and cache
+        // entries functional.
+        let blocked_err = cache(&dir).err_path("/p", &request("owner"));
+        fs::create_dir(&blocked_err).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let owner_entered = Arc::new(Barrier::new(2));
+        let release_owner = Arc::new(Barrier::new(2));
+
+        let owner = {
+            let (dir, calls, active, max_active, owner_entered, release_owner) = (
+                dir.clone(),
+                Arc::clone(&calls),
+                Arc::clone(&active),
+                Arc::clone(&max_active),
+                Arc::clone(&owner_entered),
+                Arc::clone(&release_owner),
+            );
+            std::thread::spawn(move || {
+                cache(&dir).get_or_fetch_with_progress("/p", &request("owner"), |_| {
+                    let running = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(running, Ordering::SeqCst);
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    owner_entered.wait();
+                    release_owner.wait();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Err::<(Value, usize), String>("initial failure".into())
+                })
+            })
+        };
+
+        owner_entered.wait();
+        let started = Instant::now();
+        let waiters: Vec<_> = (0..4)
+            .map(|i| {
+                let (dir, calls, active, max_active) = (
+                    dir.clone(),
+                    Arc::clone(&calls),
+                    Arc::clone(&active),
+                    Arc::clone(&max_active),
+                );
+                std::thread::spawn(move || {
+                    cache(&dir).get_or_fetch_with_progress("/p", &request(&format!("w{i}")), |_| {
+                        let running = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(running, Ordering::SeqCst);
+                        let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                        let result = if attempt == 1 {
+                            std::thread::sleep(Duration::from_millis(100));
+                            Err::<(Value, usize), String>("elected retry failed".into())
+                        } else {
+                            std::thread::sleep(Duration::from_millis(80));
+                            Ok::<_, String>((json!({"n": 77}), 8))
+                        };
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        result
+                    })
+                })
+            })
+            .collect();
+
+        std::thread::sleep(Duration::from_millis(60));
+        release_owner.wait();
+
+        assert!(owner.join().unwrap().is_err());
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for waiter in waiters {
+            match waiter.join().unwrap() {
+                Ok(value) => {
+                    assert_eq!(value, (json!({"n": 77}), 8));
+                    ok_count += 1;
+                }
+                Err(_) => err_count += 1,
+            }
+        }
+        assert_eq!(err_count, 1, "only the elected retry should observe the second failure");
+        assert_eq!(
+            ok_count, 3,
+            "remaining waiters should recover via the coordinated owner"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "initial owner, elected retry, and one coordinated recovery owner should run live"
+        );
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "retries must stay serialized under the lock when the failure marker is unavailable"
+        );
+        assert_eq!(cache(&dir).get("/p", &request("check")), Some((json!({"n": 77}), 8)));
         assert!(started.elapsed() < Duration::from_secs(5));
         let _ = fs::remove_dir_all(&dir);
     }
