@@ -6,11 +6,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(180);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(120);
+const WARN_CHANNEL_CAPACITY: usize = 64;
+const WARN_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
 #[cfg(unix)]
 const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -55,6 +57,7 @@ impl Writer {
 pub struct AgentClient {
     writer: Mutex<Option<Writer>>,
     replies: Mutex<Receiver<Message>>,
+    warn_flush: Mutex<Arc<WarnFlush>>,
     bootstrap_timeout: Duration,
     /// Not waited for: after `finished`, the per-binary agent only flushes telemetry.
     child: Mutex<Option<Child>>,
@@ -62,6 +65,54 @@ pub struct AgentClient {
     /// per-binary pipe mode if the daemon drops the connection before accepting
     /// the session.
     fallback_program: Option<PathBuf>,
+}
+
+struct WarnFlush {
+    pending: Mutex<usize>,
+    done: Condvar,
+}
+
+impl WarnFlush {
+    fn new() -> Arc<WarnFlush> {
+        Arc::new(WarnFlush {
+            pending: Mutex::new(0),
+            done: Condvar::new(),
+        })
+    }
+
+    fn inc(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *pending += 1;
+    }
+
+    fn dec(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = pending.saturating_sub(1);
+        if *pending == 0 {
+            self.done.notify_all();
+        }
+    }
+
+    fn wait(&self, timeout: Duration) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if *pending == 0 {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        while *pending > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            let (guard, result) = self
+                .done
+                .wait_timeout(pending, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            pending = guard;
+            if result.timed_out() {
+                return;
+            }
+        }
+    }
 }
 
 enum BootstrapError {
@@ -100,11 +151,12 @@ impl AgentClient {
             .map_err(|e| format!("starting {}: {e}", program.display()))?;
         let stdin = child.stdin.take().ok_or("agent has no stdin")?;
         let stdout = child.stdout.take().ok_or("agent has no stdout")?;
-        let replies = spawn_reader(stdout)?;
+        let (replies, warn_flush) = spawn_reader(stdout)?;
 
         Ok(AgentClient {
             writer: Mutex::new(Some(Writer::Pipe(stdin))),
             replies: Mutex::new(replies),
+            warn_flush: Mutex::new(warn_flush),
             bootstrap_timeout: BOOTSTRAP_TIMEOUT,
             child: Mutex::new(Some(child)),
             fallback_program: None,
@@ -117,10 +169,11 @@ impl AgentClient {
         fallback_program: Option<PathBuf>,
     ) -> Result<AgentClient, String> {
         let reader_stream = stream.try_clone().map_err(|e| e.to_string())?;
-        let replies = spawn_reader(reader_stream)?;
+        let (replies, warn_flush) = spawn_reader(reader_stream)?;
         Ok(AgentClient {
             writer: Mutex::new(Some(Writer::Socket(stream))),
             replies: Mutex::new(replies),
+            warn_flush: Mutex::new(warn_flush),
             bootstrap_timeout: BOOTSTRAP_TIMEOUT,
             child: Mutex::new(None),
             fallback_program,
@@ -179,33 +232,74 @@ impl AgentClient {
         let new_writer = pipe.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
         let new_child = pipe.child.lock().unwrap_or_else(|e| e.into_inner()).take();
         let new_replies = pipe.replies.into_inner().unwrap_or_else(|e| e.into_inner());
+        let new_warn_flush = pipe.warn_flush.into_inner().unwrap_or_else(|e| e.into_inner());
         *self.writer.lock().unwrap_or_else(|e| e.into_inner()) = new_writer;
         *self.replies.lock().unwrap_or_else(|e| e.into_inner()) = new_replies;
+        *self.warn_flush.lock().unwrap_or_else(|e| e.into_inner()) = new_warn_flush;
         *self.child.lock().unwrap_or_else(|e| e.into_inner()) = new_child;
         Ok(())
     }
 }
 
-fn spawn_reader<R: std::io::Read + Send + 'static>(reader: R) -> Result<Receiver<Message>, String> {
+fn spawn_reader<R: std::io::Read + Send + 'static>(reader: R) -> Result<(Receiver<Message>, Arc<WarnFlush>), String> {
+    spawn_reader_with(reader, |message| warn!("{message}"))
+}
+
+fn spawn_reader_with<R, F>(reader: R, emit_warn: F) -> Result<(Receiver<Message>, Arc<WarnFlush>), String>
+where
+    R: std::io::Read + Send + 'static,
+    F: Fn(String) + Send + 'static,
+{
     let (replies_tx, replies) = mpsc::channel();
+    let warn_flush = WarnFlush::new();
+    let warn_flush_for_reader = Arc::clone(&warn_flush);
     std::thread::Builder::new()
         .name("dd-test-agent-reader".into())
         .spawn(move || {
+            let mut emit_warn = Some(emit_warn);
+            let mut warn_tx: Option<mpsc::SyncSender<String>> = None;
+            let mut queue_warn = |message: String| {
+                if warn_tx.is_none() {
+                    if let Some(emit) = emit_warn.take() {
+                        let (tx, rx) = mpsc::sync_channel::<String>(WARN_CHANNEL_CAPACITY);
+                        let flush = Arc::clone(&warn_flush_for_reader);
+                        if std::thread::Builder::new()
+                            .name("dd-test-warn".into())
+                            .spawn(move || {
+                                for msg in rx {
+                                    emit(msg);
+                                    flush.dec();
+                                }
+                            })
+                            .is_ok()
+                        {
+                            warn_tx = Some(tx);
+                        }
+                    }
+                }
+                if let Some(tx) = &warn_tx {
+                    warn_flush_for_reader.inc();
+                    if tx.try_send(message).is_err() {
+                        warn_flush_for_reader.dec();
+                    }
+                }
+            };
+
             for line in BufReader::new(reader).lines() {
                 let Ok(line) = line else { return };
                 match Message::decode(&line) {
-                    Ok(Message::Warn(message)) => warn!("{message}"),
+                    Ok(Message::Warn(message)) => queue_warn(message),
                     Ok(message) => {
                         if replies_tx.send(message).is_err() {
                             return;
                         }
                     }
-                    Err(error) => warn!("invalid message from the Datadog test agent: {error}"),
+                    Err(error) => queue_warn(format!("invalid message from the Datadog test agent: {error}")),
                 }
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(replies)
+    Ok((replies, warn_flush))
 }
 
 impl Backend for AgentClient {
@@ -241,7 +335,10 @@ impl Backend for AgentClient {
             writer.close();
         }
         match self.reply(FINISH_TIMEOUT) {
-            Ok(Message::Finished) => {}
+            Ok(Message::Finished) => {
+                let flush = Arc::clone(&self.warn_flush.lock().unwrap_or_else(|e| e.into_inner()));
+                flush.wait(WARN_FLUSH_TIMEOUT);
+            }
             Ok(other) => warn!("unexpected agent reply {other:?}"),
             Err(error) => warn!("test results may be incomplete: {}", reply_error(error, FINISH_TIMEOUT)),
         }
@@ -662,8 +759,31 @@ mod tests {
             Message::Warn("settings failed".into()).encode(),
             Message::Bootstrap(Bootstrap::default()).encode(),
         );
-        let replies = spawn_reader(std::io::Cursor::new(payload)).unwrap();
+        let (warn_tx, warn_rx) = mpsc::channel();
+        let (replies, warn_flush) = spawn_reader_with(std::io::Cursor::new(payload), move |msg| {
+            let _ = warn_tx.send(msg);
+        })
+        .unwrap();
         let reply = replies.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(reply, Message::Bootstrap(Bootstrap::default()));
+        warn_flush.wait(Duration::from_secs(2));
+        assert_eq!(warn_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "settings failed");
+    }
+
+    #[test]
+    fn reader_delivers_finished_while_stderr_is_locked() {
+        let _stderr_guard = std::io::stderr().lock();
+        let payload = format!(
+            "{}\n{}\n",
+            Message::Warn("upload failed".into()).encode(),
+            Message::Finished.encode(),
+        );
+        let (replies, warn_flush) = spawn_reader(std::io::Cursor::new(payload)).unwrap();
+        let reply = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(reply, Message::Finished);
+        // Bounded flush returns promptly even while stderr remains locked.
+        let start = Instant::now();
+        warn_flush.wait(WARN_FLUSH_TIMEOUT);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }
