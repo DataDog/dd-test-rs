@@ -36,11 +36,20 @@ struct MetricBuffer {
     stopped: bool,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct RecordedMetrics {
+    counts: Vec<(&'static str, Vec<String>)>,
+    distributions: Vec<(&'static str, f64, Vec<String>)>,
+}
+
 struct TelemetryInner {
     handle: TelemetryWorkerHandle<NativeCapabilities>,
     contexts: Mutex<HashMap<(&'static str, bool), ContextKey>>,
     buffer: Mutex<MetricBuffer>,
     wake: Condvar,
+    #[cfg(test)]
+    recorded: Mutex<RecordedMetrics>,
 }
 
 impl TelemetryInner {
@@ -222,6 +231,8 @@ impl Telemetry {
                 stopped: false,
             }),
             wake: Condvar::new(),
+            #[cfg(test)]
+            recorded: Mutex::new(RecordedMetrics::default()),
         });
         let flusher = spawn_flusher(Arc::clone(&inner), flush_interval);
         Some(Telemetry {
@@ -231,13 +242,62 @@ impl Telemetry {
     }
 
     pub fn count(&self, name: &'static str, tags: &[&str]) {
+        #[cfg(test)]
+        {
+            let mut sorted: Vec<String> = tags.iter().map(|t| (*t).to_string()).collect();
+            sorted.sort();
+            self.inner
+                .recorded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .counts
+                .push((name, sorted));
+        }
         let tags = parse_tags(tags);
         let mut buffer = self.inner.buffer.lock().unwrap_or_else(|e| e.into_inner());
         *buffer.counts.entry((name, tags)).or_insert(0) += 1;
     }
 
     pub fn distribution(&self, name: &'static str, value: f64, tags: &[&str]) {
+        #[cfg(test)]
+        {
+            let mut sorted: Vec<String> = tags.iter().map(|t| (*t).to_string()).collect();
+            sorted.sort();
+            self.inner
+                .recorded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .distributions
+                .push((name, value, sorted));
+        }
         self.inner.push_distribution(name, value, parse_tags(tags));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded_counts(&self) -> Vec<(&'static str, Vec<String>)> {
+        self.inner
+            .recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .counts
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded_distributions(&self) -> Vec<(&'static str, f64, Vec<String>)> {
+        self.inner
+            .recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .distributions
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_recorded(&self) {
+        let mut recorded = self.inner.recorded.lock().unwrap_or_else(|e| e.into_inner());
+        recorded.counts.clear();
+        recorded.distributions.clear();
     }
 
     fn stop_flusher(&self) {
@@ -343,9 +403,9 @@ fn worker_config(config: &Config) -> Result<libdd_telemetry::config::Config, Str
     Ok(worker_config)
 }
 
-/// Metric tags for a request error, by HTTP status or as a network error.
-pub fn error_tags(status: Option<u16>) -> Vec<String> {
-    match status {
+/// Metric tags for a request error, by HTTP status, timeout, or network error.
+pub fn error_tags(error: &crate::transport::RequestError) -> Vec<String> {
+    match error.status {
         Some(status) if (400..500).contains(&status) => {
             vec![
                 "error_type:status_code_4xx_response".into(),
@@ -359,6 +419,7 @@ pub fn error_tags(status: Option<u16>) -> Vec<String> {
             ]
         }
         Some(_) => vec!["error_type:status_code".into()],
+        None if error.timed_out => vec!["error_type:timeout".into()],
         None => vec!["error_type:network".into()],
     }
 }
@@ -377,7 +438,7 @@ pub fn request<T>(
         t.count(request, &[]);
         t.distribution(request_ms, started.elapsed().as_secs_f64() * 1000.0, &[]);
         if let Err(error) = &result {
-            let tags = error_tags(error.status);
+            let tags = error_tags(error);
             t.count(errors, &tags.iter().map(String::as_str).collect::<Vec<_>>());
         }
     }
@@ -884,5 +945,111 @@ mod tests {
         let values: Vec<f64> = buffer.iter().map(|p| p.value).collect();
         let expected: Vec<f64> = (0..MAX_PENDING_DISTRIBUTIONS).map(|i| i as f64).collect();
         assert_eq!(values, expected);
+    }
+
+    #[test]
+    fn error_tags_distinguishes_timeout_network_and_status_codes() {
+        let timeout = crate::transport::RequestError {
+            status: None,
+            timed_out: true,
+            message: "timed out".into(),
+        };
+        assert_eq!(error_tags(&timeout), vec!["error_type:timeout"]);
+
+        let network = crate::transport::RequestError {
+            status: None,
+            timed_out: false,
+            message: "connection refused".into(),
+        };
+        assert_eq!(error_tags(&network), vec!["error_type:network"]);
+
+        let bad_request = crate::transport::RequestError {
+            status: Some(400),
+            timed_out: false,
+            message: "bad request".into(),
+        };
+        assert_eq!(
+            error_tags(&bad_request),
+            vec!["error_type:status_code_4xx_response", "status_code:400"]
+        );
+
+        let server_error = crate::transport::RequestError {
+            status: Some(503),
+            timed_out: false,
+            message: "unavailable".into(),
+        };
+        assert_eq!(
+            error_tags(&server_error),
+            vec!["error_type:status_code_5xx_response", "status_code:503"]
+        );
+
+        let other_status = crate::transport::RequestError {
+            status: Some(302),
+            timed_out: false,
+            message: "redirect".into(),
+        };
+        assert_eq!(error_tags(&other_status), vec!["error_type:status_code"]);
+    }
+
+    #[test]
+    fn request_reports_timeout_and_network_error_types() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut stream = accept_with_deadline(&listener, deadline).unwrap();
+                let body = read_http_body(&mut stream);
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let is_closing = is_closing_payload(&json);
+                let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+                if is_closing {
+                    break;
+                }
+            }
+        });
+
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("1".into()),
+            "DD_INSTRUMENTATION_TELEMETRY_URL" => Some(format!("http://{addr}")),
+            _ => None,
+        });
+        let telemetry = Telemetry::start(&config, "svc", "test", "1.91.1", "0.3.0").unwrap();
+
+        let _: Result<(), _> = request(
+            Some(&telemetry),
+            "known_tests.request",
+            "known_tests.request_ms",
+            "known_tests.request_errors",
+            || {
+                Err(crate::transport::RequestError {
+                    status: None,
+                    timed_out: true,
+                    message: "timed out".into(),
+                })
+            },
+        );
+        let _: Result<(), _> = request(
+            Some(&telemetry),
+            "known_tests.request",
+            "known_tests.request_ms",
+            "known_tests.request_errors",
+            || {
+                Err(crate::transport::RequestError {
+                    status: None,
+                    timed_out: false,
+                    message: "refused".into(),
+                })
+            },
+        );
+
+        let counts = telemetry.recorded_counts();
+        assert!(counts.contains(&("known_tests.request_errors", vec!["error_type:timeout".into()])));
+        assert!(counts.contains(&("known_tests.request_errors", vec!["error_type:network".into()])));
+
+        telemetry.stop();
+        server.join().unwrap();
     }
 }
