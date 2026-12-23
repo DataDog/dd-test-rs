@@ -13,59 +13,28 @@ use libdd_telemetry::metrics::ContextKey;
 use libdd_telemetry::worker::{TelemetryWorkerBuilder, TelemetryWorkerFlavor, TelemetryWorkerHandle};
 use libdd_types::tag::Tag;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const REQUEST_TIMEOUT_MS: u64 = 2000;
+const COUNT_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
+const MIN_FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 
-pub struct Telemetry {
-    handle: TelemetryWorkerHandle<NativeCapabilities>,
-    contexts: Mutex<HashMap<(&'static str, bool), ContextKey>>,
-    counts: Mutex<HashMap<(&'static str, Vec<Tag>), u64>>,
+struct CountBuffer {
+    counts: HashMap<(&'static str, Vec<Tag>), u64>,
+    stopped: bool,
 }
 
-impl Telemetry {
-    pub fn start(
-        config: &Config,
-        service: &str,
-        env: &str,
-        rustc_version: &str,
-        library_version: &str,
-    ) -> Option<Telemetry> {
-        if !config.telemetry_enabled {
-            return None;
-        }
-        let mut builder = TelemetryWorkerBuilder::new_fetch_host(
-            service.to_string(),
-            "rust".to_string(),
-            rustc_version.to_string(),
-            library_version.to_string(),
-        );
-        builder.application.env = Some(env.to_string());
-        builder.flavor = TelemetryWorkerFlavor::Full;
-        builder.config = match worker_config(config) {
-            Ok(worker_config) => worker_config,
-            Err(error) => {
-                debug!("telemetry is disabled: {error}");
-                return None;
-            }
-        };
-        let handle = match builder.run::<NativeCapabilities>() {
-            Ok(handle) => handle,
-            Err(error) => {
-                debug!("telemetry is disabled: {error}");
-                return None;
-            }
-        };
-        let _ = handle.send_start();
-        Some(Telemetry {
-            handle,
-            contexts: Mutex::new(HashMap::new()),
-            counts: Mutex::new(HashMap::new()),
-        })
-    }
+struct TelemetryInner {
+    handle: TelemetryWorkerHandle<NativeCapabilities>,
+    contexts: Mutex<HashMap<(&'static str, bool), ContextKey>>,
+    counts: Mutex<CountBuffer>,
+    wake: Condvar,
+}
 
+impl TelemetryInner {
     fn context_key(&self, name: &'static str, distribution: bool) -> ContextKey {
         let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
         *contexts.entry((name, distribution)).or_insert_with(|| {
@@ -86,11 +55,7 @@ impl Telemetry {
         }
     }
 
-    fn flush_counts(&self) {
-        let counts = {
-            let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *counts)
-        };
+    fn push_counts(&self, counts: HashMap<(&'static str, Vec<Tag>), u64>) {
         for ((name, tags), count) in counts {
             if count > 0 {
                 self.push_point(name, false, count as f64, tags);
@@ -98,23 +63,164 @@ impl Telemetry {
         }
     }
 
+    fn flush_counts(&self) {
+        let counts = {
+            let mut buffer = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut buffer.counts)
+        };
+        self.push_counts(counts);
+    }
+}
+
+pub struct Telemetry {
+    inner: Arc<TelemetryInner>,
+    flusher: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Telemetry {
+    pub fn start(
+        config: &Config,
+        service: &str,
+        env: &str,
+        rustc_version: &str,
+        library_version: &str,
+    ) -> Option<Telemetry> {
+        if !config.telemetry_enabled {
+            return None;
+        }
+        let worker_config = match worker_config(config) {
+            Ok(worker_config) => worker_config,
+            Err(error) => {
+                debug!("telemetry is disabled: {error}");
+                return None;
+            }
+        };
+        let flush_interval = worker_config
+            .telemetry_heartbeat_interval
+            .min(COUNT_FLUSH_INTERVAL)
+            .max(MIN_FLUSH_INTERVAL);
+        Self::start_with_worker_config(
+            worker_config,
+            flush_interval,
+            service,
+            env,
+            rustc_version,
+            library_version,
+        )
+    }
+
+    fn start_with_worker_config(
+        worker_config: libdd_telemetry::config::Config,
+        flush_interval: Duration,
+        service: &str,
+        env: &str,
+        rustc_version: &str,
+        library_version: &str,
+    ) -> Option<Telemetry> {
+        let mut builder = TelemetryWorkerBuilder::new_fetch_host(
+            service.to_string(),
+            "rust".to_string(),
+            rustc_version.to_string(),
+            library_version.to_string(),
+        );
+        builder.application.env = Some(env.to_string());
+        builder.flavor = TelemetryWorkerFlavor::Full;
+        builder.config = worker_config;
+        let handle = match builder.run::<NativeCapabilities>() {
+            Ok(handle) => handle,
+            Err(error) => {
+                debug!("telemetry is disabled: {error}");
+                return None;
+            }
+        };
+        let _ = handle.send_start();
+        let inner = Arc::new(TelemetryInner {
+            handle,
+            contexts: Mutex::new(HashMap::new()),
+            counts: Mutex::new(CountBuffer {
+                counts: HashMap::new(),
+                stopped: false,
+            }),
+            wake: Condvar::new(),
+        });
+        let flusher = spawn_flusher(Arc::clone(&inner), flush_interval);
+        Some(Telemetry {
+            inner,
+            flusher: Mutex::new(flusher),
+        })
+    }
+
     pub fn count(&self, name: &'static str, tags: &[&str]) {
         let tags = parse_tags(tags);
-        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        *counts.entry((name, tags)).or_insert(0) += 1;
+        let mut buffer = self.inner.counts.lock().unwrap_or_else(|e| e.into_inner());
+        *buffer.counts.entry((name, tags)).or_insert(0) += 1;
     }
 
     pub fn distribution(&self, name: &'static str, value: f64, tags: &[&str]) {
-        self.push_point(name, true, value, parse_tags(tags));
+        self.inner.push_point(name, true, value, parse_tags(tags));
+    }
+
+    fn stop_flusher(&self) {
+        {
+            let mut buffer = self.inner.counts.lock().unwrap_or_else(|e| e.into_inner());
+            buffer.stopped = true;
+        }
+        self.inner.wake.notify_all();
+        if let Some(flusher) = self.flusher.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = flusher.join();
+        }
     }
 
     /// Sends what is buffered. Waits at most one second, since every test
     /// binary pays this wait when the telemetry endpoint is unreachable.
     pub fn stop(&self) {
-        self.flush_counts();
-        let _ = self.handle.send_stop();
-        self.handle
+        self.stop_flusher();
+        self.inner.flush_counts();
+        let _ = self.inner.handle.send_stop();
+        self.inner
+            .handle
             .wait_for_shutdown_deadline(Instant::now() + SHUTDOWN_TIMEOUT);
+    }
+}
+
+impl Drop for Telemetry {
+    fn drop(&mut self) {
+        self.stop_flusher();
+    }
+}
+
+fn spawn_flusher(inner: Arc<TelemetryInner>, flush_interval: Duration) -> Option<JoinHandle<()>> {
+    match thread::Builder::new()
+        .name("dd-test-telemetry-flush".into())
+        .spawn(move || {
+            let mut next_flush = Instant::now() + flush_interval;
+            let mut buffer = inner.counts.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if buffer.stopped {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= next_flush {
+                    let drained = std::mem::take(&mut buffer.counts);
+                    drop(buffer);
+                    inner.push_counts(drained);
+                    next_flush = Instant::now() + flush_interval;
+                    buffer = inner.counts.lock().unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                let remaining = next_flush.saturating_duration_since(now);
+                let (guard, _) = inner
+                    .wake
+                    .wait_timeout(buffer, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                buffer = guard;
+            }
+        }) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            debug!("telemetry periodic flusher disabled: {error}");
+            None
+        }
     }
 }
 
@@ -260,12 +366,56 @@ mod tests {
         }
     }
 
+    fn accept_with_deadline(listener: &TcpListener, deadline: Instant) -> Result<TcpStream, String> {
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("failed to set listener nonblocking: {error}"))?;
+        loop {
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for telemetry connection".into());
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .map_err(|error| format!("failed to set stream blocking: {error}"))?;
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .map_err(|error| format!("failed to set stream read timeout: {error}"))?;
+                    return Ok(stream);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(format!("failed to accept telemetry connection: {error}")),
+            }
+        }
+    }
+
+    fn is_closing_payload(json: &serde_json::Value) -> bool {
+        json.get("request_type").and_then(|v| v.as_str()) == Some("app-closing")
+            || json.get("payload").and_then(|v| v.as_array()).is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("request_type").and_then(|v| v.as_str()) == Some("app-closing"))
+            })
+    }
+
     #[test]
     fn telemetry_goes_to_the_intake() {
         assert_eq!(
             url(&[("DD_API_KEY", "k"), ("DD_SITE", "datadoghq.eu")]),
             "https://instrumentation-telemetry-intake.datadoghq.eu/api/v2/apmtelemetry"
         );
+    }
+
+    #[test]
+    fn bounded_mock_intake_times_out_promptly_when_idle() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let started = Instant::now();
+        let err = accept_with_deadline(&listener, started + Duration::from_millis(50)).unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -278,16 +428,13 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut bodies = Vec::new();
             let mut first = true;
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut stream = accept_with_deadline(&listener, deadline)
+                    .unwrap_or_else(|err| panic!("timed out waiting for telemetry shutdown: {err}"));
                 let body = read_http_body(&mut stream);
                 let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                let is_closing = json.get("request_type").and_then(|v| v.as_str()) == Some("app-closing")
-                    || json.get("payload").and_then(|v| v.as_array()).is_some_and(|items| {
-                        items
-                            .iter()
-                            .any(|item| item.get("request_type").and_then(|v| v.as_str()) == Some("app-closing"))
-                    });
+                let is_closing = is_closing_payload(&json);
                 if first {
                     first = false;
                     startup_seen_tx.send(()).unwrap();
@@ -361,5 +508,89 @@ mod tests {
         );
         assert_eq!(totals.get(&finished_key).copied(), Some(NORMAL_TESTS as f64));
         assert_eq!(totals.get(&finished_retry_key).copied(), Some(RETRY_TESTS as f64));
+    }
+
+    #[test]
+    fn flushes_aggregated_counts_before_shutdown_without_double_counting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_metrics_tx, first_metrics_rx) = mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            let mut pre_stop_totals = HashMap::new();
+            let mut notified = false;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut stream = accept_with_deadline(&listener, deadline)
+                    .unwrap_or_else(|err| panic!("timed out waiting for telemetry shutdown: {err}"));
+                let body = read_http_body(&mut stream);
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let is_closing = is_closing_payload(&json);
+                let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+                if !is_closing && !notified {
+                    collect_series(&json, &mut pre_stop_totals);
+                    if !pre_stop_totals.is_empty() {
+                        notified = true;
+                        let _ = first_metrics_tx.send(pre_stop_totals.clone());
+                    }
+                }
+                bodies.push(json);
+                if is_closing {
+                    break;
+                }
+            }
+            bodies
+        });
+
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("1".into()),
+            "DD_INSTRUMENTATION_TELEMETRY_URL" => Some(format!("http://{addr}")),
+            _ => None,
+        });
+        let mut wconfig = worker_config(&config).unwrap();
+        wconfig.set_heartbeat_interval(Duration::from_millis(150));
+        let telemetry =
+            Telemetry::start_with_worker_config(wconfig, Duration::from_millis(50), "svc", "test", "1.91.1", "0.3.0")
+                .unwrap();
+
+        for _ in 0..25 {
+            telemetry.count("event_created", &["test_framework:libtest", "event_type:test"]);
+            telemetry.count("event_finished", &["test_framework:libtest", "event_type:test"]);
+        }
+
+        // Wait until a heartbeat upload delivers the first batch before stop() is called.
+        let before_stop = first_metrics_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        for _ in 0..10 {
+            telemetry.count("event_created", &["test_framework:libtest", "event_type:test"]);
+        }
+        for _ in 0..5 {
+            telemetry.count("event_finished", &["test_framework:libtest", "event_type:test"]);
+        }
+
+        telemetry.stop();
+        let bodies = server.join().unwrap();
+
+        let mut totals = HashMap::new();
+        for body in &bodies {
+            collect_series(body, &mut totals);
+        }
+
+        let created_key = (
+            "event_created".to_string(),
+            vec!["event_type:test".to_string(), "test_framework:libtest".to_string()],
+        );
+        let finished_key = (
+            "event_finished".to_string(),
+            vec!["event_type:test".to_string(), "test_framework:libtest".to_string()],
+        );
+
+        assert_eq!(before_stop.get(&created_key).copied(), Some(25.0));
+        assert_eq!(before_stop.get(&finished_key).copied(), Some(25.0));
+        assert_eq!(totals.get(&created_key).copied(), Some(35.0));
+        assert_eq!(totals.get(&finished_key).copied(), Some(30.0));
     }
 }
