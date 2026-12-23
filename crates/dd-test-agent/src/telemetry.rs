@@ -12,7 +12,7 @@ use libdd_telemetry::data::metrics::{MetricNamespace, MetricType};
 use libdd_telemetry::metrics::ContextKey;
 use libdd_telemetry::worker::{TelemetryWorkerBuilder, TelemetryWorkerFlavor, TelemetryWorkerHandle};
 use libdd_types::tag::Tag;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,16 +21,25 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const REQUEST_TIMEOUT_MS: u64 = 2000;
 const COUNT_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 const MIN_FLUSH_INTERVAL: Duration = Duration::from_millis(10);
+const FLUSH_RETRY_DELAY: Duration = Duration::from_millis(5);
+const MAX_PENDING_DISTRIBUTIONS: usize = 4_096;
 
-struct CountBuffer {
+struct PendingDistribution {
+    name: &'static str,
+    value: f64,
+    tags: Vec<Tag>,
+}
+
+struct MetricBuffer {
     counts: HashMap<(&'static str, Vec<Tag>), u64>,
+    distributions: VecDeque<PendingDistribution>,
     stopped: bool,
 }
 
 struct TelemetryInner {
     handle: TelemetryWorkerHandle<NativeCapabilities>,
     contexts: Mutex<HashMap<(&'static str, bool), ContextKey>>,
-    counts: Mutex<CountBuffer>,
+    buffer: Mutex<MetricBuffer>,
     wake: Condvar,
 }
 
@@ -48,27 +57,104 @@ impl TelemetryInner {
         })
     }
 
-    fn push_point(&self, name: &'static str, distribution: bool, value: f64, tags: Vec<Tag>) {
-        let key = self.context_key(name, distribution);
-        if !self.handle.try_add_point(value, &key, tags) {
-            debug!("telemetry metric point dropped: {name}");
+    fn push_distribution(&self, name: &'static str, value: f64, tags: Vec<Tag>) {
+        let key = self.context_key(name, true);
+        if self.handle.try_add_point(value, &key, tags.clone()) {
+            return;
         }
+        let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        if buffer.distributions.len() >= MAX_PENDING_DISTRIBUTIONS {
+            debug!("telemetry distribution point dropped (buffer full): {name}");
+            return;
+        }
+        buffer
+            .distributions
+            .push_back(PendingDistribution { name, value, tags });
     }
 
-    fn push_counts(&self, counts: HashMap<(&'static str, Vec<Tag>), u64>) {
-        for ((name, tags), count) in counts {
-            if count > 0 {
-                self.push_point(name, false, count as f64, tags);
+    /// Attempts to enqueue all buffered counts and pending distribution samples.
+    /// Returns `true` when every buffered point was accepted by the worker ring,
+    /// or `false` if the ring was full and the rejected points were retained.
+    fn flush_once(&self) -> bool {
+        let (counts, distributions) = {
+            let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                std::mem::take(&mut buffer.counts),
+                std::mem::take(&mut buffer.distributions),
+            )
+        };
+        if counts.is_empty() && distributions.is_empty() {
+            return true;
+        }
+
+        let mut rejected_counts = Vec::new();
+        let mut rejected_distributions = VecDeque::new();
+        let mut ring_full = false;
+
+        let mut count_iter = counts.into_iter();
+        while let Some(((name, tags), count)) = count_iter.next() {
+            if count == 0 {
+                continue;
+            }
+            let key = self.context_key(name, false);
+            if !self.handle.try_add_point(count as f64, &key, tags.clone()) {
+                ring_full = true;
+                rejected_counts.push(((name, tags), count));
+                rejected_counts.extend(count_iter.filter(|(_, c)| *c > 0));
+                break;
             }
         }
+
+        if ring_full {
+            rejected_distributions = distributions;
+        } else {
+            let mut dist_iter = distributions.into_iter();
+            while let Some(point) = dist_iter.next() {
+                let key = self.context_key(point.name, true);
+                if !self.handle.try_add_point(point.value, &key, point.tags.clone()) {
+                    ring_full = true;
+                    rejected_distributions.push_back(point);
+                    rejected_distributions.extend(dist_iter);
+                    break;
+                }
+            }
+        }
+
+        if !ring_full {
+            return true;
+        }
+
+        let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        for ((name, tags), count) in rejected_counts {
+            *buffer.counts.entry((name, tags)).or_insert(0) += count;
+        }
+        let mut dropped = 0usize;
+        for point in rejected_distributions.into_iter().rev() {
+            if buffer.distributions.len() >= MAX_PENDING_DISTRIBUTIONS {
+                dropped += 1;
+                continue;
+            }
+            buffer.distributions.push_front(point);
+        }
+        if dropped > 0 {
+            debug!("telemetry distribution points dropped (buffer full): {dropped}");
+        }
+        false
     }
 
-    fn flush_counts(&self) {
-        let counts = {
-            let mut buffer = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut buffer.counts)
-        };
-        self.push_counts(counts);
+    fn flush_until(&self, deadline: Instant) {
+        loop {
+            if self.flush_once() {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                debug!("telemetry flush timed out before shutdown");
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            thread::sleep(FLUSH_RETRY_DELAY.min(remaining));
+        }
     }
 }
 
@@ -137,8 +223,9 @@ impl Telemetry {
         let inner = Arc::new(TelemetryInner {
             handle,
             contexts: Mutex::new(HashMap::new()),
-            counts: Mutex::new(CountBuffer {
+            buffer: Mutex::new(MetricBuffer {
                 counts: HashMap::new(),
+                distributions: VecDeque::new(),
                 stopped: false,
             }),
             wake: Condvar::new(),
@@ -152,17 +239,17 @@ impl Telemetry {
 
     pub fn count(&self, name: &'static str, tags: &[&str]) {
         let tags = parse_tags(tags);
-        let mut buffer = self.inner.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buffer = self.inner.buffer.lock().unwrap_or_else(|e| e.into_inner());
         *buffer.counts.entry((name, tags)).or_insert(0) += 1;
     }
 
     pub fn distribution(&self, name: &'static str, value: f64, tags: &[&str]) {
-        self.inner.push_point(name, true, value, parse_tags(tags));
+        self.inner.push_distribution(name, value, parse_tags(tags));
     }
 
     fn stop_flusher(&self) {
         {
-            let mut buffer = self.inner.counts.lock().unwrap_or_else(|e| e.into_inner());
+            let mut buffer = self.inner.buffer.lock().unwrap_or_else(|e| e.into_inner());
             buffer.stopped = true;
         }
         self.inner.wake.notify_all();
@@ -174,12 +261,15 @@ impl Telemetry {
     /// Sends what is buffered. Waits at most one second, since every test
     /// binary pays this wait when the telemetry endpoint is unreachable.
     pub fn stop(&self) {
+        self.stop_with_timeout(SHUTDOWN_TIMEOUT);
+    }
+
+    fn stop_with_timeout(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
         self.stop_flusher();
-        self.inner.flush_counts();
+        self.inner.flush_until(deadline);
         let _ = self.inner.handle.send_stop();
-        self.inner
-            .handle
-            .wait_for_shutdown_deadline(Instant::now() + SHUTDOWN_TIMEOUT);
+        self.inner.handle.wait_for_shutdown_deadline(deadline);
     }
 }
 
@@ -194,18 +284,17 @@ fn spawn_flusher(inner: Arc<TelemetryInner>, flush_interval: Duration) -> Option
         .name("dd-test-telemetry-flush".into())
         .spawn(move || {
             let mut next_flush = Instant::now() + flush_interval;
-            let mut buffer = inner.counts.lock().unwrap_or_else(|e| e.into_inner());
+            let mut buffer = inner.buffer.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if buffer.stopped {
                     break;
                 }
                 let now = Instant::now();
                 if now >= next_flush {
-                    let drained = std::mem::take(&mut buffer.counts);
                     drop(buffer);
-                    inner.push_counts(drained);
+                    let _ = inner.flush_once();
                     next_flush = Instant::now() + flush_interval;
-                    buffer = inner.counts.lock().unwrap_or_else(|e| e.into_inner());
+                    buffer = inner.buffer.lock().unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
                 let remaining = next_flush.saturating_duration_since(now);
@@ -597,5 +686,169 @@ mod tests {
         assert_eq!(before_stop.get(&finished_key).copied(), Some(25.0));
         assert_eq!(totals.get(&created_key).copied(), Some(35.0));
         assert_eq!(totals.get(&finished_key).copied(), Some(30.0));
+    }
+
+    fn collect_sketches(value: &serde_json::Value, out: &mut std::collections::HashSet<(String, Vec<String>)>) {
+        if value.get("request_type").and_then(|v| v.as_str()) == Some("message-batch") {
+            if let Some(items) = value.get("payload").and_then(|v| v.as_array()) {
+                for item in items {
+                    collect_sketches(item, out);
+                }
+            }
+            return;
+        }
+        if value.get("request_type").and_then(|v| v.as_str()) != Some("sketches") {
+            return;
+        }
+        let Some(series) = value
+            .get("payload")
+            .and_then(|v| v.get("series"))
+            .and_then(|v| v.as_array())
+        else {
+            return;
+        };
+        for entry in series {
+            let Some(name) = entry.get("metric").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let mut tags: Vec<String> = entry
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|t| t.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            tags.sort();
+            out.insert((name.to_string(), tags));
+        }
+    }
+
+    #[test]
+    fn preserves_counts_and_distributions_when_worker_ring_is_full() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (startup_seen_tx, startup_seen_rx) = mpsc::channel();
+        let (release_startup_tx, release_startup_rx) = mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            let mut first = true;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut stream = accept_with_deadline(&listener, deadline)
+                    .unwrap_or_else(|err| panic!("timed out waiting for telemetry shutdown: {err}"));
+                let body = read_http_body(&mut stream);
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let is_closing = is_closing_payload(&json);
+                if first {
+                    first = false;
+                    startup_seen_tx.send(()).unwrap();
+                    release_startup_rx.recv().unwrap();
+                }
+                let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+                bodies.push(json);
+                if is_closing {
+                    break;
+                }
+            }
+            bodies
+        });
+
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("1".into()),
+            "DD_INSTRUMENTATION_TELEMETRY_URL" => Some(format!("http://{addr}")),
+            _ => None,
+        });
+        let mut wconfig = worker_config(&config).unwrap();
+        wconfig.set_heartbeat_interval(Duration::from_millis(150));
+        let telemetry =
+            Telemetry::start_with_worker_config(wconfig, Duration::from_millis(25), "svc", "test", "1.91.1", "0.3.0")
+                .unwrap();
+
+        // Hold the worker on the startup HTTP response so it cannot drain its 2,048-slot ring.
+        startup_seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Fill the 2,048-slot ring, then overflow with tagged distribution samples.
+        for _ in 0..2_048 {
+            telemetry.distribution("endpoint_payload.bytes", 1.0, &["batch:fill"]);
+        }
+        for _ in 0..50 {
+            telemetry.distribution("endpoint_payload.bytes", 42.0, &["batch:overflow"]);
+        }
+        for _ in 0..50 {
+            telemetry.count("event_created", &["test_framework:libtest", "event_type:test"]);
+            telemetry.count("event_finished", &["test_framework:libtest", "event_type:test"]);
+        }
+
+        // Let periodic flushes run while the worker ring is still full, exercising
+        // rejection retention for both counter totals and overflow distribution samples.
+        std::thread::sleep(Duration::from_millis(80));
+
+        release_startup_tx.send(()).unwrap();
+        telemetry.stop();
+
+        let bodies = server.join().unwrap();
+        let mut totals = HashMap::new();
+        let mut sketches = std::collections::HashSet::new();
+        for body in &bodies {
+            collect_series(body, &mut totals);
+            collect_sketches(body, &mut sketches);
+        }
+
+        let created_key = (
+            "event_created".to_string(),
+            vec!["event_type:test".to_string(), "test_framework:libtest".to_string()],
+        );
+        let finished_key = (
+            "event_finished".to_string(),
+            vec!["event_type:test".to_string(), "test_framework:libtest".to_string()],
+        );
+
+        assert_eq!(totals.get(&created_key).copied(), Some(50.0));
+        assert_eq!(totals.get(&finished_key).copied(), Some(50.0));
+        assert!(sketches.contains(&("endpoint_payload.bytes".to_string(), vec!["batch:fill".to_string()])));
+        assert!(sketches.contains(&("endpoint_payload.bytes".to_string(), vec!["batch:overflow".to_string()])));
+    }
+
+    #[test]
+    fn stop_honors_shutdown_deadline_when_worker_ring_stays_full() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (startup_seen_tx, startup_seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = accept_with_deadline(&listener, deadline).unwrap();
+            let _ = read_http_body(&mut stream);
+            startup_seen_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("1".into()),
+            "DD_INSTRUMENTATION_TELEMETRY_URL" => Some(format!("http://{addr}")),
+            _ => None,
+        });
+        let telemetry = Telemetry::start(&config, "svc", "test", "1.91.1", "0.3.0").unwrap();
+        startup_seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        for _ in 0..2_100 {
+            telemetry.distribution("endpoint_payload.bytes", 1.0, &[]);
+        }
+        telemetry.count("event_created", &["test_framework:libtest", "event_type:test"]);
+
+        let started = Instant::now();
+        telemetry.stop_with_timeout(Duration::from_millis(150));
+        let elapsed = started.elapsed();
+
+        let _ = release_tx.send(());
+        server.join().unwrap();
+
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "stop exceeded shutdown deadline: {elapsed:?}"
+        );
     }
 }
