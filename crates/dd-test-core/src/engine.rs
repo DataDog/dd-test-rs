@@ -160,6 +160,7 @@ struct Summary {
 pub struct Session {
     backend: Box<dyn Backend>,
     repo_root: Option<PathBuf>,
+    trace_agent_url: Option<String>,
     runner_attempt: Option<RunnerAttempt>,
     auto_test_retries: Option<AutoTestRetries>,
     atr_admitted: AtomicU32,
@@ -171,6 +172,15 @@ pub struct Session {
     summary: Mutex<Summary>,
 }
 
+/// Execution metadata passed to each test attempt, including pre-generated Datadog IDs
+/// so the harness can bind them to thread-local context while the test body executes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttemptContext {
+    pub execution: u32,
+    pub trace_id: u64,
+    pub span_id: u64,
+}
+
 impl Session {
     pub fn start(hello: &Hello, backend: Box<dyn Backend>) -> Result<Session, String> {
         let bootstrap: Bootstrap = backend.bootstrap(hello)?;
@@ -178,6 +188,7 @@ impl Session {
         panics::install_hook();
         Ok(Session {
             repo_root: bootstrap.repo_root.map(PathBuf::from),
+            trace_agent_url: bootstrap.trace_agent_url,
             runner_attempt: bootstrap.runner_attempt,
             atr_admitted: AtomicU32::new(0),
             auto_test_retries: bootstrap.auto_test_retries,
@@ -193,6 +204,10 @@ impl Session {
 
     pub fn repo_root(&self) -> Option<&std::path::Path> {
         self.repo_root.as_deref()
+    }
+
+    pub fn trace_agent_url(&self) -> Option<&str> {
+        self.trace_agent_url.as_deref()
     }
 
     /// Decides how every selected test runs. `tests` must be the tests selected
@@ -270,7 +285,7 @@ impl Session {
         let Action::Skip { reason, disabled } = &plan.action else {
             return;
         };
-        let mut record = self.record(test, plan, now_nanos());
+        let mut record = self.record(test, plan, now_nanos(), new_id(), new_id());
         record.tags.insert("test.status".into(), "skip".into());
         record.tags.insert("test.skip_reason".into(), reason.clone());
         record.tags.insert("test.final_status".into(), "skip".into());
@@ -288,7 +303,7 @@ impl Session {
         test: &TestInfo,
         plan: &TestPlan,
         retryable: bool,
-        attempt: &mut dyn FnMut(u32) -> AttemptExecution,
+        attempt: &mut dyn FnMut(AttemptContext) -> AttemptExecution,
     ) -> RawResult {
         let props = plan.properties;
         let mode = match &self.test_management {
@@ -308,7 +323,13 @@ impl Session {
         loop {
             panics::clear();
             executions += 1;
-            let executed = attempt(executions);
+            let trace_id = new_id();
+            let span_id = new_id();
+            let executed = attempt(AttemptContext {
+                execution: executions,
+                trace_id,
+                span_id,
+            });
             let failure = classify(&test.should_panic, &executed.outcome);
             let passed = failure.is_none();
             any_pass |= passed;
@@ -334,7 +355,7 @@ impl Session {
                     },
                 };
 
-            let mut record = self.record(test, plan, executed.start);
+            let mut record = self.record(test, plan, executed.start, trace_id, span_id);
             record.duration = executed.duration.as_nanos() as i64;
             let tags = &mut record.tags;
             tags.insert("test.status".into(), if passed { "pass" } else { "fail" }.into());
@@ -418,7 +439,7 @@ impl Session {
         self.atr_admitted.fetch_add(1, Ordering::SeqCst) < budget
     }
 
-    fn record(&self, test: &TestInfo, plan: &TestPlan, start: i64) -> TestRecord {
+    fn record(&self, test: &TestInfo, plan: &TestPlan, start: i64, trace_id: u64, span_id: u64) -> TestRecord {
         let mut tags = BTreeMap::new();
         if plan.is_new {
             tags.insert("test.is_new".to_string(), "true".to_string());
@@ -434,8 +455,8 @@ impl Session {
             tags.insert("test.test_management.is_attempt_to_fix".to_string(), "true".to_string());
         }
         TestRecord {
-            trace_id: new_id(),
-            span_id: new_id(),
+            trace_id,
+            span_id,
             suite: test.suite.clone(),
             name: test.name.clone(),
             source_file: test.source_file.clone(),
@@ -454,6 +475,7 @@ impl Session {
         if self.finished.swap(true, Ordering::SeqCst) {
             return;
         }
+        crate::context::flush_all();
         self.backend.finish(Finish {
             efd_faulty: self.efd_faulty.load(Ordering::Relaxed),
         });
@@ -915,7 +937,7 @@ mod tests {
         assert_eq!((executions("first"), executions("second")), (3, 1));
     }
 
-    fn panic_error(attempt: &mut dyn FnMut(u32) -> AttemptExecution) -> ErrorInfo {
+    fn panic_error(attempt: &mut dyn FnMut(AttemptContext) -> AttemptExecution) -> ErrorInfo {
         let recorder = Arc::new(Recorder::default());
         let session = Session::start(&hello(), Box::new(Arc::clone(&recorder))).unwrap();
         let test = info("panics");
@@ -1172,8 +1194,8 @@ mod tests {
         let test = info("flaky");
         let plan = session.plan(std::slice::from_ref(&test)).remove(0);
         let mut numbered = Vec::new();
-        let result = session.run(&test, &plan, true, &mut |execution| {
-            numbered.push(execution);
+        let result = session.run(&test, &plan, true, &mut |ctx| {
+            numbered.push(ctx.execution);
             ran(Ok(Err("fails".into())))
         });
         assert_eq!(numbered, [1, 2, 3]);

@@ -46,6 +46,7 @@ pub struct Request {
 pub struct Built {
     pub dir: PathBuf,
     pub rlib: PathBuf,
+    pub host: Option<String>,
 }
 
 struct Cache {
@@ -77,6 +78,7 @@ impl Cache {
         Some(Built {
             dir: self.dir.clone(),
             rlib: self.rlib.clone(),
+            host: None,
         })
     }
 
@@ -119,6 +121,7 @@ pub fn ensure(request: &Request) -> Result<Built, String> {
         .ok_or("cannot read the rustc release")?
         .trim()
         .to_string();
+    let host = rustc_host(&version);
     let key_input = format!(
         "{version}\n{:?}\n{:?}\n{}\n{}\n{SOURCE_HASH:x}",
         request.target,
@@ -129,9 +132,20 @@ pub fn ensure(request: &Request) -> Result<Built, String> {
     let key = format!("{:016x}", fnv(key_input.as_bytes()));
 
     let cache = Cache::new(&request.cache_dir, key);
-    ensure_with(&cache, WAIT_TIMEOUT, |staging| {
+    let mut built = ensure_with(&cache, WAIT_TIMEOUT, |staging| {
         build(request, staging, &cache.key, &release)
-    })
+    })?;
+    built.host = host;
+    Ok(built)
+}
+
+fn rustc_host(version_output: &str) -> Option<String> {
+    version_output
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
 }
 
 fn ensure_with(cache: &Cache, timeout: Duration, build: impl Fn(&Path) -> Result<(), String>) -> Result<Built, String> {
@@ -205,6 +219,7 @@ fn ensure_published(cache: &Cache, build: &impl Fn(&Path) -> Result<(), String>)
     Ok(Built {
         dir: cache.dir.canonicalize().unwrap_or_else(|_| cache.dir.clone()),
         rlib: cache.rlib.canonicalize().unwrap_or_else(|_| cache.rlib.clone()),
+        host: None,
     })
 }
 
@@ -1276,5 +1291,15 @@ mod tests {
         assert!(target.is_dir());
         assert!(!stale.exists(), "the only stale staging directory is removed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_rustc_host_triple_from_verbose_version() {
+        let gnu = "rustc 1.88.0 (abc 2025-06-26)\nbinary: rustc\nhost: x86_64-unknown-linux-gnu\nrelease: 1.88.0\n";
+        let musl = "rustc 1.88.0 (abc 2025-06-26)\nhost: aarch64-unknown-linux-musl\nrelease: 1.88.0\n";
+        assert_eq!(rustc_host(gnu).as_deref(), Some("x86_64-unknown-linux-gnu"));
+        assert_eq!(rustc_host(musl).as_deref(), Some("aarch64-unknown-linux-musl"));
+        assert_eq!(rustc_host("release: 1.88.0\n"), None);
+        assert_eq!(rustc_host("host:   \n"), None);
     }
 }

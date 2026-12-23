@@ -8,6 +8,7 @@
 //! and git metadata, backend requests, event encoding and transport.
 
 pub mod api;
+pub mod apm_receiver;
 pub mod ci;
 mod codeowners;
 pub mod config;

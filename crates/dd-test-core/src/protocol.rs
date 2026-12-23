@@ -37,6 +37,9 @@ pub struct Bootstrap {
     pub auto_test_retries: Option<AutoTestRetries>,
     pub early_flake_detection: Option<EarlyFlakeDetection>,
     pub test_management: Option<TestManagement>,
+    /// Local APM trace receiver URL served by `dd-test-agent` so in-process APM tracers
+    /// route test-time spans through Test Optimization intake instead of a Datadog Agent.
+    pub trace_agent_url: Option<String>,
 }
 
 /// The attempt of an outer test runner, such as `cargo nextest run --retries`,
@@ -243,6 +246,9 @@ impl Message {
                         ]),
                     ));
                 }
+                if let Some(url) = &b.trace_agent_url {
+                    body.push(("trace_agent_url", s(url)));
+                }
                 ("bootstrap", body)
             }
             Message::Test(t) => {
@@ -367,6 +373,7 @@ impl Message {
                     auto_test_retries: atr,
                     early_flake_detection: efd,
                     test_management: tm,
+                    trace_agent_url: str_field("trace_agent_url"),
                 })
             }
             "test" => {
@@ -480,6 +487,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             }),
+            trace_agent_url: Some("http://127.0.0.1:43210".into()),
         }));
         round_trip(Message::Bootstrap(Bootstrap::default()));
         round_trip(Message::Test(TestRecord {

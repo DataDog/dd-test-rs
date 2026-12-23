@@ -2223,3 +2223,217 @@ fn reports_no_code_owners_without_a_codeowners_file() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn exports_apm_correlation_symbols_and_forwards_flushed_spans() {
+    let repo = TempRepo::new("apm-correlation");
+    std::fs::write(
+        repo.dir.join("Cargo.toml"),
+        "[package]\nname = \"apm-hook-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(repo.dir.join("src/module.rs"));
+    let _ = std::fs::remove_dir_all(repo.dir.join("tests"));
+    std::fs::write(
+        repo.dir.join("src/lib.rs"),
+        r#"
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::Mutex;
+
+extern "C" {
+    fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+}
+
+// RTLD_DEFAULT is NULL on glibc Linux and -2isize on macOS.
+#[cfg(target_os = "macos")]
+const RTLD_DEFAULT: *mut std::ffi::c_void = -2isize as *mut std::ffi::c_void;
+#[cfg(not(target_os = "macos"))]
+const RTLD_DEFAULT: *mut std::ffi::c_void = std::ptr::null_mut();
+
+type CurrentContextFn = unsafe extern "C" fn(abi_version: u32, trace_id_out: *mut u64, span_id_out: *mut u64) -> bool;
+type RegisterFlushFn = unsafe extern "C" fn(abi_version: u32, flush_fn: extern "C" fn()) -> bool;
+type TraceAgentUrlFn = unsafe extern "C" fn(abi_version: u32, url_out: *mut *const u8, url_len_out: *mut usize) -> bool;
+
+static PENDING: Mutex<Option<(String, u64, u64)>> = Mutex::new(None);
+
+fn encode_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.push(0xcf);
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+fn encode_str(buf: &mut Vec<u8>, s: &str) {
+    assert!(s.len() < 32);
+    buf.push(0xa0 | (s.len() as u8));
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn encode_v04_payload(trace_id: u64, parent_id: u64) -> Vec<u8> {
+    // msgpack: [[{ "service": "demo", "name": "op", "resource": "GET /x", "trace_id": ..., "span_id": 999, "parent_id": ... }]]
+    let mut b = Vec::new();
+    b.push(0x91); // outer array len 1
+    b.push(0x91); // inner chunk len 1
+    b.push(0x86); // map len 6
+    encode_str(&mut b, "service");
+    encode_str(&mut b, "demo");
+    encode_str(&mut b, "name");
+    encode_str(&mut b, "op");
+    encode_str(&mut b, "resource");
+    encode_str(&mut b, "GET /x");
+    encode_str(&mut b, "trace_id");
+    encode_u64(&mut b, trace_id);
+    encode_str(&mut b, "span_id");
+    encode_u64(&mut b, 999);
+    encode_str(&mut b, "parent_id");
+    encode_u64(&mut b, parent_id);
+    b
+}
+
+fn encode_v1_payload(trace_id: u64, parent_id: u64) -> Vec<u8> {
+    // V1 msgpack payload: { 11 (chunks): [{ 6 (trace_id): bin16, 4 (spans): [{ 1: "demo", 2: "v1.op", 3: "POST /v1", 4: 1000, 5: parent_id, 6: 1700000000000000000 }] }] }
+    let mut b = Vec::new();
+    b.push(0x81); // payload map len 1
+    b.push(11); // CHUNKS
+    b.push(0x91); // chunks array len 1
+    b.push(0x82); // chunk map len 2
+    b.push(6); // TRACE_ID
+    b.push(0xc4); // bin8
+    b.push(16);
+    b.extend_from_slice(&(trace_id as u128).to_be_bytes());
+    b.push(4); // SPANS
+    b.push(0x91); // spans array len 1
+    b.push(0x86); // span map len 6
+    b.push(1); // SERVICE
+    encode_str(&mut b, "demo");
+    b.push(2); // NAME
+    encode_str(&mut b, "v1.op");
+    b.push(3); // RESOURCE
+    encode_str(&mut b, "POST /v1");
+    b.push(4); // SPAN_ID
+    encode_u64(&mut b, 1000);
+    b.push(5); // PARENT_ID
+    encode_u64(&mut b, parent_id);
+    b.push(6); // START
+    encode_u64(&mut b, 1_700_000_000_000_000_000);
+    b
+}
+
+fn post_payload(addr: &str, path: &str, payload: &[u8]) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/msgpack\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.write_all(payload).unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected receiver response for {path}: {resp}");
+}
+
+extern "C" fn flush_to_receiver() {
+    let Some((url, trace_id, parent_id)) = PENDING.lock().unwrap().take() else {
+        return;
+    };
+    let addr = url.strip_prefix("http://").unwrap();
+    post_payload(addr, "/v0.4/traces", &encode_v04_payload(trace_id, parent_id));
+    post_payload(addr, "/v1.0/traces", &encode_v1_payload(trace_id, parent_id));
+}
+
+#[test]
+fn correlates_via_dlsym_and_flushes_at_session_end() {
+    unsafe {
+        let ctx_ptr = dlsym(RTLD_DEFAULT, c"dd_test_rs_harness_v1_current_context".as_ptr());
+        assert!(!ctx_ptr.is_null(), "dd_test_rs_harness_v1_current_context not exported");
+        let flush_ptr = dlsym(RTLD_DEFAULT, c"dd_test_rs_harness_v1_register_flush".as_ptr());
+        assert!(!flush_ptr.is_null(), "dd_test_rs_harness_v1_register_flush not exported");
+        let url_ptr = dlsym(RTLD_DEFAULT, c"dd_test_rs_harness_v1_trace_agent_url".as_ptr());
+        assert!(!url_ptr.is_null(), "dd_test_rs_harness_v1_trace_agent_url not exported");
+
+        let get_ctx: CurrentContextFn = std::mem::transmute(ctx_ptr);
+        let reg_flush: RegisterFlushFn = std::mem::transmute(flush_ptr);
+        let get_url: TraceAgentUrlFn = std::mem::transmute(url_ptr);
+
+        let mut trace_id = 0u64;
+        let mut span_id = 0u64;
+        assert!(!get_ctx(99, &mut trace_id, &mut span_id), "wrong ABI version must fail");
+        assert!(get_ctx(1, &mut trace_id, &mut span_id));
+        assert_ne!(trace_id, 0);
+        assert_ne!(span_id, 0);
+
+        let mut ptr: *const u8 = std::ptr::null();
+        let mut len: usize = 0;
+        assert!(get_url(1, &mut ptr, &mut len));
+        let url = std::str::from_utf8(std::slice::from_raw_parts(ptr, len))
+            .unwrap()
+            .to_string();
+        assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+        assert_eq!(
+            std::env::var("DD_TRACE_AGENT_URL").as_deref(),
+            Ok(url.as_str()),
+            "dd-test-harness must set DD_TRACE_AGENT_URL to the sidecar receiver URL"
+        );
+
+        *PENDING.lock().unwrap() = Some((url, trace_id, span_id));
+        assert!(reg_flush(1, flush_to_receiver));
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let run = repo.run(&["test", "--quiet"]);
+    assert!(
+        run.output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.output.stdout),
+        String::from_utf8_lossy(&run.output.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while events_of(&run.recorded.lock().unwrap().events, "test_session_end").is_empty() {
+        assert!(Instant::now() < deadline, "test_session_end was not reported");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let recorded = run.recorded.lock().unwrap();
+    let tests = events_of(&recorded.events, "test");
+    let spans = events_of(&recorded.events, "span");
+    assert!(!tests.is_empty(), "expected at least 1 test event: {tests:?}");
+    assert_eq!(
+        spans.len(),
+        tests.len() * 2,
+        "expected one V0.4 + one V1 flushed APM span per test execution (including retries): tests={tests:?}\nspans={spans:?}"
+    );
+
+    // Every test execution (both initial in-process run and out-of-process EFD retries)
+    // must have both a V0.4 and a V1 correlated APM span routed through /api/v2/citestcycle.
+    for test in &tests {
+        let trace_id = &test["content"]["trace_id"];
+        let span_id = &test["content"]["span_id"];
+        let v04 = spans
+            .iter()
+            .find(|s| {
+                &s["content"]["trace_id"] == trace_id
+                    && &s["content"]["parent_id"] == span_id
+                    && s["content"]["span_id"] == 999
+            })
+            .unwrap_or_else(|| panic!("no V0.4 correlated APM span for test {test:?}; spans={spans:?}"));
+        assert_eq!(v04["version"], 1);
+        assert_eq!(v04["content"]["resource"], "GET /x");
+        assert!(v04["content"].get("test_session_id").is_none());
+
+        let v1 = spans
+            .iter()
+            .find(|s| {
+                &s["content"]["trace_id"] == trace_id
+                    && &s["content"]["parent_id"] == span_id
+                    && s["content"]["span_id"] == 1000
+            })
+            .unwrap_or_else(|| panic!("no V1 correlated APM span for test {test:?}; spans={spans:?}"));
+        assert_eq!(v1["version"], 1);
+        assert_eq!(v1["content"]["name"], "v1.op");
+        assert_eq!(v1["content"]["resource"], "POST /v1");
+        assert!(v1["content"].get("test_session_id").is_none());
+    }
+}

@@ -11,6 +11,7 @@
 #[macro_use]
 pub mod log;
 pub mod backend;
+pub mod context;
 pub mod engine;
 pub mod env;
 pub mod ids;

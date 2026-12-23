@@ -121,12 +121,18 @@ fn injection(rustc: &OsString, args: &[OsString]) -> Option<Vec<OsString>> {
     match harness::ensure(&request) {
         Ok(built) => {
             debug(format!("{crate_name}: using harness {}", built.rlib.display()));
-            Some(vec![
+            let mut extra: Vec<OsString> = vec![
                 "--extern".into(),
                 format!("test={}", built.rlib.display()).into(),
                 "-L".into(),
                 format!("dependency={}", built.dir.display()).into(),
-            ])
+            ];
+            let target = effective_target(request.target.as_deref(), built.host.as_deref());
+            if exports_dynamic_symbols(target) {
+                extra.push("-C".into());
+                extra.push(export_dynamic_link_arg(&args).into());
+            }
+            Some(extra)
         }
         Err(error) => {
             eprintln!(
@@ -135,6 +141,69 @@ fn injection(rustc: &OsString, args: &[OsString]) -> Option<Vec<OsString>> {
             None
         }
     }
+}
+
+/// Resolves the effective compilation target from an explicit `--target` flag or the selected
+/// `rustc`'s host triple.
+fn effective_target<'a>(explicit: Option<&'a str>, rustc_host: Option<&'a str>) -> Option<&'a str> {
+    explicit.or(rustc_host)
+}
+
+/// Whether the test binary target uses a GNU/ELF dynamic linker where `dlsym(RTLD_DEFAULT, ...)`
+/// only resolves symbols explicitly exported to `.dynsym`.
+fn exports_dynamic_symbols(target: Option<&str>) -> bool {
+    match target {
+        Some(triple) => triple.contains("linux") && !triple.contains("musl"),
+        None => cfg!(all(target_os = "linux", not(target_env = "musl"))),
+    }
+}
+
+/// Returns the `-C link-arg=...` value to export dynamic symbols for the configured linker.
+///
+/// Direct ELF linkers (`ld`, `ld.lld`, `rust-lld`, etc.) expect `--export-dynamic` directly,
+/// whereas compiler drivers (`cc`, `gcc`, `clang`, `gnu-lld-cc`, etc.) expect `-Wl,--export-dynamic`.
+fn export_dynamic_link_arg(args: &[String]) -> &'static str {
+    let direct = match codegen_value(args, "linker-flavor") {
+        Some(flavor) => matches!(flavor, "gnu" | "gnu-lld" | "ld" | "ld.lld" | "lld" | "unix"),
+        None => codegen_value(args, "linker").is_some_and(is_direct_linker_name),
+    };
+    if direct {
+        "link-arg=--export-dynamic"
+    } else {
+        "link-arg=-Wl,--export-dynamic"
+    }
+}
+
+/// Returns the last value configured for a rustc `-C <key>=<value>` / `--codegen <key>=<value>` option.
+fn codegen_value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    let mut found = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let opt = if arg == "-C" || arg == "--codegen" {
+            iter.next().map(String::as_str)
+        } else {
+            arg.strip_prefix("-C").or_else(|| arg.strip_prefix("--codegen="))
+        };
+        if let Some(value) = opt.and_then(|o| o.strip_prefix(&prefix)) {
+            found = Some(value);
+        }
+    }
+    found
+}
+
+fn is_direct_linker_name(linker: &str) -> bool {
+    let name = linker.rsplit(['/', '\\']).next().unwrap_or(linker);
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    matches!(
+        name,
+        "ld" | "ld.bfd" | "ld.gold" | "ld.lld" | "lld" | "rust-lld" | "mold" | "wild"
+    ) || name.starts_with("ld.lld-")
+        || name.starts_with("lld-")
+        || name.ends_with("-ld")
+        || name.ends_with("-ld.bfd")
+        || name.ends_with("-ld.gold")
+        || name.ends_with("-ld.lld")
 }
 
 fn value(args: &[String], flag: &str) -> Option<String> {
@@ -413,5 +482,125 @@ mod tests {
         ] {
             assert!(!uses_custom_test_runner(source), "{source}");
         }
+    }
+
+    #[test]
+    fn exports_dynamic_symbols_resolves_explicit_and_rustc_host_targets() {
+        // Without explicit --target, the selected rustc's host triple decides whether
+        // dynamic symbol export is needed (critical when a musl wrapper drives a GNU rustc).
+        assert!(exports_dynamic_symbols(effective_target(
+            None,
+            Some("x86_64-unknown-linux-gnu")
+        )));
+        assert!(exports_dynamic_symbols(effective_target(
+            None,
+            Some("aarch64-unknown-linux-gnu")
+        )));
+        assert!(!exports_dynamic_symbols(effective_target(
+            None,
+            Some("x86_64-unknown-linux-musl")
+        )));
+        assert!(!exports_dynamic_symbols(effective_target(
+            None,
+            Some("aarch64-apple-darwin")
+        )));
+        assert!(!exports_dynamic_symbols(effective_target(
+            None,
+            Some("x86_64-pc-windows-msvc")
+        )));
+
+        // Explicit --target overrides the rustc host triple in both directions.
+        assert!(!exports_dynamic_symbols(effective_target(
+            Some("x86_64-unknown-linux-musl"),
+            Some("x86_64-unknown-linux-gnu")
+        )));
+        assert!(exports_dynamic_symbols(effective_target(
+            Some("aarch64-unknown-linux-gnu"),
+            Some("x86_64-unknown-linux-musl")
+        )));
+    }
+
+    #[test]
+    fn export_dynamic_link_arg_matches_linker_flavor_and_direct_linkers() {
+        // Default (compiler driver) uses -Wl,--export-dynamic.
+        assert_eq!(
+            export_dynamic_link_arg(&strings(&["--test", "src/lib.rs"])),
+            "link-arg=-Wl,--export-dynamic"
+        );
+        assert_eq!(
+            export_dynamic_link_arg(&strings(&["-C", "linker=clang", "-C", "link-arg=-fuse-ld=lld"])),
+            "link-arg=-Wl,--export-dynamic"
+        );
+        assert_eq!(
+            export_dynamic_link_arg(&strings(&["-C", "linker=x86_64-linux-gnu-gcc"])),
+            "link-arg=-Wl,--export-dynamic"
+        );
+        assert_eq!(
+            export_dynamic_link_arg(&strings(&["-C", "linker-flavor=gnu-lld-cc"])),
+            "link-arg=-Wl,--export-dynamic"
+        );
+        assert_eq!(
+            export_dynamic_link_arg(&strings(&["-Clinker-flavor=gcc"])),
+            "link-arg=-Wl,--export-dynamic"
+        );
+
+        // Explicit direct-linker flavors use --export-dynamic without -Wl,.
+        for args in [
+            &["-C", "linker=rust-lld", "-C", "linker-flavor=ld.lld"][..],
+            &["-Clinker-flavor=ld.lld"][..],
+            &["-C", "linker-flavor=gnu-lld"][..],
+            &["-C", "linker-flavor=gnu"][..],
+            &["-C", "linker-flavor=ld"][..],
+            &["--codegen", "linker-flavor=ld.lld"][..],
+            &["--codegen=linker-flavor=gnu-lld"][..],
+        ] {
+            assert_eq!(
+                export_dynamic_link_arg(&strings(args)),
+                "link-arg=--export-dynamic",
+                "{args:?}"
+            );
+        }
+
+        // Direct linker binaries without an explicit linker-flavor also get --export-dynamic.
+        for args in [
+            &["-C", "linker=rust-lld"][..],
+            &["-Clinker=/usr/bin/ld.lld"][..],
+            &["-C", "linker=/usr/bin/ld.lld-18"][..],
+            &["-C", "linker=ld"][..],
+            &["-C", "linker=ld.bfd"][..],
+            &["-C", "linker=ld.gold"][..],
+            &["-C", "linker=mold"][..],
+            &["-C", "linker=x86_64-linux-gnu-ld.bfd"][..],
+        ] {
+            assert_eq!(
+                export_dynamic_link_arg(&strings(args)),
+                "link-arg=--export-dynamic",
+                "{args:?}"
+            );
+        }
+
+        // Explicit linker-flavor overrides linker binary heuristic, and last flag wins.
+        assert_eq!(
+            export_dynamic_link_arg(&strings(&[
+                "-C",
+                "linker=rust-lld",
+                "-C",
+                "linker-flavor=ld.lld",
+                "-C",
+                "linker-flavor=gnu-lld-cc",
+            ])),
+            "link-arg=-Wl,--export-dynamic"
+        );
+        assert_eq!(
+            export_dynamic_link_arg(&strings(&[
+                "-C",
+                "linker=cc",
+                "-C",
+                "linker-flavor=gnu-cc",
+                "-C",
+                "linker-flavor=ld.lld",
+            ])),
+            "link-arg=--export-dynamic"
+        );
     }
 }
