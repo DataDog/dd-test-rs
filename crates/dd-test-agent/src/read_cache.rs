@@ -96,16 +96,39 @@ struct Entry {
     response: Value,
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct Lock {
     pid: u32,
     created_at: i64,
     nonce: u64,
+    #[serde(default)]
+    heartbeat: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LockToken {
+    pid: u32,
+    nonce: u64,
+    heartbeat: u64,
+}
+
+impl Lock {
+    fn same_owner(&self, other: &Lock) -> bool {
+        self.pid == other.pid && self.nonce == other.nonce
+    }
+
+    fn token(&self) -> LockToken {
+        LockToken {
+            pid: self.pid,
+            nonce: self.nonce,
+            heartbeat: self.heartbeat,
+        }
+    }
 }
 
 enum Acquire {
     Owner(Lock),
-    Held,
+    Held(Option<LockToken>),
     Bypass,
 }
 
@@ -134,10 +157,46 @@ impl ReadCache {
         request: &Value,
         live: impl FnOnce() -> Result<(Value, usize), E>,
     ) -> Result<(Value, usize), E> {
+        self.get_or_fetch_with_progress(endpoint, request, |_| live())
+    }
+
+    /// Like [`ReadCache::get_or_fetch`], but gives `live` a heartbeat callback
+    /// to signal progress while holding the lock. Waiters remain attached as
+    /// long as the owner advances the heartbeat within `WAIT_TIMEOUT`, up to
+    /// `STALE_AFTER`.
+    pub fn get_or_fetch_with_progress<E>(
+        &self,
+        endpoint: &str,
+        request: &Value,
+        live: impl FnOnce(&mut dyn FnMut()) -> Result<(Value, usize), E>,
+    ) -> Result<(Value, usize), E> {
+        self.get_or_fetch_with_timeout(endpoint, request, WAIT_TIMEOUT, STALE_AFTER, live)
+    }
+
+    /// Reads a cached response without acquiring a lock.
+    pub fn get(&self, endpoint: &str, request: &Value) -> Option<(Value, usize)> {
+        self.read(&self.key(endpoint, request), self.ttl)
+    }
+
+    /// Stores a response in the cache without acquiring a lock.
+    pub fn put(&self, endpoint: &str, request: &Value, response: &Value, bytes: usize) {
+        if create_dir(&self.dir).is_ok() {
+            self.write(&self.key(endpoint, request), self.ttl, response, bytes);
+        }
+    }
+
+    fn get_or_fetch_with_timeout<E>(
+        &self,
+        endpoint: &str,
+        request: &Value,
+        stall_timeout: Duration,
+        max_wait: Duration,
+        live: impl FnOnce(&mut dyn FnMut()) -> Result<(Value, usize), E>,
+    ) -> Result<(Value, usize), E> {
         let key = self.key(endpoint, request);
         if let Err(error) = create_dir(&self.dir) {
             debug!("read_cache: bypass [endpoint:{endpoint} error:{error}]");
-            return live();
+            return live(&mut || {});
         }
         if let Some(hit) = self.read(&key, self.ttl) {
             debug!("read_cache: hit [endpoint:{endpoint} key:{key}]");
@@ -145,18 +204,28 @@ impl ReadCache {
         }
         let lock_path = self.dir.join(format!("{key}.lock"));
         let started = Instant::now();
+        let mut last_progress = started;
+        let mut last_seen_lock: Option<LockToken> = None;
         let mut backoff = INITIAL_BACKOFF;
         let mut waiting = false;
         loop {
             match acquire(&lock_path, waiting) {
-                Acquire::Owner(lock) => {
+                Acquire::Owner(mut lock) => {
                     let result = match self.read(&key, self.ttl) {
                         Some(hit) => {
                             debug!("read_cache: hit [endpoint:{endpoint} key:{key}]");
                             Ok(hit)
                         }
                         None => {
-                            let result = live();
+                            let mut heartbeat = || {
+                                lock.heartbeat = lock.heartbeat.saturating_add(1);
+                                if let Err(error) = refresh(&lock_path, &lock) {
+                                    debug!(
+                                        "read_cache: heartbeat failed [endpoint:{endpoint} key:{key} error:{error}]"
+                                    );
+                                }
+                            };
+                            let result = live(&mut heartbeat);
                             if let Ok((response, bytes)) = &result {
                                 self.write(&key, self.ttl, response, *bytes);
                             }
@@ -173,16 +242,25 @@ impl ReadCache {
                 }
                 Acquire::Bypass => {
                     debug!("read_cache: lock bypass [endpoint:{endpoint} key:{key}]");
-                    return live();
+                    return live(&mut || {});
                 }
-                Acquire::Held => waiting = true,
+                Acquire::Held(token) => {
+                    waiting = true;
+                    if let Some(token) = token {
+                        if last_seen_lock != Some(token) {
+                            last_seen_lock = Some(token);
+                            last_progress = Instant::now();
+                        }
+                    }
+                }
             }
-            if started.elapsed() >= WAIT_TIMEOUT {
+            if last_progress.elapsed() >= stall_timeout || started.elapsed() >= max_wait {
                 debug!(
-                    "read_cache: waiter fallback [endpoint:{endpoint} key:{key} waited:{:?}]",
-                    started.elapsed()
+                    "read_cache: waiter fallback [endpoint:{endpoint} key:{key} waited:{:?} idle:{:?}]",
+                    started.elapsed(),
+                    last_progress.elapsed()
                 );
-                return live();
+                return live(&mut || {});
             }
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -201,7 +279,7 @@ impl ReadCache {
                     "read_cache: waiter fallback [endpoint:{endpoint} key:{key} waited:{:?}]",
                     started.elapsed()
                 );
-                return live();
+                return live(&mut || {});
             }
         }
     }
@@ -349,6 +427,7 @@ fn acquire(path: &Path, waiting: bool) -> Acquire {
         pid: std::process::id(),
         created_at: now_nanos(),
         nonce: new_id(),
+        heartbeat: 0,
     };
     if !waiting {
         match try_lock(path, &lock) {
@@ -358,11 +437,14 @@ fn acquire(path: &Path, waiting: bool) -> Acquire {
         }
     }
     match fs::read(path) {
-        Ok(current) if is_stale(&current) => take_over(path, &current, lock),
+        Ok(current) => match serde_json::from_slice::<Lock>(&current) {
+            Ok(existing) if !lock_is_stale(&existing) => Acquire::Held(Some(existing.token())),
+            _ => take_over(path, &current, lock),
+        },
         // A lock this agent cannot read would otherwise hold it back for the
         // full timeout on every miss.
         Err(error) if error.kind() != ErrorKind::NotFound => Acquire::Bypass,
-        _ => Acquire::Held,
+        Err(_) => Acquire::Held(None),
     }
 }
 
@@ -372,11 +454,15 @@ fn acquire(path: &Path, waiting: bool) -> Acquire {
 fn take_over(path: &Path, stale: &[u8], lock: Lock) -> Acquire {
     let _guard = match takeover_guard(&path.with_extension("takeover")) {
         Ok(Some(guard)) => guard,
-        Ok(None) => return Acquire::Held,
+        Ok(None) => return Acquire::Held(None),
         Err(_) => return Acquire::Bypass,
     };
     if fs::read(path).ok().as_deref() != Some(stale) {
-        return Acquire::Held;
+        let token = fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Lock>(&bytes).ok())
+            .map(|l| l.token());
+        return Acquire::Held(token);
     }
     debug!("read_cache: owner gone, taking over [lock:{}]", path.display());
     replace(path, &lock).map_or(Acquire::Bypass, |()| Acquire::Owner(lock))
@@ -460,21 +546,33 @@ fn temp_path(lock_path: &Path) -> PathBuf {
     lock_path.with_extension(format!("tmp.{}.{:x}", std::process::id(), new_id()))
 }
 
-/// A lock is stale when it is unreadable, its owner no longer runs, or it is
-/// older than any request. Locks are published complete, so an unreadable lock
-/// has no owner.
-fn is_stale(content: &[u8]) -> bool {
-    match serde_json::from_slice::<Lock>(content) {
-        Ok(lock) => !process_alive(lock.pid) || now_nanos() - lock.created_at > STALE_AFTER.as_nanos() as i64,
-        Err(_) => true,
+/// A lock is stale when its owner no longer runs or it is older than any
+/// request.
+fn lock_is_stale(lock: &Lock) -> bool {
+    !process_alive(lock.pid) || now_nanos() - lock.created_at > STALE_AFTER.as_nanos() as i64
+}
+
+fn refresh(path: &Path, lock: &Lock) -> std::io::Result<()> {
+    let _guard = match takeover_guard(&path.with_extension("takeover")) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::Unsupported => None,
+        Err(error) => return Err(error),
+    };
+    let current = fs::read(path)
+        .ok()
+        .and_then(|text| serde_json::from_slice::<Lock>(&text).ok());
+    if current.as_ref().is_some_and(|c| c.same_owner(lock)) {
+        replace(path, lock)?;
     }
+    Ok(())
 }
 
 fn release(path: &Path, lock: &Lock) {
     let current = fs::read(path)
         .ok()
         .and_then(|text| serde_json::from_slice::<Lock>(&text).ok());
-    if current.as_ref() == Some(lock) {
+    if current.as_ref().is_some_and(|c| c.same_owner(lock)) {
         let _ = fs::remove_file(path);
     }
 }
@@ -674,6 +772,7 @@ mod tests {
             pid: std::process::id(),
             created_at: now_nanos(),
             nonce: 1,
+            heartbeat: 0,
         };
         assert!(try_lock(&lock_path, &owner).unwrap());
         let releaser = {
@@ -708,6 +807,7 @@ mod tests {
             pid: dead,
             created_at: now_nanos(),
             nonce: 1,
+            heartbeat: 0,
         };
         assert!(try_lock(&lock_path, &lock).unwrap());
         let calls = AtomicUsize::new(0);
@@ -801,8 +901,9 @@ mod tests {
             pid: std::process::id(),
             created_at: now_nanos(),
             nonce: new_id(),
+            heartbeat: 0,
         };
-        assert!(matches!(take_over(&path, &stale, second), Acquire::Held));
+        assert!(matches!(take_over(&path, &stale, second), Acquire::Held(_)));
         let current: Lock = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(current == first);
         let mut files: Vec<String> = fs::read_dir(&dir)
@@ -814,7 +915,7 @@ mod tests {
 
         fs::write(&path, &stale).unwrap();
         let held = eventually(|| takeover_guard(&path.with_extension("takeover")).unwrap());
-        assert!(matches!(acquire(&path, false), Acquire::Held));
+        assert!(matches!(acquire(&path, false), Acquire::Held(_)));
         assert_eq!(fs::read(&path).unwrap(), stale);
         drop(held);
         eventually(|| matches!(acquire(&path, false), Acquire::Owner(_)).then_some(()));
@@ -855,5 +956,200 @@ mod tests {
         fetch(&cache(&file.join("cache")), &request("a"), &calls).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn heartbeat_keeps_waiters_attached_past_stall_timeout() {
+        let dir = temp_dir("heartbeat-keep-attached");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let owner_entered = Arc::new(Barrier::new(2));
+
+        let owner = {
+            let (dir, calls, owner_entered) = (dir.clone(), Arc::clone(&calls), Arc::clone(&owner_entered));
+            std::thread::spawn(move || {
+                cache(&dir).get_or_fetch_with_timeout(
+                    "/p",
+                    &request("owner"),
+                    Duration::from_millis(80),
+                    Duration::from_secs(5),
+                    |heartbeat| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        owner_entered.wait();
+                        for _ in 0..7 {
+                            std::thread::sleep(Duration::from_millis(30));
+                            heartbeat();
+                        }
+                        Ok::<_, String>((json!({"n": 42}), 9))
+                    },
+                )
+            })
+        };
+
+        owner_entered.wait();
+        let waiter = cache(&dir).get_or_fetch_with_timeout(
+            "/p",
+            &request("waiter"),
+            Duration::from_millis(80),
+            Duration::from_secs(5),
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, String>((json!({"n": 99}), 9))
+            },
+        );
+        assert_eq!(owner.join().unwrap(), Ok((json!({"n": 42}), 9)));
+        assert_eq!(waiter, Ok((json!({"n": 42}), 9)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "waiter must stay attached while owner heartbeats past stall_timeout"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stalled_owner_triggers_waiter_fallback() {
+        let dir = temp_dir("heartbeat-stall-fallback");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let owner_entered = Arc::new(Barrier::new(2));
+        let release_owner = Arc::new(Barrier::new(2));
+
+        let owner = {
+            let (dir, calls, owner_entered, release_owner) = (
+                dir.clone(),
+                Arc::clone(&calls),
+                Arc::clone(&owner_entered),
+                Arc::clone(&release_owner),
+            );
+            std::thread::spawn(move || {
+                cache(&dir).get_or_fetch_with_timeout(
+                    "/p",
+                    &request("owner"),
+                    Duration::from_millis(80),
+                    Duration::from_secs(5),
+                    |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        owner_entered.wait();
+                        release_owner.wait();
+                        Ok::<_, String>((json!({"n": 1}), 7))
+                    },
+                )
+            })
+        };
+
+        owner_entered.wait();
+        let started = Instant::now();
+        let waiter = cache(&dir).get_or_fetch_with_timeout(
+            "/p",
+            &request("waiter"),
+            Duration::from_millis(80),
+            Duration::from_secs(5),
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, String>((json!({"n": 2}), 7))
+            },
+        );
+        let elapsed = started.elapsed();
+        release_owner.wait();
+
+        assert_eq!(owner.join().unwrap(), Ok((json!({"n": 1}), 7)));
+        assert_eq!(waiter, Ok((json!({"n": 2}), 7)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(elapsed >= Duration::from_millis(75), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waiter_respects_max_wait_even_when_owner_heartbeats() {
+        let dir = temp_dir("heartbeat-max-wait");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let owner_entered = Arc::new(Barrier::new(2));
+        let stop_owner = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let owner = {
+            let (dir, calls, owner_entered, stop_owner) = (
+                dir.clone(),
+                Arc::clone(&calls),
+                Arc::clone(&owner_entered),
+                Arc::clone(&stop_owner),
+            );
+            std::thread::spawn(move || {
+                cache(&dir).get_or_fetch_with_timeout(
+                    "/p",
+                    &request("owner"),
+                    Duration::from_millis(80),
+                    Duration::from_millis(160),
+                    |heartbeat| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        owner_entered.wait();
+                        while !stop_owner.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(20));
+                            heartbeat();
+                        }
+                        Ok::<_, String>((json!({"n": 1}), 7))
+                    },
+                )
+            })
+        };
+
+        owner_entered.wait();
+        let started = Instant::now();
+        let waiter = cache(&dir).get_or_fetch_with_timeout(
+            "/p",
+            &request("waiter"),
+            Duration::from_millis(80),
+            Duration::from_millis(160),
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, String>((json!({"n": 2}), 7))
+            },
+        );
+        let elapsed = started.elapsed();
+        stop_owner.store(true, Ordering::SeqCst);
+
+        assert_eq!(owner.join().unwrap(), Ok((json!({"n": 1}), 7)));
+        assert_eq!(waiter, Ok((json!({"n": 2}), 7)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(elapsed >= Duration::from_millis(150), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_does_not_overwrite_taken_over_lock() {
+        let dir = temp_dir("refresh-takeover");
+        create_dir(&dir).unwrap();
+        let path = dir.join("k.lock");
+        let original = Lock {
+            pid: std::process::id(),
+            created_at: now_nanos(),
+            nonce: 1,
+            heartbeat: 0,
+        };
+        let replacement = Lock {
+            pid: std::process::id(),
+            created_at: now_nanos(),
+            nonce: 2,
+            heartbeat: 0,
+        };
+        assert!(try_lock(&path, &replacement).unwrap());
+        let mut stale_owner = original;
+        stale_owner.heartbeat = 1;
+        refresh(&path, &stale_owner).unwrap();
+        let current: Lock = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(current, replacement);
+
+        #[cfg(unix)]
+        {
+            let held = eventually(|| takeover_guard(&path.with_extension("takeover")).unwrap());
+            let mut active = replacement.clone();
+            active.heartbeat = 5;
+            refresh(&path, &active).unwrap();
+            let current: Lock = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(current, replacement, "refresh skips while takeover guard is held");
+            drop(held);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

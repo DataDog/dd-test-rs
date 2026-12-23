@@ -259,15 +259,15 @@ pub fn fetch_known_tests(
     telemetry: Option<&Telemetry>,
 ) -> Result<HashSet<TestKey>, String> {
     let Some(cache) = cache else {
-        return fetch_known_tests_live(transport, ctx, telemetry).map(|(known, _)| known);
+        return fetch_known_tests_live(transport, None, ctx, telemetry, &mut || {}).map(|(known, _)| known);
     };
     // Cache the merged pagination result under one entry so concurrent test
     // binaries coordinate on a single lock and only the owner emits the
     // pagination summary with the full request duration across all pages.
     let cache_key = known_tests_request(ctx, None);
     let mut live_known = None;
-    let (cached, _) = cache.get_or_fetch("/api/v2/ci/libraries/tests", &cache_key, || {
-        let (known, total_bytes) = fetch_known_tests_live(transport, ctx, telemetry)?;
+    let (cached, _) = cache.get_or_fetch_with_progress("/api/v2/ci/libraries/tests", &cache_key, |heartbeat| {
+        let (known, total_bytes) = fetch_known_tests_live(transport, Some(cache), ctx, telemetry, heartbeat)?;
         let encoded = encode_known_tests(&known);
         live_known = Some(known);
         Ok::<_, String>((encoded, total_bytes))
@@ -302,8 +302,10 @@ fn known_tests_request(ctx: &RequestContext, page_info: Option<Value>) -> Value 
 
 fn fetch_known_tests_live(
     transport: &Transport,
+    cache: Option<&ReadCache>,
     ctx: &RequestContext,
     telemetry: Option<&Telemetry>,
+    heartbeat: &mut dyn FnMut(),
 ) -> Result<(HashSet<TestKey>, usize), String> {
     let fetch_started = Instant::now();
     let mut known = HashSet::new();
@@ -317,20 +319,26 @@ fn fetch_known_tests_live(
             None => json!({}),
         };
         let body = known_tests_request(ctx, Some(page_info));
-        let (value, bytes, duration): (Value, usize, Duration) = telemetry::request(
-            telemetry,
-            "known_tests.request",
-            "known_tests.request_ms",
-            "known_tests.request_errors",
-            || transport.post_json_timed("/api/v2/ci/libraries/tests", &body),
-        )
-        .map_err(|e| e.message)?;
-        pages_fetched += 1;
+        let (value, bytes, live_page) =
+            if let Some((cached, bytes)) = cache.and_then(|c| c.get("/api/v2/ci/libraries/tests", &body)) {
+                (cached, bytes, false)
+            } else {
+                let (value, bytes, duration): (Value, usize, Duration) = telemetry::request(
+                    telemetry,
+                    "known_tests.request",
+                    "known_tests.request_ms",
+                    "known_tests.request_errors",
+                    || transport.post_json_timed("/api/v2/ci/libraries/tests", &body),
+                )
+                .map_err(|e| e.message)?;
+                pages_fetched += 1;
+                total_request_duration += duration;
+                if let Some(t) = telemetry {
+                    t.distribution("known_tests.response_bytes", bytes as f64, &[]);
+                }
+                (value, bytes, true)
+            };
         total_bytes += bytes;
-        total_request_duration += duration;
-        if let Some(t) = telemetry {
-            t.distribution("known_tests.response_bytes", bytes as f64, &[]);
-        }
         let attrs = value
             .pointer("/data/attributes")
             .ok_or("known tests response has no data.attributes")?;
@@ -340,23 +348,34 @@ fn fetch_known_tests_live(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let cursor = attrs.pointer("/page_info/cursor").and_then(Value::as_str).unwrap_or("");
-        if !has_next || cursor.is_empty() {
-            if let Some(t) = telemetry {
-                t.distribution("known_tests.response_tests", known.len() as f64, &[]);
-                t.distribution("known_tests.pages_fetched", pages_fetched as f64, &[]);
-                t.distribution(
-                    "known_tests.total_request_ms",
-                    total_request_duration.as_secs_f64() * 1000.0,
-                    &[],
-                );
-                t.distribution(
-                    "known_tests.total_fetch_ms",
-                    fetch_started.elapsed().as_secs_f64() * 1000.0,
-                    &[],
-                );
+        let has_more = has_next && !cursor.is_empty();
+        // Persist completed pages of multi-page responses so a later binary can
+        // resume without re-downloading earlier pages if a subsequent page fails.
+        if live_page && (has_more || page_state.is_some()) {
+            if let Some(cache) = cache {
+                cache.put("/api/v2/ci/libraries/tests", &body, &value, bytes);
+            }
+        }
+        if !has_more {
+            if pages_fetched > 0 {
+                if let Some(t) = telemetry {
+                    t.distribution("known_tests.response_tests", known.len() as f64, &[]);
+                    t.distribution("known_tests.pages_fetched", pages_fetched as f64, &[]);
+                    t.distribution(
+                        "known_tests.total_request_ms",
+                        total_request_duration.as_secs_f64() * 1000.0,
+                        &[],
+                    );
+                    t.distribution(
+                        "known_tests.total_fetch_ms",
+                        fetch_started.elapsed().as_secs_f64() * 1000.0,
+                        &[],
+                    );
+                }
             }
             return Ok((known, total_bytes));
         }
+        heartbeat();
         page_state = Some(cursor.to_string());
     }
     Err("known tests pagination did not finish".into())
@@ -1104,6 +1123,128 @@ mod tests {
         assert!(telemetry.recorded_distributions().is_empty());
         assert_eq!(page1_calls.load(Ordering::SeqCst), 1);
         assert_eq!(page2_calls.load(Ordering::SeqCst), 1);
+
+        telemetry.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_tests_resumes_from_cached_pages_after_later_page_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let page1_calls = Arc::new(AtomicUsize::new(0));
+        let page2_calls = Arc::new(AtomicUsize::new(0));
+        let p1 = Arc::clone(&page1_calls);
+        let p2 = Arc::clone(&page2_calls);
+        let server = MockServer::start(move |path, body| {
+            if path != "/api/v2/ci/libraries/tests" {
+                return (202, json!({}));
+            }
+            match body
+                .pointer("/data/attributes/page_info/page_state")
+                .and_then(Value::as_str)
+            {
+                None => {
+                    p1.fetch_add(1, Ordering::SeqCst);
+                    (
+                        200,
+                        json!({
+                            "data": {
+                                "attributes": {
+                                    "tests": {"m": {"s": ["t1"]}},
+                                    "page_info": {"has_next": true, "cursor": "c2"}
+                                }
+                            }
+                        }),
+                    )
+                }
+                Some("c2") => {
+                    let attempt = p2.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        (400, json!({"error": "temporary failure"}))
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "data": {
+                                    "attributes": {
+                                        "tests": {"m": {"s": ["t2", "t3"]}},
+                                        "page_info": {"has_next": false}
+                                    }
+                                }
+                            }),
+                        )
+                    }
+                }
+                _ => (400, json!({})),
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("dd-test-api-resume-pages-{:x}", new_id()));
+        let config = test_config(&server.url);
+        let cache = test_cache(&dir, &config);
+        let transport = Transport::new(&config, Some(cache.clone())).unwrap();
+        let telemetry = Telemetry::start(&config, "svc", "test", "1.91.1", "0.3.0").unwrap();
+        let ctx = test_context();
+
+        // Attempt 1: page 1 succeeds and is cached, page 2 fails; no pagination summary emitted.
+        assert!(fetch_known_tests(&transport, Some(&cache), &ctx, Some(&telemetry)).is_err());
+        assert_eq!(page1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page2_calls.load(Ordering::SeqCst), 1);
+        let dists = telemetry.recorded_distributions();
+        assert!(!dists.iter().any(|(name, _, _)| *name == "known_tests.pages_fetched"));
+        assert!(!dists.iter().any(|(name, _, _)| *name == "known_tests.total_request_ms"));
+        assert!(!dists.iter().any(|(name, _, _)| *name == "known_tests.total_fetch_ms"));
+        assert!(!dists.iter().any(|(name, _, _)| *name == "known_tests.response_tests"));
+
+        // Attempt 2: reuses cached page 1, fetches only page 2, caches merged result, emits 1 summary.
+        telemetry.clear_recorded();
+        let known = fetch_known_tests(&transport, Some(&cache), &ctx, Some(&telemetry)).unwrap();
+        let expected: HashSet<TestKey> = [
+            TestKey::new("m", "s", "t1"),
+            TestKey::new("m", "s", "t2"),
+            TestKey::new("m", "s", "t3"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(known, expected);
+        assert_eq!(
+            page1_calls.load(Ordering::SeqCst),
+            1,
+            "page 1 must be reused from cache without repeating the HTTP request"
+        );
+        assert_eq!(page2_calls.load(Ordering::SeqCst), 2);
+
+        let counts = telemetry.recorded_counts();
+        let req_count = counts.iter().filter(|(name, _)| *name == "known_tests.request").count();
+        assert_eq!(req_count, 1, "cached page 1 must not emit known_tests.request");
+
+        let dists = telemetry.recorded_distributions();
+        let val = |metric: &str| {
+            dists
+                .iter()
+                .filter(|(name, _, _)| *name == metric)
+                .map(|(_, v, _)| *v)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(val("known_tests.response_bytes").len(), 1);
+        assert_eq!(val("known_tests.pages_fetched"), vec![1.0]);
+        assert_eq!(val("known_tests.response_tests"), vec![3.0]);
+        let req_ms = val("known_tests.total_request_ms");
+        let fetch_ms = val("known_tests.total_fetch_ms");
+        assert_eq!(req_ms.len(), 1);
+        assert_eq!(fetch_ms.len(), 1);
+        assert!(req_ms[0] >= 0.0 && fetch_ms[0] >= req_ms[0]);
+
+        // Attempt 3: hits the merged cache entry and emits zero telemetry.
+        telemetry.clear_recorded();
+        let cached = fetch_known_tests(&transport, Some(&cache), &ctx, Some(&telemetry)).unwrap();
+        assert_eq!(cached, expected);
+        assert_eq!(page1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(page2_calls.load(Ordering::SeqCst), 2);
+        assert!(telemetry.recorded_counts().is_empty());
+        assert!(telemetry.recorded_distributions().is_empty());
 
         telemetry.stop();
         let _ = std::fs::remove_dir_all(&dir);
