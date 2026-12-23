@@ -43,6 +43,7 @@ mod channel {
     pub struct BlockProbe<T>(Arc<Inner<T>>);
 
     pub fn sync_channel<T>(capacity: usize) -> (SyncSender<T>, Receiver<T>) {
+        assert!(capacity > 0, "the test channel requires positive capacity");
         let inner = Arc::new(Inner {
             state: Mutex::new(State {
                 queue: VecDeque::with_capacity(capacity),
@@ -341,5 +342,11 @@ mod tests {
 
         let total: usize = batches_rx.try_iter().sum();
         assert_eq!(total, FLUSH_EVENTS + MAX_QUEUED_EVENTS + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "the test channel requires positive capacity")]
+    fn test_channel_rejects_zero_capacity() {
+        let _ = channel::sync_channel::<()>(0);
     }
 }
