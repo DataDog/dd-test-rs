@@ -4,11 +4,165 @@
 //! Batches events and sends them from a background thread, so reading the
 //! test binary's messages does not wait for each request.
 
+use self::channel::{RecvTimeoutError, SyncSender};
 use crate::event::Span;
 use dd_test_core::warn;
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+#[cfg(not(test))]
+mod channel {
+    pub use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+}
+
+#[cfg(test)]
+mod channel {
+    use std::collections::VecDeque;
+    pub use std::sync::mpsc::RecvTimeoutError;
+    use std::sync::mpsc::{self, SendError, TrySendError};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct State<T> {
+        queue: VecDeque<T>,
+        capacity: usize,
+        sender_closed: bool,
+        receiver_closed: bool,
+        blocked_senders: usize,
+    }
+
+    struct Inner<T> {
+        state: Mutex<State<T>>,
+        not_empty: Condvar,
+        not_full: Condvar,
+        sender_blocked: Condvar,
+    }
+
+    pub struct SyncSender<T>(Arc<Inner<T>>);
+    pub struct Receiver<T>(Arc<Inner<T>>);
+    pub struct BlockProbe<T>(Arc<Inner<T>>);
+
+    pub fn sync_channel<T>(capacity: usize) -> (SyncSender<T>, Receiver<T>) {
+        let inner = Arc::new(Inner {
+            state: Mutex::new(State {
+                queue: VecDeque::with_capacity(capacity),
+                capacity,
+                sender_closed: false,
+                receiver_closed: false,
+                blocked_senders: 0,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            sender_blocked: Condvar::new(),
+        });
+        (SyncSender(Arc::clone(&inner)), Receiver(inner))
+    }
+
+    impl<T> SyncSender<T> {
+        pub fn send(&self, value: T) -> Result<(), SendError<T>> {
+            let mut state = self.0.state.lock().unwrap();
+            while state.queue.len() >= state.capacity && !state.receiver_closed {
+                state.blocked_senders += 1;
+                self.0.sender_blocked.notify_all();
+                state = self.0.not_full.wait(state).unwrap();
+                state.blocked_senders -= 1;
+            }
+            if state.receiver_closed {
+                return Err(SendError(value));
+            }
+            state.queue.push_back(value);
+            self.0.not_empty.notify_one();
+            Ok(())
+        }
+
+        pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+            let mut state = self.0.state.lock().unwrap();
+            if state.receiver_closed {
+                return Err(TrySendError::Disconnected(value));
+            }
+            if state.queue.len() >= state.capacity {
+                return Err(TrySendError::Full(value));
+            }
+            state.queue.push_back(value);
+            self.0.not_empty.notify_one();
+            Ok(())
+        }
+
+        pub fn block_probe(&self) -> BlockProbe<T> {
+            BlockProbe(Arc::clone(&self.0))
+        }
+    }
+
+    impl<T> Drop for SyncSender<T> {
+        fn drop(&mut self) {
+            let mut state = self.0.state.lock().unwrap();
+            state.sender_closed = true;
+            self.0.not_empty.notify_all();
+            self.0.sender_blocked.notify_all();
+        }
+    }
+
+    impl<T> Receiver<T> {
+        pub fn recv(&self) -> Result<T, mpsc::RecvError> {
+            let mut state = self.0.state.lock().unwrap();
+            loop {
+                if let Some(value) = state.queue.pop_front() {
+                    self.0.not_full.notify_one();
+                    return Ok(value);
+                }
+                if state.sender_closed {
+                    return Err(mpsc::RecvError);
+                }
+                state = self.0.not_empty.wait(state).unwrap();
+            }
+        }
+
+        pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+            let deadline = Instant::now() + timeout;
+            let mut state = self.0.state.lock().unwrap();
+            loop {
+                if let Some(value) = state.queue.pop_front() {
+                    self.0.not_full.notify_one();
+                    return Ok(value);
+                }
+                if state.sender_closed {
+                    return Err(RecvTimeoutError::Disconnected);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(RecvTimeoutError::Timeout);
+                }
+                let (next, wait) = self.0.not_empty.wait_timeout(state, remaining).unwrap();
+                state = next;
+                if wait.timed_out() && state.queue.is_empty() && !state.sender_closed {
+                    return Err(RecvTimeoutError::Timeout);
+                }
+            }
+        }
+    }
+
+    impl<T> Drop for Receiver<T> {
+        fn drop(&mut self) {
+            let mut state = self.0.state.lock().unwrap();
+            state.receiver_closed = true;
+            self.0.not_full.notify_all();
+        }
+    }
+
+    impl<T> BlockProbe<T> {
+        pub fn wait_until_blocked(&self, timeout: Duration) -> bool {
+            let state = self.0.state.lock().unwrap();
+            let (state, _) = self
+                .0
+                .sender_blocked
+                .wait_timeout_while(state, timeout, |state| {
+                    state.blocked_senders == 0 && !state.sender_closed
+                })
+                .unwrap();
+            state.blocked_senders > 0
+        }
+    }
+}
 
 pub const FLUSH_EVENTS: usize = 500;
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
@@ -20,8 +174,6 @@ pub const MAX_QUEUED_EVENTS: usize = FLUSH_EVENTS;
 pub struct Uploader {
     sender: Option<SyncSender<Span>>,
     thread: Option<JoinHandle<()>>,
-    #[cfg(test)]
-    on_full: Option<mpsc::Sender<()>>,
 }
 
 impl Uploader {
@@ -35,7 +187,7 @@ impl Uploader {
         flush_interval: Duration,
         mut send: impl FnMut(Vec<Span>) + Send + 'static,
     ) -> Uploader {
-        let (sender, events) = mpsc::sync_channel::<Span>(MAX_QUEUED_EVENTS);
+        let (sender, events) = channel::sync_channel::<Span>(MAX_QUEUED_EVENTS);
         let thread = std::thread::Builder::new()
             .name("dd-test-uploader".into())
             .spawn(move || {
@@ -76,25 +228,11 @@ impl Uploader {
         Uploader {
             sender: Some(sender),
             thread,
-            #[cfg(test)]
-            on_full: None,
         }
     }
 
     pub fn send(&self, span: Span) {
         if let Some(sender) = &self.sender {
-            #[cfg(test)]
-            let span = if let Some(on_full) = &self.on_full {
-                match sender.try_send(span) {
-                    Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => return,
-                    Err(mpsc::TrySendError::Full(span)) => {
-                        let _ = on_full.send(());
-                        span
-                    }
-                }
-            } else {
-                span
-            };
             let _ = sender.send(span);
         }
     }
@@ -112,6 +250,7 @@ impl Uploader {
 mod tests {
     use super::*;
     use crate::event::Kind;
+    use std::sync::mpsc;
 
     fn span() -> Span {
         Span::new(Kind::Test, "libtest.test", "s.t", "svc", 0)
@@ -176,8 +315,7 @@ mod tests {
             _ => panic!("the queue should be full"),
         };
 
-        let (full_tx, full_rx) = mpsc::channel();
-        uploader.on_full = Some(full_tx);
+        let probe = sender.block_probe();
         let (unblocked_tx, unblocked_rx) = mpsc::channel();
         let sender_thread = std::thread::spawn(move || {
             uploader.send(extra);
@@ -185,13 +323,16 @@ mod tests {
             uploader.close();
         });
 
-        // Wait until `Uploader::send` observes the full queue, then confirm it
-        // stays blocked while the callback is still gated.
-        assert_eq!(full_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
-        assert_eq!(
-            unblocked_rx.recv_timeout(Duration::from_millis(50)),
-            Err(RecvTimeoutError::Timeout),
+        // Wait until `Uploader::send` is actually parked inside the full-queue
+        // enqueue call, and confirm it has not returned before releasing the uploader.
+        assert!(
+            probe.wait_until_blocked(Duration::from_secs(5)),
             "Uploader::send should block while the queue is full"
+        );
+        assert_eq!(
+            unblocked_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "Uploader::send should remain blocked while the callback is gated"
         );
 
         release_tx.send(()).unwrap();
