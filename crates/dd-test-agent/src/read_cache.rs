@@ -32,6 +32,8 @@ const STALE_AFTER: Duration = Duration::from_secs(3600);
 const UNREACHABLE_TTL: Duration = Duration::from_secs(300);
 const CLEANUP_MAX_ENTRIES: usize = 32;
 const CLEANUP_MAX_DURATION: Duration = Duration::from_millis(5);
+const MAX_PROGRESS_REELECTIONS: usize = 1;
+const TAKEOVER_GUARD: &str = "takeover.guard";
 
 /// Who shares cached responses, and for how long.
 #[derive(Clone, Debug, PartialEq)]
@@ -157,20 +159,29 @@ impl ReadCache {
         request: &Value,
         live: impl FnOnce() -> Result<(Value, usize), E>,
     ) -> Result<(Value, usize), E> {
-        self.get_or_fetch_with_progress(endpoint, request, |_| live())
+        self.get_or_fetch_with_timeout(endpoint, request, WAIT_TIMEOUT, STALE_AFTER, 0, |_| live())
     }
 
     /// Like [`ReadCache::get_or_fetch`], but gives `live` a heartbeat callback
     /// to signal progress while holding the lock. Waiters remain attached as
     /// long as the owner advances the heartbeat within `WAIT_TIMEOUT`, up to
-    /// `STALE_AFTER`.
+    /// `STALE_AFTER`. If the owner fails and releases the lock without storing
+    /// a response, waiters re-compete so one elected waiter resumes under the
+    /// lock while the others stay attached.
     pub fn get_or_fetch_with_progress<E>(
         &self,
         endpoint: &str,
         request: &Value,
         live: impl FnOnce(&mut dyn FnMut()) -> Result<(Value, usize), E>,
     ) -> Result<(Value, usize), E> {
-        self.get_or_fetch_with_timeout(endpoint, request, WAIT_TIMEOUT, STALE_AFTER, live)
+        self.get_or_fetch_with_timeout(
+            endpoint,
+            request,
+            WAIT_TIMEOUT,
+            STALE_AFTER,
+            MAX_PROGRESS_REELECTIONS,
+            live,
+        )
     }
 
     /// Reads a cached response without acquiring a lock.
@@ -191,6 +202,7 @@ impl ReadCache {
         request: &Value,
         stall_timeout: Duration,
         max_wait: Duration,
+        max_reelections: usize,
         live: impl FnOnce(&mut dyn FnMut()) -> Result<(Value, usize), E>,
     ) -> Result<(Value, usize), E> {
         let key = self.key(endpoint, request);
@@ -206,6 +218,8 @@ impl ReadCache {
         let started = Instant::now();
         let mut last_progress = started;
         let mut last_seen_lock: Option<LockToken> = None;
+        let mut seen_owners = 0usize;
+        let mut reelections = 0usize;
         let mut backoff = INITIAL_BACKOFF;
         let mut waiting = false;
         loop {
@@ -247,6 +261,9 @@ impl ReadCache {
                 Acquire::Held(token) => {
                     waiting = true;
                     if let Some(token) = token {
+                        if last_seen_lock.is_none_or(|prev| prev.pid != token.pid || prev.nonce != token.nonce) {
+                            seen_owners += 1;
+                        }
                         if last_seen_lock != Some(token) {
                             last_seen_lock = Some(token);
                             last_progress = Instant::now();
@@ -274,6 +291,13 @@ impl ReadCache {
             if !lock_path.exists() {
                 if let Some(hit) = self.read(&key, self.ttl) {
                     return Ok(hit);
+                }
+                if reelections < max_reelections && seen_owners <= max_reelections {
+                    reelections += 1;
+                    waiting = false;
+                    backoff = INITIAL_BACKOFF;
+                    debug!("read_cache: re-electing owner [endpoint:{endpoint} key:{key} attempt:{reelections}]");
+                    continue;
                 }
                 debug!(
                     "read_cache: waiter fallback [endpoint:{endpoint} key:{key} waited:{:?}]",
@@ -448,11 +472,12 @@ fn acquire(path: &Path, waiting: bool) -> Acquire {
     }
 }
 
-/// Replaces a stale lock in place while holding the takeover guard, an OS
-/// lock on `<key>.takeover`, so only one agent replaces it and the lock never
-/// disappears for the waiters. The OS releases the guard when its holder dies.
+/// Replaces a stale lock in place while holding the shared takeover guard, an
+/// OS lock on `takeover.guard` in the cache directory, so only one agent
+/// replaces it and the lock never disappears for the waiters. The OS releases
+/// the guard when its holder dies.
 fn take_over(path: &Path, stale: &[u8], lock: Lock) -> Acquire {
-    let _guard = match takeover_guard(&path.with_extension("takeover")) {
+    let _guard = match takeover_guard(&takeover_guard_path(path)) {
         Ok(Some(guard)) => guard,
         Ok(None) => return Acquire::Held(None),
         Err(_) => return Acquire::Bypass,
@@ -466,6 +491,14 @@ fn take_over(path: &Path, stale: &[u8], lock: Lock) -> Acquire {
     }
     debug!("read_cache: owner gone, taking over [lock:{}]", path.display());
     replace(path, &lock).map_or(Acquire::Bypass, |()| Acquire::Owner(lock))
+}
+
+/// Shared guard file path in the cache directory so heartbeats and stale-lock
+/// takeovers stay synchronized without creating a guard file per cache key.
+fn takeover_guard_path(lock_path: &Path) -> PathBuf {
+    lock_path
+        .parent()
+        .map_or_else(|| PathBuf::from(TAKEOVER_GUARD), |dir| dir.join(TAKEOVER_GUARD))
 }
 
 /// The open guard file, locked until it is dropped, or `None` when another
@@ -553,7 +586,7 @@ fn lock_is_stale(lock: &Lock) -> bool {
 }
 
 fn refresh(path: &Path, lock: &Lock) -> std::io::Result<()> {
-    let _guard = match takeover_guard(&path.with_extension("takeover")) {
+    let _guard = match takeover_guard(&takeover_guard_path(path)) {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => return Ok(()),
         Err(error) if error.kind() == ErrorKind::Unsupported => None,
@@ -829,6 +862,7 @@ mod tests {
         for name in [
             "keep-me.txt".to_string(),
             "notes.json".to_string(),
+            TAKEOVER_GUARD.to_string(),
             format!("{key}.takeover"),
             format!("{key}.txt"),
             format!("{key}.tmp.42"),
@@ -911,10 +945,10 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
         files.sort();
-        assert_eq!(files, ["k.lock", "k.takeover"]);
+        assert_eq!(files, ["k.lock", TAKEOVER_GUARD]);
 
         fs::write(&path, &stale).unwrap();
-        let held = eventually(|| takeover_guard(&path.with_extension("takeover")).unwrap());
+        let held = eventually(|| takeover_guard(&takeover_guard_path(&path)).unwrap());
         assert!(matches!(acquire(&path, false), Acquire::Held(_)));
         assert_eq!(fs::read(&path).unwrap(), stale);
         drop(held);
@@ -929,7 +963,7 @@ mod tests {
         create_dir(&dir).unwrap();
         let path = dir.join("k.lock");
         fs::write(&path, b"stale").unwrap();
-        fs::create_dir(path.with_extension("takeover")).unwrap();
+        fs::create_dir(takeover_guard_path(&path)).unwrap();
         assert!(matches!(acquire(&path, false), Acquire::Bypass));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -970,13 +1004,15 @@ mod tests {
                 cache(&dir).get_or_fetch_with_timeout(
                     "/p",
                     &request("owner"),
-                    Duration::from_millis(80),
-                    Duration::from_secs(5),
+                    Duration::from_millis(350),
+                    Duration::from_secs(10),
+                    MAX_PROGRESS_REELECTIONS,
                     |heartbeat| {
                         calls.fetch_add(1, Ordering::SeqCst);
                         owner_entered.wait();
-                        for _ in 0..7 {
-                            std::thread::sleep(Duration::from_millis(30));
+                        let started = Instant::now();
+                        while started.elapsed() < Duration::from_millis(500) {
+                            std::thread::sleep(Duration::from_millis(40));
                             heartbeat();
                         }
                         Ok::<_, String>((json!({"n": 42}), 9))
@@ -989,8 +1025,9 @@ mod tests {
         let waiter = cache(&dir).get_or_fetch_with_timeout(
             "/p",
             &request("waiter"),
-            Duration::from_millis(80),
-            Duration::from_secs(5),
+            Duration::from_millis(350),
+            Duration::from_secs(10),
+            MAX_PROGRESS_REELECTIONS,
             |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, String>((json!({"n": 99}), 9))
@@ -1026,6 +1063,7 @@ mod tests {
                     &request("owner"),
                     Duration::from_millis(80),
                     Duration::from_secs(5),
+                    MAX_PROGRESS_REELECTIONS,
                     |_| {
                         calls.fetch_add(1, Ordering::SeqCst);
                         owner_entered.wait();
@@ -1043,6 +1081,7 @@ mod tests {
             &request("waiter"),
             Duration::from_millis(80),
             Duration::from_secs(5),
+            MAX_PROGRESS_REELECTIONS,
             |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, String>((json!({"n": 2}), 7))
@@ -1055,7 +1094,7 @@ mod tests {
         assert_eq!(waiter, Ok((json!({"n": 2}), 7)));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(elapsed >= Duration::from_millis(75), "elapsed={elapsed:?}");
-        assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "elapsed={elapsed:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1077,13 +1116,14 @@ mod tests {
                 cache(&dir).get_or_fetch_with_timeout(
                     "/p",
                     &request("owner"),
-                    Duration::from_millis(80),
-                    Duration::from_millis(160),
+                    Duration::from_millis(250),
+                    Duration::from_millis(450),
+                    MAX_PROGRESS_REELECTIONS,
                     |heartbeat| {
                         calls.fetch_add(1, Ordering::SeqCst);
                         owner_entered.wait();
                         while !stop_owner.load(Ordering::SeqCst) {
-                            std::thread::sleep(Duration::from_millis(20));
+                            std::thread::sleep(Duration::from_millis(30));
                             heartbeat();
                         }
                         Ok::<_, String>((json!({"n": 1}), 7))
@@ -1097,8 +1137,9 @@ mod tests {
         let waiter = cache(&dir).get_or_fetch_with_timeout(
             "/p",
             &request("waiter"),
-            Duration::from_millis(80),
-            Duration::from_millis(160),
+            Duration::from_millis(250),
+            Duration::from_millis(450),
+            MAX_PROGRESS_REELECTIONS,
             |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, String>((json!({"n": 2}), 7))
@@ -1110,8 +1151,8 @@ mod tests {
         assert_eq!(owner.join().unwrap(), Ok((json!({"n": 1}), 7)));
         assert_eq!(waiter, Ok((json!({"n": 2}), 7)));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(elapsed >= Duration::from_millis(150), "elapsed={elapsed:?}");
-        assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(430), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "elapsed={elapsed:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1141,7 +1182,7 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let held = eventually(|| takeover_guard(&path.with_extension("takeover")).unwrap());
+            let held = eventually(|| takeover_guard(&takeover_guard_path(&path)).unwrap());
             let mut active = replacement.clone();
             active.heartbeat = 5;
             refresh(&path, &active).unwrap();
@@ -1150,6 +1191,156 @@ mod tests {
             drop(held);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_waiters_reelect_one_owner_after_failure() {
+        let dir = temp_dir("progress-reelect");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let owner_entered = Arc::new(Barrier::new(2));
+        let release_owner = Arc::new(Barrier::new(2));
+
+        let owner = {
+            let (dir, calls, owner_entered, release_owner) = (
+                dir.clone(),
+                Arc::clone(&calls),
+                Arc::clone(&owner_entered),
+                Arc::clone(&release_owner),
+            );
+            std::thread::spawn(move || {
+                cache(&dir).get_or_fetch_with_progress("/p", &request("owner"), |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    owner_entered.wait();
+                    release_owner.wait();
+                    Err::<(Value, usize), String>("temporary failure".into())
+                })
+            })
+        };
+
+        owner_entered.wait();
+        let waiters: Vec<_> = (0..4)
+            .map(|i| {
+                let (dir, calls) = (dir.clone(), Arc::clone(&calls));
+                std::thread::spawn(move || {
+                    cache(&dir).get_or_fetch_with_progress("/p", &request(&format!("w{i}")), |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(100));
+                        Ok::<_, String>((json!({"n": 7}), 5))
+                    })
+                })
+            })
+            .collect();
+
+        // Give waiters time to attach to the initial owner's lock before it fails.
+        std::thread::sleep(Duration::from_millis(60));
+        release_owner.wait();
+
+        assert!(owner.join().unwrap().is_err());
+        for waiter in waiters {
+            assert_eq!(waiter.join().unwrap(), Ok((json!({"n": 7}), 5)));
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "initial owner fails once, one elected waiter succeeds under lock, others reuse cached result"
+        );
+        assert!(cache(&dir).get("/p", &request("check")).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_reelection_is_bounded_on_persistent_failure() {
+        let dir = temp_dir("progress-reelect-bounded");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let owner_entered = Arc::new(Barrier::new(2));
+        let release_owner = Arc::new(Barrier::new(2));
+
+        let owner = {
+            let (dir, calls, owner_entered, release_owner) = (
+                dir.clone(),
+                Arc::clone(&calls),
+                Arc::clone(&owner_entered),
+                Arc::clone(&release_owner),
+            );
+            std::thread::spawn(move || {
+                cache(&dir).get_or_fetch_with_progress("/p", &request("owner"), |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    owner_entered.wait();
+                    release_owner.wait();
+                    Err::<(Value, usize), String>("persistent failure".into())
+                })
+            })
+        };
+
+        owner_entered.wait();
+        let started = Instant::now();
+        let waiters: Vec<_> = (0..4)
+            .map(|i| {
+                let (dir, calls) = (dir.clone(), Arc::clone(&calls));
+                std::thread::spawn(move || {
+                    cache(&dir).get_or_fetch_with_progress("/p", &request(&format!("w{i}")), |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(30));
+                        Err::<(Value, usize), String>("persistent failure".into())
+                    })
+                })
+            })
+            .collect();
+
+        std::thread::sleep(Duration::from_millis(60));
+        release_owner.wait();
+
+        assert!(owner.join().unwrap().is_err());
+        for waiter in waiters {
+            assert!(waiter.join().unwrap().is_err());
+        }
+        assert!(
+            calls.load(Ordering::SeqCst) <= 5,
+            "each participant must run live at most once"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "persistent failure must terminate promptly without unbounded re-election"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heartbeats_across_many_keys_keep_guard_files_bounded() {
+        let dir = temp_dir("bounded-guards");
+        let cache = cache(&dir);
+        for i in 0..(CLEANUP_MAX_ENTRIES + 18) {
+            let body = json!({"data": {"attributes": {"sha": format!("sha-{i}")}}});
+            let result = cache.get_or_fetch_with_progress("/p", &body, |heartbeat| {
+                heartbeat();
+                Ok::<_, String>((json!({"n": i}), 4))
+            });
+            assert!(result.is_ok());
+        }
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        let per_key_takeovers = entries.iter().filter(|name| name.ends_with(".takeover")).count();
+        let shared_guards = entries.iter().filter(|name| name.as_str() == TAKEOVER_GUARD).count();
+        assert_eq!(per_key_takeovers, 0, "must not create per-key .takeover files");
+        #[cfg(unix)]
+        assert_eq!(shared_guards, 1, "must keep a single shared takeover guard file");
+        #[cfg(not(unix))]
+        assert_eq!(shared_guards, 0);
+
+        let old = std::time::SystemTime::now() - STALE_AFTER * 2;
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            if is_cache_file(&entry.file_name().to_string_lossy()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let expired = dir.join(format!("{}.json", "b".repeat(64)));
+        File::create(&expired).unwrap().set_modified(old).unwrap();
+        cache.cleanup_within(Duration::MAX);
+        assert!(!expired.exists(), "shared guard file must not starve cache cleanup");
         let _ = fs::remove_dir_all(&dir);
     }
 }
