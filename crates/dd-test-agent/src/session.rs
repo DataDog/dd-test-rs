@@ -187,7 +187,7 @@ impl AgentSession {
             env,
             session_name: session_name(config.session_name.as_deref(), &tags, &hello.command),
         };
-        let uploader = Uploader::start({
+        let uploader = Uploader::start(metadata.clone(), {
             let telemetry = telemetry.clone();
             let metadata = metadata.clone();
             move |spans| {

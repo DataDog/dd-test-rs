@@ -321,7 +321,7 @@ impl Message {
                         .filter_map(|b| {
                             let b = b.as_array()?;
                             Some((
-                                Duration::from_secs_f64(b.first()?.as_f64()?),
+                                Duration::try_from_secs_f64(b.first()?.as_f64()?).ok()?,
                                 b.get(1)?.as_f64()? as u32,
                             ))
                         })
@@ -510,5 +510,15 @@ mod tests {
     fn rejects_other_versions() {
         let line = Message::Finished.encode().replace("finished", "hello");
         assert!(Message::decode(&line).unwrap_err().contains("version"));
+    }
+
+    #[test]
+    fn skips_overflowing_and_negative_efd_bucket_durations() {
+        let line = r#"{"type":"bootstrap","version":1,"early_flake_detection":{"buckets":[[1e30,10],[-5.0,5],[5.0,3]],"faulty_session_threshold":30.0,"known_tests":[]}}"#;
+        let Message::Bootstrap(b) = Message::decode(line).unwrap() else {
+            panic!("expected bootstrap");
+        };
+        let efd = b.early_flake_detection.unwrap();
+        assert_eq!(efd.buckets, vec![(Duration::from_secs(5), 3)]);
     }
 }

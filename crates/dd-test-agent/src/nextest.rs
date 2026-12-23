@@ -15,7 +15,7 @@
 //! leaves the agent on the per-process path, so a run is never lost quietly.
 
 use crate::config::Config;
-use crate::event::{encode_payload, Kind, Metadata, Span};
+use crate::event::{Kind, Metadata, Span};
 use crate::ids::{new_id, now_nanos};
 use crate::read_cache;
 use crate::session::{self, Counts, INCOMPLETE_MESSAGE};
@@ -44,8 +44,6 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
 const STALE_AFTER: Duration = Duration::from_secs(3600);
 const CLEANUP_MAX_ENTRIES: usize = 32;
 const CLEANUP_MAX_DURATION: Duration = Duration::from_millis(5);
-/// The largest payload the intake accepts, uncompressed.
-const MAX_PAYLOAD: usize = 5_100_000;
 
 /// Joins the `cargo nextest run` this test binary is part of, or returns `None`
 /// when it is not one, or when the run cannot be shared.
@@ -582,7 +580,7 @@ impl Finalizer {
             env: context.env.clone(),
             session_name: context.session_name.clone(),
         };
-        let batches = batches(&metadata, &spans);
+        let batches = uploader::batches(&metadata, &spans);
         let mut sent = 0;
         for batch in &batches {
             sent += session::upload(transport.as_ref(), telemetry.as_ref(), &metadata, batch);
@@ -1151,31 +1149,6 @@ fn keeps_writing(dir: &Path) -> bool {
     read_journals(dir)
         .iter()
         .any(|journal| writing(journal) && alive(journal))
-}
-
-fn batches<'a>(metadata: &Metadata, spans: &'a [Span]) -> Vec<&'a [Span]> {
-    batches_within(metadata, spans, MAX_PAYLOAD)
-}
-
-fn batches_within<'a>(metadata: &Metadata, spans: &'a [Span], max_payload: usize) -> Vec<&'a [Span]> {
-    let mut batches = Vec::new();
-    let mut start = 0;
-    let mut bytes = 0;
-    for (index, span) in spans.iter().enumerate() {
-        // A payload of one event carries the whole payload overhead, so the sum
-        // over-counts and no batch goes over the limit.
-        let size = encode_payload(metadata, std::slice::from_ref(span)).len();
-        if index > start && (index - start == uploader::FLUSH_EVENTS || bytes + size > max_payload) {
-            batches.push(&spans[start..index]);
-            start = index;
-            bytes = 0;
-        }
-        bytes += size;
-    }
-    if start < spans.len() {
-        batches.push(&spans[start..]);
-    }
-    batches
 }
 
 struct Folded {
@@ -2986,17 +2959,17 @@ mod tests {
         };
         let spans: Vec<Span> = (0..uploader::FLUSH_EVENTS + 3).map(|i| span(format!("s{i}"))).collect();
 
-        let batches = batches(&metadata, &spans);
+        let batches = uploader::batches(&metadata, &spans);
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].len(), uploader::FLUSH_EVENTS);
         assert_eq!(batches[1].len(), 3);
 
         let limit = 50_000;
-        let small = batches_within(&metadata, &spans, limit);
+        let small = uploader::batches_within(&metadata, &spans, limit);
         assert!(small.len() > 2, "the payload limit splits the run further");
         assert!(small
             .iter()
-            .all(|batch| encode_payload(&metadata, batch).len() <= limit));
+            .all(|batch| crate::event::encode_payload(&metadata, batch).len() <= limit));
         assert_eq!(small.iter().map(|batch| batch.len()).sum::<usize>(), spans.len());
     }
 }

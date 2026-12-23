@@ -4,6 +4,10 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+/// The `citestcycle` intake caps every string value in `content.meta` and payload
+/// `metadata` at 5,000 UTF-16 code units.
+pub const MAX_META_VALUE_UTF16: usize = 5_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Test,
@@ -95,11 +99,65 @@ impl Span {
                 start: self.start,
                 duration: self.duration,
                 error: self.error as u8,
-                meta: &self.meta,
+                meta: CappedMeta(&self.meta),
                 metrics: &self.metrics,
             },
         }
     }
+}
+
+struct CappedMeta<'a>(&'a BTreeMap<String, String>);
+
+impl Serialize for CappedMeta<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(k, v)| (k.as_str(), truncate_meta_value(k, v))))
+    }
+}
+
+fn truncate_meta_value<'a>(key: &str, value: &'a str) -> &'a str {
+    match key {
+        // `test.codeowners` is already capped JSON-safely in `codeowners.rs`.
+        "test.codeowners" => value,
+        "error.message" | "error.stack" => truncate_tail_utf16(value, MAX_META_VALUE_UTF16),
+        _ => truncate_head_utf16(value, MAX_META_VALUE_UTF16),
+    }
+}
+
+/// Keeps the first `max_units` UTF-16 code units without splitting a character or
+/// surrogate pair.
+fn truncate_head_utf16(s: &str, max_units: usize) -> &str {
+    // Every Unicode scalar value has len_utf8() >= len_utf16().
+    if s.len() <= max_units {
+        return s;
+    }
+    let mut units = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = units + ch.len_utf16();
+        if next > max_units {
+            return &s[..idx];
+        }
+        units = next;
+    }
+    s
+}
+
+/// Keeps the last `max_units` UTF-16 code units without splitting a character or
+/// surrogate pair.
+fn truncate_tail_utf16(s: &str, max_units: usize) -> &str {
+    if s.len() <= max_units {
+        return s;
+    }
+    let mut units = 0;
+    let mut start = s.len();
+    for (idx, ch) in s.char_indices().rev() {
+        let next = units + ch.len_utf16();
+        if next > max_units {
+            return &s[start..];
+        }
+        units = next;
+        start = idx;
+    }
+    s
 }
 
 #[derive(Serialize)]
@@ -131,7 +189,7 @@ struct Content<'a> {
     start: i64,
     duration: i64,
     error: u8,
-    meta: &'a BTreeMap<String, String>,
+    meta: CappedMeta<'a>,
     metrics: &'a BTreeMap<String, f64>,
 }
 
@@ -154,16 +212,20 @@ struct Payload<'a> {
 pub fn encode_payload(metadata: &Metadata, spans: &[Span]) -> Vec<u8> {
     let mut all = BTreeMap::new();
     all.insert("language", "rust");
-    all.insert("runtime-id", metadata.runtime_id.as_str());
-    all.insert("library_version", metadata.library_version.as_str());
-    all.insert("env", metadata.env.as_str());
+    all.insert(
+        "runtime-id",
+        truncate_head_utf16(&metadata.runtime_id, MAX_META_VALUE_UTF16),
+    );
+    all.insert(
+        "library_version",
+        truncate_head_utf16(&metadata.library_version, MAX_META_VALUE_UTF16),
+    );
+    all.insert("env", truncate_head_utf16(&metadata.env, MAX_META_VALUE_UTF16));
     let mut sections = BTreeMap::new();
     sections.insert("*", all);
+    let session_name = truncate_head_utf16(&metadata.session_name, MAX_META_VALUE_UTF16);
     for kind in [Kind::Session, Kind::Module, Kind::Suite, Kind::Test] {
-        sections.insert(
-            kind.event_type(),
-            BTreeMap::from([("test_session.name", metadata.session_name.as_str())]),
-        );
+        sections.insert(kind.event_type(), BTreeMap::from([("test_session.name", session_name)]));
     }
     let payload = Payload {
         version: 1,
@@ -195,5 +257,85 @@ mod tests {
         assert_eq!(payload["events"][0]["version"], 2);
         assert!(payload["events"][1]["content"].get("trace_id").is_none());
         assert!(payload["events"][1]["content"].get("test_suite_id").is_some());
+    }
+
+    #[test]
+    fn truncates_utf16_head_and_tail_at_code_unit_boundaries() {
+        // ASCII
+        assert_eq!(truncate_head_utf16("abcdef", 4), "abcd");
+        assert_eq!(truncate_tail_utf16("abcdef", 4), "cdef");
+
+        // Multi-byte BMP characters (3 UTF-8 bytes, 1 UTF-16 code unit each):
+        // 5,000 BMP chars = 15,000 UTF-8 bytes, still fits within 5,000 UTF-16 units.
+        let bmp = "中".repeat(MAX_META_VALUE_UTF16);
+        assert_eq!(truncate_head_utf16(&bmp, MAX_META_VALUE_UTF16), bmp);
+        assert_eq!(truncate_tail_utf16(&bmp, MAX_META_VALUE_UTF16), bmp);
+        let bmp_over = format!("A{bmp}Z");
+        assert_eq!(
+            truncate_head_utf16(&bmp_over, MAX_META_VALUE_UTF16),
+            format!("A{}", "中".repeat(MAX_META_VALUE_UTF16 - 1))
+        );
+        assert_eq!(
+            truncate_tail_utf16(&bmp_over, MAX_META_VALUE_UTF16),
+            format!("{}Z", "中".repeat(MAX_META_VALUE_UTF16 - 1))
+        );
+
+        // 4-byte supplementary character (2 UTF-16 code units, surrogate pair) at boundary 4999/5000.
+        let head_boundary = format!("{}😀tail", "a".repeat(MAX_META_VALUE_UTF16 - 1));
+        let head_capped = truncate_head_utf16(&head_boundary, MAX_META_VALUE_UTF16);
+        assert_eq!(head_capped.encode_utf16().count(), MAX_META_VALUE_UTF16 - 1);
+        assert_eq!(head_capped, "a".repeat(MAX_META_VALUE_UTF16 - 1));
+
+        let head_exact = format!("{}😀tail", "a".repeat(MAX_META_VALUE_UTF16 - 2));
+        let head_exact_capped = truncate_head_utf16(&head_exact, MAX_META_VALUE_UTF16);
+        assert_eq!(head_exact_capped.encode_utf16().count(), MAX_META_VALUE_UTF16);
+        assert!(head_exact_capped.ends_with('😀'));
+
+        let tail_boundary = format!("head😀{}", "z".repeat(MAX_META_VALUE_UTF16 - 1));
+        let tail_capped = truncate_tail_utf16(&tail_boundary, MAX_META_VALUE_UTF16);
+        assert_eq!(tail_capped.encode_utf16().count(), MAX_META_VALUE_UTF16 - 1);
+        assert_eq!(tail_capped, "z".repeat(MAX_META_VALUE_UTF16 - 1));
+
+        let tail_exact = format!("head😀{}", "z".repeat(MAX_META_VALUE_UTF16 - 2));
+        let tail_exact_capped = truncate_tail_utf16(&tail_exact, MAX_META_VALUE_UTF16);
+        assert_eq!(tail_exact_capped.encode_utf16().count(), MAX_META_VALUE_UTF16);
+        assert!(tail_exact_capped.starts_with('😀'));
+    }
+
+    #[test]
+    fn encodes_capped_meta_and_metadata_with_tail_errors_and_untouched_codeowners() {
+        let mut span = Span::new(Kind::Test, "libtest.test", "s.t", "svc", 1);
+        let msg_tail = format!("{}END_MSG", "m".repeat(MAX_META_VALUE_UTF16 - 7));
+        let stack_tail = format!("{}END_STK", "s".repeat(MAX_META_VALUE_UTF16 - 7));
+        let regular_head = format!("START_{}", "r".repeat(MAX_META_VALUE_UTF16 - 6));
+        let codeowners = format!("[\"{}\"]", "o".repeat(MAX_META_VALUE_UTF16 + 50));
+
+        span.set("error.message", format!("DROP_PREFIX_{msg_tail}"));
+        span.set("error.stack", format!("DROP_PREFIX_{stack_tail}"));
+        span.set("custom.tag", format!("{regular_head}_DROP_SUFFIX"));
+        span.set("test.codeowners", codeowners.clone());
+
+        let long_env = format!("env_{}", "e".repeat(MAX_META_VALUE_UTF16 + 100));
+        let long_session = format!("sess_{}", "n".repeat(MAX_META_VALUE_UTF16 + 100));
+        let metadata = Metadata {
+            runtime_id: "r".into(),
+            library_version: "0".into(),
+            env: long_env,
+            session_name: long_session,
+        };
+
+        let payload: serde_json::Value = rmp_serde::from_slice(&encode_payload(&metadata, &[span])).unwrap();
+        let meta = &payload["events"][0]["content"]["meta"];
+        assert_eq!(meta["error.message"], msg_tail);
+        assert_eq!(meta["error.stack"], stack_tail);
+        assert_eq!(meta["custom.tag"], regular_head);
+        assert_eq!(meta["test.codeowners"], codeowners);
+
+        let encoded_env = payload["metadata"]["*"]["env"].as_str().unwrap();
+        let encoded_session = payload["metadata"]["test"]["test_session.name"].as_str().unwrap();
+        assert_eq!(encoded_env.encode_utf16().count(), MAX_META_VALUE_UTF16);
+        assert!(encoded_env.starts_with("env_"));
+        assert_eq!(encoded_session.encode_utf16().count(), MAX_META_VALUE_UTF16);
+        assert!(encoded_session.starts_with("sess_"));
     }
 }

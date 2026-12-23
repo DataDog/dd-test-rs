@@ -166,7 +166,7 @@ pub fn parse_settings(response: &Value) -> Result<Settings, String> {
         .and_then(Value::as_object)
         .map(|map| {
             map.iter()
-                .filter_map(|(bound, count)| Some((parse_duration(bound)?, count.as_u64()? as u32)))
+                .filter_map(|(bound, count)| Some((parse_duration(bound)?, u32::try_from(count.as_u64()?).ok()?)))
                 .collect()
         })
         .unwrap_or_default();
@@ -184,6 +184,7 @@ pub fn parse_settings(response: &Value) -> Result<Settings, String> {
             faulty_session_threshold: attrs
                 .pointer("/early_flake_detection/faulty_session_threshold")
                 .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
                 .unwrap_or(30.0),
         },
         test_management: TestManagementSettings {
@@ -192,7 +193,7 @@ pub fn parse_settings(response: &Value) -> Result<Settings, String> {
                 .pointer("/test_management/attempt_to_fix_retries")
                 .and_then(Value::as_u64)
                 .filter(|n| *n >= 1)
-                .map(|n| n as u32),
+                .and_then(|n| u32::try_from(n).ok()),
         },
     })
 }
@@ -208,7 +209,7 @@ fn parse_duration(text: &str) -> Option<Duration> {
         "h" => value * 3600.0,
         _ => return None,
     };
-    Some(Duration::from_secs_f64(seconds))
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 pub fn fetch_known_tests(
@@ -335,14 +336,14 @@ pub fn parse_test_management(response: &Value) -> Result<HashMap<TestKey, TestPr
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
                 };
-                properties.insert(
-                    TestKey::new(module, suite, name),
-                    TestProperties {
-                        quarantined: flag("quarantined"),
-                        disabled: flag("disabled"),
-                        attempt_to_fix: flag("attempt_to_fix"),
-                    },
-                );
+                let props = TestProperties {
+                    quarantined: flag("quarantined"),
+                    disabled: flag("disabled"),
+                    attempt_to_fix: flag("attempt_to_fix"),
+                };
+                if props.quarantined || props.disabled || props.attempt_to_fix {
+                    properties.insert(TestKey::new(module, suite, name), props);
+                }
             }
         }
     }
@@ -385,5 +386,96 @@ mod tests {
                 attempt_to_fix: true
             }
         );
+    }
+
+    #[test]
+    fn parse_duration_rejects_overflowing_and_invalid_inputs() {
+        assert_eq!(parse_duration("999999999999999999999s"), None);
+        assert_eq!(parse_duration("999999999999999999999h"), None);
+        assert_eq!(parse_duration("NaNs"), None);
+        assert_eq!(parse_duration("infs"), None);
+        assert_eq!(parse_duration("-1s"), None);
+        assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn parse_settings_hardens_overflowing_counts_and_invalid_thresholds() {
+        let response = json!({
+            "data": {
+                "attributes": {
+                    "early_flake_detection": {
+                        "enabled": true,
+                        "slow_test_retries": {
+                            "5s": 4294967296_u64,
+                            "10s": 5,
+                            "999999999999999999999s": 3
+                        },
+                        "faulty_session_threshold": -5.0
+                    },
+                    "test_management": {
+                        "enabled": true,
+                        "attempt_to_fix_retries": 4294967296_u64
+                    }
+                }
+            }
+        });
+        let settings = parse_settings(&response).unwrap();
+        assert_eq!(
+            settings.early_flake_detection.slow_test_retries,
+            vec![(Duration::from_secs(10), 5)]
+        );
+        assert_eq!(settings.early_flake_detection.faulty_session_threshold, 30.0);
+        assert_eq!(settings.test_management.attempt_to_fix_retries, None);
+
+        let over = json!({"data":{"attributes":{"early_flake_detection":{"faulty_session_threshold":101.0}}}});
+        assert_eq!(
+            parse_settings(&over)
+                .unwrap()
+                .early_flake_detection
+                .faulty_session_threshold,
+            30.0
+        );
+
+        let zero = json!({"data":{"attributes":{"early_flake_detection":{"faulty_session_threshold":0.0}}}});
+        assert_eq!(
+            parse_settings(&zero)
+                .unwrap()
+                .early_flake_detection
+                .faulty_session_threshold,
+            0.0
+        );
+
+        let hundred = json!({"data":{"attributes":{"early_flake_detection":{"faulty_session_threshold":100.0}}}});
+        assert_eq!(
+            parse_settings(&hundred)
+                .unwrap()
+                .early_flake_detection
+                .faulty_session_threshold,
+            100.0
+        );
+    }
+
+    #[test]
+    fn parse_test_management_skips_all_false_or_malformed_entries() {
+        let response = json!({
+            "data": {
+                "attributes": {
+                    "modules": {
+                        "m": {
+                            "suites": {
+                                "s": {
+                                    "tests": {
+                                        "all_false": {"properties": {"quarantined": false, "disabled": false, "attempt_to_fix": false}},
+                                        "malformed": {"properties": {"quarantined": "yes"}},
+                                        "missing": {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(parse_test_management(&response).unwrap().is_empty());
     }
 }
