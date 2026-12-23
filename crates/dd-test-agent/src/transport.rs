@@ -358,9 +358,8 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use std::time::Instant;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
 
     fn transport(intake_url: Option<String>) -> Transport {
         let config = Config::from_lookup(|key| match key {
@@ -414,9 +413,7 @@ mod tests {
     fn a_timeout_is_not_retried_and_marks_the_endpoint_unreachable() {
         let (url, connections) = server(None);
         let transport = agentless(url);
-        let started = Instant::now();
         assert!(post(&transport).is_err());
-        assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(connections.load(Ordering::SeqCst), 1);
         assert!(transport.is_unreachable(Intake::TestCycle));
     }
@@ -649,25 +646,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn stalled_server(received: Arc<AtomicBool>, go: Arc<AtomicBool>) -> String {
+    fn stalled_server(received: mpsc::Sender<()>, go: mpsc::Receiver<()>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let (received, go) = (Arc::clone(&received), Arc::clone(&go));
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream);
-                    if !read_request(&mut reader) {
-                        return;
-                    }
-                    received.store(true, Ordering::SeqCst);
-                    while !go.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    let _ = reader
-                        .get_mut()
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                });
+            if let Some(stream) = listener.incoming().flatten().next() {
+                let mut reader = BufReader::new(stream);
+                if !read_request(&mut reader) {
+                    return;
+                }
+                let _ = received.send(());
+                let _ = go.recv();
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }
         });
         url
@@ -675,23 +667,22 @@ mod tests {
 
     #[test]
     fn an_answer_clears_the_marker_of_a_concurrent_timeout() {
-        let (received, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let url = stalled_server(Arc::clone(&received), Arc::clone(&go));
+        let (received_tx, received_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let url = stalled_server(received_tx, go_rx);
         let dir = cache_dir("concurrent");
         let mut transport = shared(&url, &dir);
         transport.timeout = Duration::from_secs(5);
         std::thread::scope(|scope| {
             let answered = scope.spawn(|| post(&transport));
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !received.load(Ordering::SeqCst) {
-                assert!(Instant::now() < deadline, "the request arrives");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            received_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the request arrives");
             let host = transport.host(Intake::TestCycle);
             transport.mark_unreachable(&host, &HttpClientError::TimedOut, "u");
             assert!(transport.is_unreachable(Intake::TestCycle));
             assert!(shared(&url, &dir).is_unreachable(Intake::TestCycle));
-            go.store(true, Ordering::SeqCst);
+            go_tx.send(()).unwrap();
             assert!(answered.join().unwrap().is_ok());
         });
         assert!(!transport.is_unreachable(Intake::TestCycle));

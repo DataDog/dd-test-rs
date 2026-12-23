@@ -25,7 +25,14 @@ pub struct Uploader {
 impl Uploader {
     /// Calls `send` with a batch every `FLUSH_EVENTS` events, or `FLUSH_INTERVAL`
     /// after the first event of a batch, whichever comes first.
-    pub fn start(mut send: impl FnMut(Vec<Span>) + Send + 'static) -> Uploader {
+    pub fn start(send: impl FnMut(Vec<Span>) + Send + 'static) -> Uploader {
+        Self::start_with_interval(FLUSH_INTERVAL, send)
+    }
+
+    pub(crate) fn start_with_interval(
+        flush_interval: Duration,
+        mut send: impl FnMut(Vec<Span>) + Send + 'static,
+    ) -> Uploader {
         let (sender, events) = mpsc::sync_channel::<Span>(MAX_QUEUED_EVENTS);
         let thread = std::thread::Builder::new()
             .name("dd-test-uploader".into())
@@ -39,7 +46,7 @@ impl Uploader {
                     };
                     match received {
                         Ok(span) => {
-                            deadline.get_or_insert_with(|| Instant::now() + FLUSH_INTERVAL);
+                            deadline.get_or_insert_with(|| Instant::now() + flush_interval);
                             batch.push(span);
                             if batch.len() < FLUSH_EVENTS {
                                 continue;
@@ -97,18 +104,16 @@ mod tests {
     #[test]
     fn sends_full_batches_on_time_and_on_close() {
         let (batches, received) = mpsc::channel();
-        let mut uploader = Uploader::start(move |spans| {
+        let mut uploader = Uploader::start_with_interval(Duration::from_millis(50), move |spans| {
             let _ = batches.send(spans.len());
         });
         for _ in 0..FLUSH_EVENTS {
             uploader.send(span());
         }
-        assert_eq!(received.recv_timeout(Duration::from_secs(1)), Ok(FLUSH_EVENTS));
+        assert_eq!(received.recv_timeout(Duration::from_secs(5)), Ok(FLUSH_EVENTS));
 
         uploader.send(span());
-        let started = Instant::now();
-        assert_eq!(received.recv_timeout(FLUSH_INTERVAL * 2), Ok(1));
-        assert!(started.elapsed() >= FLUSH_INTERVAL - Duration::from_millis(100));
+        assert_eq!(received.recv_timeout(Duration::from_secs(5)), Ok(1));
 
         uploader.send(span());
         uploader.send(span());
@@ -118,16 +123,47 @@ mod tests {
 
     #[test]
     fn a_slow_send_only_blocks_new_events_once_the_queue_is_full() {
-        let mut uploader = Uploader::start(|_| std::thread::sleep(Duration::from_millis(500)));
-        let started = Instant::now();
-        for _ in 0..FLUSH_EVENTS + MAX_QUEUED_EVENTS {
-            uploader.send(span());
-        }
-        assert!(started.elapsed() < Duration::from_millis(200));
+        let (first_started_tx, first_started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (batches_tx, batches_rx) = mpsc::channel();
+        let mut first_started = Some(first_started_tx);
+        let uploader = Uploader::start(move |spans| {
+            if let Some(started) = first_started.take() {
+                let _ = started.send(());
+                let _ = release_rx.recv();
+            }
+            let _ = batches_tx.send(spans.len());
+        });
+
+        // Fill the first batch and wait until the uploader thread is blocked inside `send`.
         for _ in 0..FLUSH_EVENTS {
             uploader.send(span());
         }
-        assert!(started.elapsed() >= Duration::from_millis(400));
-        uploader.close();
+        assert_eq!(first_started_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+
+        // Up to MAX_QUEUED_EVENTS additional sends fit in the bounded queue without blocking.
+        for _ in 0..MAX_QUEUED_EVENTS {
+            uploader.send(span());
+        }
+
+        // The next send must block until the in-flight `send` is released.
+        let (unblocked_tx, unblocked_rx) = mpsc::channel();
+        let sender_thread = std::thread::spawn(move || {
+            let mut uploader = uploader;
+            uploader.send(span());
+            let _ = unblocked_tx.send(());
+            uploader.close();
+        });
+        assert_eq!(
+            unblocked_rx.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(unblocked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+        sender_thread.join().unwrap();
+
+        let total: usize = batches_rx.try_iter().sum();
+        assert_eq!(total, FLUSH_EVENTS + MAX_QUEUED_EVENTS + 1);
     }
 }

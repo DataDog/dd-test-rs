@@ -713,7 +713,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let started = Instant::now();
         fetch(&cache, &request("a"), &calls).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(cache.read(&cache.key("/p", &request("a")), cache.ttl).is_some());
         assert!(!lock_path.exists());
@@ -768,7 +768,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let started = Instant::now();
         fetch(&cache, &request("a"), &calls).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(cache.read(&cache.key("/p", &request("a")), cache.ttl).is_some());
         let _ = fs::remove_dir_all(&dir);

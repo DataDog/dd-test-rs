@@ -155,7 +155,6 @@ pub fn locate_agent(built_by: Option<&str>) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Instant;
 
     #[test]
     fn a_late_bootstrap_cancels_the_session() {
@@ -163,7 +162,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let agent = dir.join("agent");
         let received = dir.join("stdin");
-        std::fs::write(&agent, format!("#!/bin/sh\ncat > '{}'\n", received.display())).unwrap();
+        let finished = Message::Finished.encode();
+        std::fs::write(
+            &agent,
+            format!(
+                "#!/bin/sh\nIFS= read -r first\nIFS= read -r second\nprintf '%s\\n%s\\n' \"$first\" \"$second\" > '{}'\nprintf '%s\\n' '{finished}'\n",
+                received.display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut client = AgentClient::spawn(&agent).unwrap();
@@ -179,14 +186,14 @@ mod tests {
             parent_pid: None,
         };
         assert!(client.bootstrap(&hello).unwrap_err().contains("no answer"));
+        assert!(
+            matches!(client.reply(Duration::from_secs(10)), Ok(Message::Finished)),
+            "the agent signals after receiving hello and cancel"
+        );
         drop(client);
 
         let expected = format!("{}\n{}\n", Message::Hello(hello).encode(), Message::Cancel.encode());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while std::fs::read_to_string(&received).unwrap_or_default() != expected {
-            assert!(Instant::now() < deadline, "the agent receives hello, then cancel");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert_eq!(std::fs::read_to_string(&received).unwrap(), expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
