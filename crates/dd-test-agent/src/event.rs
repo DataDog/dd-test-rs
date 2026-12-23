@@ -208,8 +208,20 @@ struct Payload<'a> {
     events: Vec<Event<'a>>,
 }
 
-/// A citestcycle MessagePack payload.
-pub fn encode_payload(metadata: &Metadata, spans: &[Span]) -> Vec<u8> {
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn build_payload<'a>(metadata: &'a Metadata, spans: &'a [Span]) -> Payload<'a> {
     let mut all = BTreeMap::new();
     all.insert("language", "rust");
     all.insert(
@@ -227,12 +239,32 @@ pub fn encode_payload(metadata: &Metadata, spans: &[Span]) -> Vec<u8> {
     for kind in [Kind::Session, Kind::Module, Kind::Suite, Kind::Test] {
         sections.insert(kind.event_type(), BTreeMap::from([("test_session.name", session_name)]));
     }
-    let payload = Payload {
+    Payload {
         version: 1,
         metadata: sections,
         events: spans.iter().map(Span::event).collect(),
-    };
-    rmp_serde::to_vec_named(&payload).unwrap_or_default()
+    }
+}
+
+/// Encoded byte length of a citestcycle MessagePack payload with zero events
+/// (the shared envelope, metadata, and empty `events` array header).
+pub(crate) fn encoded_payload_overhead(metadata: &Metadata) -> usize {
+    let mut counter = ByteCounter(0);
+    let _ = rmp_serde::encode::write_named(&mut counter, &build_payload(metadata, &[]));
+    counter.0
+}
+
+/// Encoded byte length of a single span event inside a citestcycle payload's
+/// `events` array.
+pub(crate) fn encoded_event_size(span: &Span) -> usize {
+    let mut counter = ByteCounter(0);
+    let _ = rmp_serde::encode::write_named(&mut counter, &span.event());
+    counter.0
+}
+
+/// A citestcycle MessagePack payload.
+pub fn encode_payload(metadata: &Metadata, spans: &[Span]) -> Vec<u8> {
+    rmp_serde::to_vec_named(&build_payload(metadata, spans)).unwrap_or_default()
 }
 
 #[cfg(test)]
