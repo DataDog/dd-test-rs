@@ -213,7 +213,7 @@ impl Transport {
             let _ = rustls::crypto::ring::default_provider().install_default();
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| format!("starting the agent runtime: {e}"))?;

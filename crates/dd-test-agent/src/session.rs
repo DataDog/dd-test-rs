@@ -19,7 +19,7 @@ use dd_test_core::{debug, warn};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub const FRAMEWORK: &str = "libtest";
@@ -62,17 +62,151 @@ struct SuiteState {
     counts: Counts,
 }
 
+struct CachedRepo {
+    repo_root: PathBuf,
+    tags: Tags,
+    codeowners: Option<Arc<Codeowners>>,
+}
+
+type TelemetryKey = (String, String, String, String);
+
+/// State shared across test binaries served by one per-invocation agent daemon.
+pub struct SharedState {
+    config: Config,
+    parent_pid: Option<u32>,
+    provider_tags: Tags,
+    cache: OnceLock<Option<ReadCache>>,
+    transport: OnceLock<Option<Arc<Transport>>>,
+    repos: Mutex<Vec<Arc<CachedRepo>>>,
+    telemetry: Mutex<HashMap<TelemetryKey, Option<Arc<Telemetry>>>>,
+}
+
+impl SharedState {
+    pub fn new(config: Config, parent_pid: Option<u32>) -> SharedState {
+        SharedState {
+            config,
+            parent_pid,
+            provider_tags: ci::provider_tags(&ProcessEnv),
+            cache: OnceLock::new(),
+            transport: OnceLock::new(),
+            repos: Mutex::new(Vec::new()),
+            telemetry: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn cache(&self, library_version: &str) -> Option<ReadCache> {
+        self.cache
+            .get_or_init(|| {
+                let nextest_run_id = std::env::var("NEXTEST_RUN_ID").ok();
+                Scope::select(&self.provider_tags, nextest_run_id.as_deref(), self.parent_pid)
+                    .map(|scope| ReadCache::new(read_cache::default_dir(), &scope, &self.config, library_version))
+            })
+            .clone()
+    }
+
+    fn transport(&self, library_version: &str) -> Option<Arc<Transport>> {
+        self.transport
+            .get_or_init(|| match Transport::new(&self.config, self.cache(library_version)) {
+                Ok(transport) => Some(Arc::new(transport)),
+                Err(error) => {
+                    warn!("test results will not be sent to Datadog: {error}");
+                    None
+                }
+            })
+            .clone()
+    }
+
+    fn repo_for(&self, working_dir: &Path, cache: Option<&ReadCache>) -> Arc<CachedRepo> {
+        {
+            let repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(found) = repos
+                .iter()
+                .filter(|r| working_dir.starts_with(&r.repo_root) && !has_nested_git(working_dir, &r.repo_root))
+                .max_by_key(|r| r.repo_root.as_os_str().len())
+            {
+                return Arc::clone(found);
+            }
+        }
+        let tags = ci::collect(&ProcessEnv, self.provider_tags.clone(), working_dir, cache);
+        let root = repo_root(tags.get("ci.workspace_path").map(String::as_str), working_dir);
+        let codeowners = Codeowners::discover(&root).map(Arc::new);
+        let entry = Arc::new(CachedRepo {
+            repo_root: root,
+            tags,
+            codeowners,
+        });
+        let mut repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = repos.iter().find(|r| r.repo_root == entry.repo_root) {
+            return Arc::clone(existing);
+        }
+        repos.push(Arc::clone(&entry));
+        entry
+    }
+
+    fn telemetry(
+        &self,
+        service: &str,
+        env: &str,
+        rustc_version: &str,
+        library_version: &str,
+    ) -> Option<Arc<Telemetry>> {
+        let key = (
+            service.to_string(),
+            env.to_string(),
+            rustc_version.to_string(),
+            library_version.to_string(),
+        );
+        let mut map = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            return existing.clone();
+        }
+        let started = Telemetry::start(&self.config, service, env, rustc_version, library_version).map(Arc::new);
+        map.insert(key, started.clone());
+        started
+    }
+
+    /// Flushes and stops every telemetry worker started by this daemon.
+    pub fn shutdown(&self) {
+        let entries: Vec<Arc<Telemetry>> = {
+            let mut map = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().filter_map(|(_, t)| t).collect()
+        };
+        for telemetry in entries {
+            telemetry.stop();
+        }
+    }
+}
+
+fn has_nested_git(working_dir: &Path, repo_root: &Path) -> bool {
+    let mut current = working_dir;
+    while current != repo_root {
+        if current.join(".git").exists() {
+            return true;
+        }
+        let Some(parent) = current.parent() else {
+            return true;
+        };
+        current = parent;
+    }
+    false
+}
+
 /// One test session: one test binary, or the run of a `cargo nextest run`.
 pub struct AgentSession {
     uploader: Uploader,
     telemetry: Option<Arc<Telemetry>>,
+    owns_telemetry: bool,
     provider: String,
     service: String,
     module: String,
     command: String,
     working_directory: String,
     repo_root: PathBuf,
-    codeowners: Option<Codeowners>,
+    codeowners: Option<Arc<Codeowners>>,
     codeowners_cache: HashMap<String, Option<String>>,
     metadata: Metadata,
     common: Tags,
@@ -96,7 +230,64 @@ impl AgentSession {
             .map(|scope| ReadCache::new(read_cache::default_dir(), &scope, &config, &hello.library_version));
         let tags = ci::collect(&ProcessEnv, provider_tags, &working_dir, cache.as_ref());
         let repo_root = repo_root(tags.get("ci.workspace_path").map(String::as_str), &working_dir);
-        let codeowners = Codeowners::discover(&repo_root);
+        let codeowners = Codeowners::discover(&repo_root).map(Arc::new);
+        let transport = match Transport::new(&config, cache.clone()) {
+            Ok(transport) => Some(Arc::new(transport)),
+            Err(error) => {
+                warn!("test results will not be sent to Datadog: {error}");
+                None
+            }
+        };
+        Self::build(
+            hello,
+            &config,
+            &working_dir,
+            cache.as_ref(),
+            &tags,
+            repo_root,
+            codeowners,
+            transport,
+            |service, env| {
+                Telemetry::start(&config, service, env, &hello.rustc_version, &hello.library_version).map(Arc::new)
+            },
+            true,
+        )
+    }
+
+    /// Starts a session reusing the daemon's shared transport, telemetry, and
+    /// cached git/CODEOWNERS discovery.
+    pub fn start_shared(hello: &Hello, shared: &SharedState) -> (AgentSession, Bootstrap) {
+        let working_dir = canonical(Path::new(&hello.working_dir));
+        let cache = shared.cache(&hello.library_version);
+        let repo = shared.repo_for(&working_dir, cache.as_ref());
+        let transport = shared.transport(&hello.library_version);
+        Self::build(
+            hello,
+            &shared.config,
+            &working_dir,
+            cache.as_ref(),
+            &repo.tags,
+            repo.repo_root.clone(),
+            repo.codeowners.clone(),
+            transport,
+            |service, env| shared.telemetry(service, env, &hello.rustc_version, &hello.library_version),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        hello: &Hello,
+        config: &Config,
+        working_dir: &Path,
+        cache: Option<&ReadCache>,
+        tags: &Tags,
+        repo_root: PathBuf,
+        codeowners: Option<Arc<Codeowners>>,
+        transport: Option<Arc<Transport>>,
+        telemetry_fn: impl FnOnce(&str, &str) -> Option<Arc<Telemetry>>,
+        owns_telemetry: bool,
+    ) -> (AgentSession, Bootstrap) {
         let user_service = config.service.clone();
         let service = user_service
             .clone()
@@ -157,46 +348,32 @@ impl AgentSession {
                 .filter_map(|(key, value)| Some((key.strip_prefix("test.configuration.")?.to_string(), value.clone())))
                 .collect(),
         };
-        let transport = match Transport::new(&config, cache.clone()) {
-            Ok(transport) => Some(transport),
-            Err(error) => {
-                warn!("test results will not be sent to Datadog: {error}");
-                None
-            }
-        };
-        let telemetry =
-            Telemetry::start(&config, &service, &env, &hello.rustc_version, &hello.library_version).map(Arc::new);
+        let telemetry = telemetry_fn(&service, &env);
         let mut bootstrap = match &transport {
-            Some(transport) => load_features(
-                transport,
-                cache.as_ref(),
-                telemetry.as_deref(),
-                &context,
-                &config,
-                &hello.module,
-            ),
+            Some(transport) => load_features(transport, cache, telemetry.as_deref(), &context, config, &hello.module),
             None => Bootstrap::default(),
         };
         bootstrap.repo_root = Some(repo_root.to_string_lossy().to_string());
         bootstrap.runner_attempt = nextest::runner_attempt(hello);
 
-        let working_directory = relative_directory(&repo_root, &working_dir);
+        let working_directory = relative_directory(&repo_root, working_dir);
         let metadata = Metadata {
             runtime_id: format!("{:016x}{:016x}", new_id(), new_id()),
             library_version: hello.library_version.clone(),
             env,
-            session_name: session_name(config.session_name.as_deref(), &tags, &hello.command),
+            session_name: session_name(config.session_name.as_deref(), tags, &hello.command),
         };
         let uploader = Uploader::start(metadata.clone(), {
             let telemetry = telemetry.clone();
             let metadata = metadata.clone();
             move |spans| {
-                upload(transport.as_ref(), telemetry.as_deref(), &metadata, &spans);
+                upload(transport.as_deref(), telemetry.as_deref(), &metadata, &spans);
             }
         });
         let session = AgentSession {
             uploader,
             telemetry,
+            owns_telemetry,
             provider: tags
                 .get("ci.provider.name")
                 .cloned()
@@ -262,7 +439,7 @@ impl AgentSession {
         if let Some(tag) = self.codeowners_cache.get(source_file) {
             return tag.clone();
         }
-        let tag = codeowners_tag(self.codeowners.as_ref(), source_file);
+        let tag = codeowners_tag(self.codeowners.as_deref(), source_file);
         self.codeowners_cache.insert(source_file.to_string(), tag.clone());
         tag
     }
@@ -426,8 +603,10 @@ impl AgentSession {
     /// after the test binary was told its results are delivered, so a slow
     /// telemetry endpoint or upload does not hold it up.
     pub fn close(&self) {
-        if let Some(t) = &self.telemetry {
-            t.stop();
+        if self.owns_telemetry {
+            if let Some(t) = &self.telemetry {
+                t.stop();
+            }
         }
         if let Some(finalizer) = self.finalizer.take() {
             finalizer.run();
