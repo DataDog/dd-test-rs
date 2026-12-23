@@ -7,11 +7,11 @@
 use crate::config::Config;
 use dd_test_core::debug;
 use libdd_capabilities_impl::NativeCapabilities;
-use libdd_common::tag::Tag;
 use libdd_telemetry::config::TelemetryEndpoint;
 use libdd_telemetry::data::metrics::{MetricNamespace, MetricType};
 use libdd_telemetry::metrics::ContextKey;
 use libdd_telemetry::worker::{TelemetryWorkerBuilder, TelemetryWorkerFlavor, TelemetryWorkerHandle};
+use libdd_types::tag::Tag;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -173,7 +173,7 @@ mod tests {
     fn url(env: &[(&str, &str)]) -> String {
         let env: HashMap<&str, &str> = env.iter().copied().collect();
         let config = Config::from_lookup(|key| env.get(key).map(|v| v.to_string()));
-        worker_config(&config).unwrap().endpoint().unwrap().url.to_string()
+        worker_config(&config).unwrap().endpoint().unwrap().url().to_string()
     }
 
     #[test]

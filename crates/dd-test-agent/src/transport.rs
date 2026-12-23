@@ -205,6 +205,11 @@ impl Transport {
     pub fn new(config: &Config, cache: Option<ReadCache>) -> Result<Transport, String> {
         static CRYPTO: Once = Once::new();
         CRYPTO.call_once(|| {
+            // Keep `ring` as the TLS crypto provider: `libdd-networking/https`
+            // already depends on `ring`, and release binaries cross-compile for
+            // linux-musl using `musl-gcc` without the CMake/bindgen toolchain
+            // that `aws-lc-rs` requires.
+            #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()

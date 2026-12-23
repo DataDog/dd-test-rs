@@ -28,7 +28,7 @@ jobs:
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: cargo-nextest@0.9.143
-      # The wrapper and agent build on stable (MSRV 1.88). The end-to-end test
+      # The wrapper and agent build on stable (MSRV 1.91.1). The end-to-end test
       # builds fixtures/basic, and with it the harness, on the matrix toolchain.
       - run: cargo +stable test --workspace --locked
         env:
@@ -40,8 +40,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.88 --profile minimal --no-self-update
-      - run: cargo +1.88 build --workspace --locked
+      - run: rustup toolchain install 1.91.1 --profile minimal --no-self-update
+      - run: cargo +1.91.1 build --workspace --locked
 
   lint:
     runs-on: ubuntu-latest
