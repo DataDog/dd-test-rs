@@ -1,10 +1,34 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static DEBUG: AtomicBool = AtomicBool::new(false);
+
+pub type WarnSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+thread_local! {
+    static WARN_SINK: RefCell<Option<WarnSink>> = const { RefCell::new(None) };
+}
+
+pub fn current_warn_sink() -> Option<WarnSink> {
+    WARN_SINK.with(|cell| cell.borrow().clone())
+}
+
+pub fn with_warn_sink<T>(sink: Option<WarnSink>, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<WarnSink>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            WARN_SINK.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = WARN_SINK.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), sink));
+    let _guard = Guard(prev);
+    f()
+}
 
 pub fn set_debug(enabled: bool) {
     DEBUG.store(enabled, Ordering::Relaxed);
@@ -15,6 +39,12 @@ pub fn debug_enabled() -> bool {
 }
 
 pub fn write(level: &str, message: std::fmt::Arguments<'_>) {
+    if level == "warn" {
+        if let Some(sink) = current_warn_sink() {
+            sink(&message.to_string());
+            return;
+        }
+    }
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "[dd-test {level}] {message}");
 }

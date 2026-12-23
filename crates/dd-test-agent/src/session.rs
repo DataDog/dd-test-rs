@@ -10,7 +10,7 @@ use crate::ids::{new_id, now_nanos};
 use crate::nextest;
 use crate::read_cache::{self, ReadCache, Scope};
 use crate::telemetry::{self, Telemetry};
-use crate::transport::{Intake, Transport};
+use crate::transport::{Intake, SharedClient, Transport};
 use crate::uploader::Uploader;
 use dd_test_core::protocol::{
     AutoTestRetries, Bootstrap, EarlyFlakeDetection, Finish, Hello, Status, TestManagement, TestRecord,
@@ -68,6 +68,7 @@ struct CachedRepo {
     codeowners: Option<Arc<Codeowners>>,
 }
 
+type RepoKey = (Option<PathBuf>, PathBuf);
 type TelemetryKey = (String, String, String, String);
 
 /// State shared across test binaries served by one per-invocation agent daemon.
@@ -76,20 +77,24 @@ pub struct SharedState {
     parent_pid: Option<u32>,
     provider_tags: Tags,
     cache: OnceLock<Option<ReadCache>>,
-    transport: OnceLock<Option<Arc<Transport>>>,
-    repos: Mutex<Vec<Arc<CachedRepo>>>,
+    client: OnceLock<Result<Arc<SharedClient>, String>>,
+    repos: Mutex<HashMap<RepoKey, Arc<CachedRepo>>>,
     telemetry: Mutex<HashMap<TelemetryKey, Option<Arc<Telemetry>>>>,
 }
 
 impl SharedState {
     pub fn new(config: Config, parent_pid: Option<u32>) -> SharedState {
+        Self::new_with_env(config, parent_pid, &ProcessEnv)
+    }
+
+    fn new_with_env(config: Config, parent_pid: Option<u32>, env: &dyn ci::Env) -> SharedState {
         SharedState {
             config,
             parent_pid,
-            provider_tags: ci::provider_tags(&ProcessEnv),
+            provider_tags: ci::provider_tags(env),
             cache: OnceLock::new(),
-            transport: OnceLock::new(),
-            repos: Mutex::new(Vec::new()),
+            client: OnceLock::new(),
+            repos: Mutex::new(HashMap::new()),
             telemetry: Mutex::new(HashMap::new()),
         }
     }
@@ -109,29 +114,46 @@ impl SharedState {
     }
 
     fn transport(&self, library_version: &str) -> Option<Arc<Transport>> {
-        self.transport
-            .get_or_init(|| match Transport::new(&self.config, self.cache(library_version)) {
-                Ok(transport) => Some(Arc::new(transport)),
-                Err(error) => {
-                    warn!("test results will not be sent to Datadog: {error}");
-                    None
-                }
-            })
-            .clone()
+        match self
+            .client
+            .get_or_init(|| SharedClient::new(&self.config).map(Arc::new))
+        {
+            Ok(client) => Some(Arc::new(Transport::with_client(
+                Arc::clone(client),
+                &self.config,
+                self.cache(library_version),
+            ))),
+            Err(error) => {
+                warn!("test results will not be sent to Datadog: {error}");
+                None
+            }
+        }
+    }
+
+    fn repo_key(&self, working_dir: &Path) -> RepoKey {
+        let checkout_root = find_git_root(working_dir);
+        let provider_workspace = self.provider_tags.get("ci.workspace_path").map(String::as_str);
+        let root_key = match (provider_workspace, &checkout_root) {
+            (Some(workspace), _) => repo_root(Some(workspace), working_dir),
+            (None, Some(git_root)) => git_root.clone(),
+            (None, None) => working_dir.to_path_buf(),
+        };
+        (checkout_root, root_key)
     }
 
     fn repo_for(&self, working_dir: &Path, cache: Option<&ReadCache>) -> Arc<CachedRepo> {
+        self.repo_for_with_env(&ProcessEnv, working_dir, cache)
+    }
+
+    fn repo_for_with_env(&self, env: &dyn ci::Env, working_dir: &Path, cache: Option<&ReadCache>) -> Arc<CachedRepo> {
+        let key = self.repo_key(working_dir);
         {
             let repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(found) = repos
-                .iter()
-                .filter(|r| working_dir.starts_with(&r.repo_root) && !has_nested_git(working_dir, &r.repo_root))
-                .max_by_key(|r| r.repo_root.as_os_str().len())
-            {
+            if let Some(found) = repos.get(&key) {
                 return Arc::clone(found);
             }
         }
-        let tags = ci::collect(&ProcessEnv, self.provider_tags.clone(), working_dir, cache);
+        let tags = ci::collect(env, self.provider_tags.clone(), working_dir, cache);
         let root = repo_root(tags.get("ci.workspace_path").map(String::as_str), working_dir);
         let codeowners = Codeowners::discover(&root).map(Arc::new);
         let entry = Arc::new(CachedRepo {
@@ -140,11 +162,7 @@ impl SharedState {
             codeowners,
         });
         let mut repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = repos.iter().find(|r| r.repo_root == entry.repo_root) {
-            return Arc::clone(existing);
-        }
-        repos.push(Arc::clone(&entry));
-        entry
+        Arc::clone(repos.entry(key).or_insert(entry))
     }
 
     fn telemetry(
@@ -181,18 +199,14 @@ impl SharedState {
     }
 }
 
-fn has_nested_git(working_dir: &Path, repo_root: &Path) -> bool {
+fn find_git_root(working_dir: &Path) -> Option<PathBuf> {
     let mut current = working_dir;
-    while current != repo_root {
+    loop {
         if current.join(".git").exists() {
-            return true;
+            return Some(current.to_path_buf());
         }
-        let Some(parent) = current.parent() else {
-            return true;
-        };
-        current = parent;
+        current = current.parent()?;
     }
-    false
 }
 
 /// One test session: one test binary, or the run of a `cargo nextest run`.
@@ -797,10 +811,22 @@ fn load_features(
     let want_tm =
         settings.test_management.enabled && config.test_management_enabled && !context.repository_url.is_empty();
 
+    let warn_sink = dd_test_core::log::current_warn_sink();
     let (known, properties) = std::thread::scope(|scope| {
-        let known = want_efd.then(|| scope.spawn(|| api::fetch_known_tests(transport, cache, context, telemetry)));
-        let properties =
-            want_tm.then(|| scope.spawn(|| api::fetch_test_management(transport, cache, context, telemetry)));
+        let known = want_efd.then(|| {
+            let sink = warn_sink.clone();
+            scope.spawn(move || {
+                dd_test_core::log::with_warn_sink(sink, || api::fetch_known_tests(transport, cache, context, telemetry))
+            })
+        });
+        let properties = want_tm.then(|| {
+            let sink = warn_sink.clone();
+            scope.spawn(move || {
+                dd_test_core::log::with_warn_sink(sink, || {
+                    api::fetch_test_management(transport, cache, context, telemetry)
+                })
+            })
+        });
         (known.map(join), properties.map(join))
     });
 
@@ -1252,5 +1278,74 @@ mod tests {
         assert_eq!(requests.poisoned.load(Ordering::SeqCst), 0);
         assert_eq!(requests.answered.load(Ordering::SeqCst), 2);
         assert_eq!(requests.unexpected.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn shared_state_distinguishes_git_checkouts_in_same_ci_workspace() {
+        use std::process::Command;
+
+        struct MapEnv(BTreeMap<String, String>);
+        impl ci::Env for MapEnv {
+            fn get(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn vars(&self) -> Vec<(String, String)> {
+                self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dd-test-multi-git-{:x}", new_id()));
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let init_repo = |path: &Path, remote: &str, msg: &str| {
+            let run = |args: &[&str]| {
+                let status = Command::new("git")
+                    .args(args)
+                    .current_dir(path)
+                    .env("GIT_AUTHOR_NAME", "Test")
+                    .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                    .env("GIT_COMMITTER_NAME", "Test")
+                    .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?} failed");
+            };
+            run(&["init", "-q"]);
+            run(&["remote", "add", "origin", remote]);
+            std::fs::write(path.join("file.txt"), msg).unwrap();
+            run(&["add", "file.txt"]);
+            run(&["commit", "-q", "-m", msg]);
+        };
+
+        init_repo(&repo_a, "https://github.com/example/repo-a.git", "commit-a");
+        init_repo(&repo_b, "https://github.com/example/repo-b.git", "commit-b");
+
+        let workspace = canonical(&dir);
+        let env = MapEnv(BTreeMap::from([
+            ("JENKINS_URL".to_string(), "https://jenkins.example.com".to_string()),
+            ("WORKSPACE".to_string(), workspace.to_string_lossy().to_string()),
+        ]));
+        let config = Config::from_lookup(|_| None);
+        let shared = SharedState::new_with_env(config, Some(std::process::id()), &env);
+
+        let cached_a = shared.repo_for_with_env(&env, &canonical(&repo_a), None);
+        let cached_b = shared.repo_for_with_env(&env, &canonical(&repo_b), None);
+
+        assert_eq!(cached_a.repo_root, workspace);
+        assert_eq!(cached_b.repo_root, workspace);
+        assert_eq!(
+            cached_a.tags.get("git.repository_url").map(String::as_str),
+            Some("https://github.com/example/repo-a.git")
+        );
+        assert_eq!(
+            cached_b.tags.get("git.repository_url").map(String::as_str),
+            Some("https://github.com/example/repo-b.git")
+        );
+        assert_ne!(cached_a.tags.get("git.commit.sha"), cached_b.tags.get("git.commit.sha"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

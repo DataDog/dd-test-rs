@@ -57,7 +57,16 @@ pub struct AgentClient {
     replies: Mutex<Receiver<Message>>,
     bootstrap_timeout: Duration,
     /// Not waited for: after `finished`, the per-binary agent only flushes telemetry.
-    _child: Option<Child>,
+    child: Mutex<Option<Child>>,
+    /// When connected to a daemon socket, kept so `bootstrap` can fall back to
+    /// per-binary pipe mode if the daemon drops the connection before accepting
+    /// the session.
+    fallback_program: Option<PathBuf>,
+}
+
+enum BootstrapError {
+    Disconnected,
+    Failed(String),
 }
 
 impl AgentClient {
@@ -69,7 +78,7 @@ impl AgentClient {
             if let Some(ppid) = parent_pid {
                 if let Some(socket_path) = daemon_socket_path(program, ppid) {
                     if let Ok(stream) = connect_or_start_daemon(program, &socket_path, ppid) {
-                        if let Ok(client) = AgentClient::from_unix_stream(stream) {
+                        if let Ok(client) = AgentClient::from_unix_stream(stream, Some(program.to_path_buf())) {
                             return Ok(client);
                         }
                     }
@@ -97,31 +106,46 @@ impl AgentClient {
             writer: Mutex::new(Some(Writer::Pipe(stdin))),
             replies: Mutex::new(replies),
             bootstrap_timeout: BOOTSTRAP_TIMEOUT,
-            _child: Some(child),
+            child: Mutex::new(Some(child)),
+            fallback_program: None,
         })
     }
 
     #[cfg(unix)]
-    fn from_unix_stream(stream: std::os::unix::net::UnixStream) -> Result<AgentClient, String> {
+    fn from_unix_stream(
+        stream: std::os::unix::net::UnixStream,
+        fallback_program: Option<PathBuf>,
+    ) -> Result<AgentClient, String> {
         let reader_stream = stream.try_clone().map_err(|e| e.to_string())?;
         let replies = spawn_reader(reader_stream)?;
         Ok(AgentClient {
             writer: Mutex::new(Some(Writer::Socket(stream))),
             replies: Mutex::new(replies),
             bootstrap_timeout: BOOTSTRAP_TIMEOUT,
-            _child: None,
+            child: Mutex::new(None),
+            fallback_program,
         })
     }
 
-    fn write(&self, message: &Message) {
+    fn try_write(&self, message: &Message, warn_on_error: bool) -> bool {
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(stream) = writer.as_mut() else { return };
+        let Some(stream) = writer.as_mut() else {
+            return false;
+        };
         let mut line = message.encode();
         line.push('\n');
         if stream.write_all(line.as_bytes()).is_err() {
-            warn!("lost the connection to the Datadog test agent");
+            if warn_on_error {
+                warn!("lost the connection to the Datadog test agent");
+            }
             *writer = None;
+            return false;
         }
+        true
+    }
+
+    fn write(&self, message: &Message) {
+        self.try_write(message, true);
     }
 
     fn reply(&self, timeout: Duration) -> Result<Message, RecvTimeoutError> {
@@ -129,6 +153,36 @@ impl AgentClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .recv_timeout(timeout)
+    }
+
+    fn bootstrap_once(&self, hello: &Hello, warn_on_write_error: bool) -> Result<Bootstrap, BootstrapError> {
+        if !self.try_write(&Message::Hello(hello.clone()), warn_on_write_error) {
+            return Err(BootstrapError::Disconnected);
+        }
+        match self.reply(self.bootstrap_timeout) {
+            Ok(Message::Bootstrap(bootstrap)) => Ok(bootstrap),
+            Ok(Message::Error(error)) => Err(BootstrapError::Failed(error)),
+            Ok(other) => Err(BootstrapError::Failed(format!("unexpected agent reply {other:?}"))),
+            Err(RecvTimeoutError::Disconnected) => Err(BootstrapError::Disconnected),
+            Err(RecvTimeoutError::Timeout) => {
+                self.write(&Message::Cancel);
+                Err(BootstrapError::Failed(reply_error(
+                    RecvTimeoutError::Timeout,
+                    self.bootstrap_timeout,
+                )))
+            }
+        }
+    }
+
+    fn fallback_to_pipe(&self, program: &Path) -> Result<(), String> {
+        let pipe = AgentClient::spawn(program)?;
+        let new_writer = pipe.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let new_child = pipe.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let new_replies = pipe.replies.into_inner().unwrap_or_else(|e| e.into_inner());
+        *self.writer.lock().unwrap_or_else(|e| e.into_inner()) = new_writer;
+        *self.replies.lock().unwrap_or_else(|e| e.into_inner()) = new_replies;
+        *self.child.lock().unwrap_or_else(|e| e.into_inner()) = new_child;
+        Ok(())
     }
 }
 
@@ -140,6 +194,7 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(reader: R) -> Result<Receiver
             for line in BufReader::new(reader).lines() {
                 let Ok(line) = line else { return };
                 match Message::decode(&line) {
+                    Ok(Message::Warn(message)) => warn!("{message}"),
                     Ok(message) => {
                         if replies_tx.send(message).is_err() {
                             return;
@@ -155,16 +210,23 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(reader: R) -> Result<Receiver
 
 impl Backend for AgentClient {
     fn bootstrap(&self, hello: &Hello) -> Result<Bootstrap, String> {
-        self.write(&Message::Hello(hello.clone()));
-        match self.reply(self.bootstrap_timeout) {
-            Ok(Message::Bootstrap(bootstrap)) => Ok(bootstrap),
-            Ok(Message::Error(error)) => Err(error),
-            Ok(other) => Err(format!("unexpected agent reply {other:?}")),
-            Err(error) => {
-                if error == RecvTimeoutError::Timeout {
-                    self.write(&Message::Cancel);
+        let has_fallback = self.fallback_program.is_some();
+        match self.bootstrap_once(hello, !has_fallback) {
+            Ok(bootstrap) => Ok(bootstrap),
+            Err(BootstrapError::Failed(error)) => Err(error),
+            Err(BootstrapError::Disconnected) => {
+                if let Some(program) = &self.fallback_program {
+                    self.fallback_to_pipe(program)?;
+                    match self.bootstrap_once(hello, true) {
+                        Ok(bootstrap) => Ok(bootstrap),
+                        Err(BootstrapError::Failed(error)) => Err(error),
+                        Err(BootstrapError::Disconnected) => {
+                            Err(reply_error(RecvTimeoutError::Disconnected, self.bootstrap_timeout))
+                        }
+                    }
+                } else {
+                    Err(reply_error(RecvTimeoutError::Disconnected, self.bootstrap_timeout))
                 }
-                Err(reply_error(error, self.bootstrap_timeout))
             }
         }
     }
@@ -217,9 +279,48 @@ fn current_euid() -> u32 {
 
 #[cfg(unix)]
 fn is_daemon_key_env(key: &str) -> bool {
-    key.starts_with("DD_")
-        || key.starts_with("GIT_")
-        || key == "CI"
+    const PREFIXES: &[&str] = &[
+        "DD_",
+        "GIT_",
+        "GITHUB_",
+        "CI_",
+        "APPVEYOR_",
+        "BITBUCKET_",
+        "BITRISE_",
+        "BITRISEIO_",
+        "BUDDY_",
+        "BUILDKITE_",
+        "CIRCLE_",
+        "SYSTEM_",
+        "BUILD_",
+        "TEAMCITY_",
+        "CF_",
+        "TRAVIS_",
+        "CODEBUILD_",
+        "DRONE_",
+    ];
+    const EXACT: &[&str] = &[
+        "CI",
+        "APPVEYOR",
+        "TF_BUILD",
+        "BUDDY",
+        "BUILDKITE",
+        "CIRCLECI",
+        "GITLAB_CI",
+        "JENKINS_URL",
+        "TRAVIS",
+        "DRONE",
+        "JOB_CHECK_RUN_ID",
+        "JOB_NAME",
+        "WORKSPACE",
+        "NODE_NAME",
+        "NODE_LABELS",
+        "CHANGE_ID",
+        "CHANGE_TARGET",
+        "HOME",
+    ];
+    PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+        || EXACT.contains(&key)
         || key.eq_ignore_ascii_case("HTTP_PROXY")
         || key.eq_ignore_ascii_case("HTTPS_PROXY")
         || key.eq_ignore_ascii_case("NO_PROXY")
@@ -228,30 +329,46 @@ fn is_daemon_key_env(key: &str) -> bool {
 
 #[cfg(unix)]
 fn daemon_env_hash(program: &Path, parent_pid: u32) -> u64 {
-    let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| is_daemon_key_env(k)).collect();
-    vars.sort();
-    daemon_env_hash_from(program, parent_pid, &vars)
+    daemon_env_hash_iter(program, parent_pid, std::env::vars_os())
 }
 
 #[cfg(unix)]
-fn daemon_env_hash_from(program: &Path, parent_pid: u32, sorted_vars: &[(String, String)]) -> u64 {
+fn daemon_env_hash_iter<I, K, V>(program: &Path, parent_pid: u32, vars: I) -> u64
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<std::ffi::OsString>,
+    V: Into<std::ffi::OsString>,
+{
+    let mut filtered: Vec<(std::ffi::OsString, std::ffi::OsString)> = vars
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .filter(|(k, _)| is_daemon_key_env(&k.to_string_lossy()))
+        .collect();
+    filtered.sort();
+    daemon_env_hash_from(program, parent_pid, &filtered)
+}
+
+#[cfg(unix)]
+fn daemon_env_hash_from(
+    program: &Path,
+    parent_pid: u32,
+    sorted_vars: &[(impl AsRef<std::ffi::OsStr>, impl AsRef<std::ffi::OsStr>)],
+) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x00000100000001b3;
     let mut hash = FNV_OFFSET;
     let mut mix = |bytes: &[u8]| {
-        for &byte in bytes {
+        for &byte in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(FNV_PRIME);
         }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(FNV_PRIME);
     };
     mix(&crate::protocol::VERSION.to_le_bytes());
     mix(program.as_os_str().as_encoded_bytes());
     mix(&parent_pid.to_le_bytes());
     for (k, v) in sorted_vars {
-        mix(k.as_bytes());
-        mix(v.as_bytes());
+        mix(k.as_ref().as_encoded_bytes());
+        mix(v.as_ref().as_encoded_bytes());
     }
     hash
 }
@@ -443,5 +560,110 @@ mod tests {
         assert!(client.bootstrap(&hello).is_ok());
         client.finish(Finish::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_env_hash_handles_non_utf8_env_vars() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let program = Path::new("/usr/bin/dd-test-wrapper");
+        let bad_bytes = OsString::from_vec(vec![0xff, 0xfe, b'a']);
+        let other_bad = OsString::from_vec(vec![0xff, 0xfe, b'b']);
+
+        let base = vec![(OsString::from("DD_API_KEY"), OsString::from("k1"))];
+        let with_unrelated = vec![
+            (OsString::from("DD_API_KEY"), OsString::from("k1")),
+            (OsString::from("UNRELATED_BIN"), bad_bytes.clone()),
+        ];
+        let with_dd_bad_a = vec![
+            (OsString::from("DD_API_KEY"), OsString::from("k1")),
+            (OsString::from("DD_CUSTOM"), bad_bytes),
+        ];
+        let with_dd_bad_b = vec![
+            (OsString::from("DD_API_KEY"), OsString::from("k1")),
+            (OsString::from("DD_CUSTOM"), other_bad),
+        ];
+
+        let h_base = daemon_env_hash_iter(program, 100, base);
+        assert_eq!(h_base, daemon_env_hash_iter(program, 100, with_unrelated));
+        let h_a = daemon_env_hash_iter(program, 100, with_dd_bad_a);
+        let h_b = daemon_env_hash_iter(program, 100, with_dd_bad_b);
+        assert_ne!(h_base, h_a);
+        assert_ne!(h_a, h_b);
+    }
+
+    #[test]
+    fn daemon_key_isolates_ci_provider_metadata() {
+        let program = Path::new("/usr/bin/dd-test-wrapper");
+        let base = vec![("DD_API_KEY", "k1"), ("GITHUB_JOB", "unit"), ("GITHUB_RUN_ID", "100")];
+        let h0 = daemon_env_hash_iter(program, 42, base.clone());
+
+        for (key, value) in [
+            ("GITHUB_JOB", "integration"),
+            ("GITHUB_RUN_ID", "101"),
+            ("CI_JOB_ID", "job-2"),
+            ("BUILDKITE_JOB_ID", "bk-2"),
+            ("CIRCLE_JOB", "test-2"),
+            ("JOB_NAME", "jenkins-job"),
+            ("WORKSPACE", "/ws/2"),
+            ("HOME", "/home/other"),
+        ] {
+            let mut vars = base.clone();
+            vars.push((key, value));
+            assert_ne!(
+                h0,
+                daemon_env_hash_iter(program, 42, vars),
+                "expected {key} to affect daemon key"
+            );
+        }
+    }
+
+    #[test]
+    fn bootstrap_falls_back_to_pipe_when_daemon_drops_handshake() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = std::env::temp_dir().join(format!("dd-test-drop-hs-{:x}", crate::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("closing.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let stream = UnixStream::connect(&socket).unwrap();
+        // Simulate the daemon closing its listener right after the client connected.
+        drop(listener);
+
+        let agent = dir.join("agent");
+        let bootstrap = Message::Bootstrap(Bootstrap::default()).encode();
+        let finished = Message::Finished.encode();
+        let script =
+            format!("#!/bin/sh\nread line\nprintf '%s\\n' '{bootstrap}'\nread line\nprintf '%s\\n' '{finished}'\n");
+        std::fs::write(&agent, script).unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let client = AgentClient::from_unix_stream(stream, Some(agent)).unwrap();
+        let hello = Hello {
+            module: "m".into(),
+            crate_name: "c".into(),
+            binary: "b".into(),
+            rustc_version: "1".into(),
+            library_version: "0".into(),
+            command: "cargo test".into(),
+            working_dir: ".".into(),
+            parent_pid: Some(std::process::id()),
+        };
+        assert!(client.bootstrap(&hello).is_ok());
+        client.finish(Finish::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reader_surfaces_warn_messages_before_reply() {
+        let payload = format!(
+            "{}\n{}\n",
+            Message::Warn("settings failed".into()).encode(),
+            Message::Bootstrap(Bootstrap::default()).encode(),
+        );
+        let replies = spawn_reader(std::io::Cursor::new(payload)).unwrap();
+        let reply = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(reply, Message::Bootstrap(Bootstrap::default()));
     }
 }

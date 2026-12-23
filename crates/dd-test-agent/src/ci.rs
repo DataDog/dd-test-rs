@@ -25,7 +25,9 @@ impl Env for ProcessEnv {
     }
 
     fn vars(&self) -> Vec<(String, String)> {
-        std::env::vars().collect()
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect()
     }
 
     fn is_set(&self, key: &str) -> bool {

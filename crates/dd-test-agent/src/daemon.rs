@@ -18,7 +18,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const POLL_INTERVAL_MS: libc::c_int = 20;
@@ -145,61 +145,70 @@ impl Drop for ActiveGuard {
 }
 
 fn serve_connection(stream: UnixStream, shared: Arc<SharedState>) {
-    let Ok(mut output) = stream.try_clone() else {
+    let Ok(output) = stream.try_clone() else {
         return;
     };
+    let output = Arc::new(Mutex::new(output));
     let mut lines = BufReader::new(stream).lines();
-    let reply = |output: &mut UnixStream, message: Message| {
-        let _ = writeln!(output, "{}", message.encode()).and_then(|_| output.flush());
+    let reply = |output: &Arc<Mutex<UnixStream>>, message: Message| {
+        let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = writeln!(out, "{}", message.encode()).and_then(|_| out.flush());
     };
+    let warn_output = Arc::clone(&output);
+    let warn_sink: dd_test_core::log::WarnSink = Arc::new(move |message: &str| {
+        let mut out = warn_output.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = writeln!(out, "{}", Message::Warn(message.to_string()).encode()).and_then(|_| out.flush());
+    });
 
-    let hello = match lines
-        .next()
-        .map(|line| line.map_err(|e| e.to_string()).and_then(|l| Message::decode(&l)))
-    {
-        Some(Ok(Message::Hello(hello))) => hello,
-        Some(Ok(other)) => {
-            reply(&mut output, Message::Error(format!("expected hello, got {other:?}")));
-            return;
-        }
-        Some(Err(error)) => {
-            reply(&mut output, Message::Error(error));
-            return;
-        }
-        None => return,
-    };
-
-    if shared.config().api_key.is_empty() {
-        reply(&mut output, Message::Error("DD_API_KEY is not set".to_string()));
-        return;
-    }
-
-    let (mut session, bootstrap) = AgentSession::start_shared(&hello, &shared);
-    reply(&mut output, Message::Bootstrap(bootstrap));
-    session.join_run(&hello);
-
-    for line in lines {
-        let Ok(line) = line else { break };
-        match Message::decode(&line) {
-            Ok(Message::Test(record)) => session.record(record),
-            Ok(Message::Finish(finish)) => {
-                session.finish(Some(finish));
-                reply(&mut output, Message::Finished);
-                session.close();
+    dd_test_core::log::with_warn_sink(Some(warn_sink), || {
+        let hello = match lines
+            .next()
+            .map(|line| line.map_err(|e| e.to_string()).and_then(|l| Message::decode(&l)))
+        {
+            Some(Ok(Message::Hello(hello))) => hello,
+            Some(Ok(other)) => {
+                reply(&output, Message::Error(format!("expected hello, got {other:?}")));
                 return;
             }
-            Ok(Message::Cancel) => {
-                debug!("the test binary runs without Datadog, nothing is reported");
-                session.cancel();
-                session.close();
+            Some(Err(error)) => {
+                reply(&output, Message::Error(error));
                 return;
             }
-            Ok(other) => warn!("unexpected message from the test binary: {other:?}"),
-            Err(error) => warn!("invalid message from the test binary: {error}"),
+            None => return,
+        };
+
+        if shared.config().api_key.is_empty() {
+            reply(&output, Message::Error("DD_API_KEY is not set".to_string()));
+            return;
         }
-    }
-    session.finish(None);
-    session.close();
+
+        let (mut session, bootstrap) = AgentSession::start_shared(&hello, &shared);
+        reply(&output, Message::Bootstrap(bootstrap));
+        session.join_run(&hello);
+
+        for line in lines {
+            let Ok(line) = line else { break };
+            match Message::decode(&line) {
+                Ok(Message::Test(record)) => session.record(record),
+                Ok(Message::Finish(finish)) => {
+                    session.finish(Some(finish));
+                    reply(&output, Message::Finished);
+                    session.close();
+                    return;
+                }
+                Ok(Message::Cancel) => {
+                    debug!("the test binary runs without Datadog, nothing is reported");
+                    session.cancel();
+                    session.close();
+                    return;
+                }
+                Ok(other) => warn!("unexpected message from the test binary: {other:?}"),
+                Err(error) => warn!("invalid message from the test binary: {error}"),
+            }
+        }
+        session.finish(None);
+        session.close();
+    });
 }
 
 fn lock_file_path(socket_path: &Path) -> PathBuf {
@@ -241,7 +250,7 @@ impl ParentWatch {
     }
 
     fn alive(&self) -> bool {
-        if self.pid <= 1 {
+        if self.pid == 0 {
             return false;
         }
         if let Some(expected) = self.start {
@@ -502,6 +511,136 @@ mod tests {
 
         assert_eq!(handle.join().unwrap(), 0);
         assert_eq!(uploads.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_watch_treats_pid_zero_as_dead_and_pid_one_as_alive() {
+        assert!(!ParentWatch::new(0).alive());
+        assert!(ParentWatch::new(1).alive());
+    }
+
+    #[test]
+    fn cleans_up_stale_socket_left_by_crashed_daemon() {
+        let (url, _settings, uploads) = fake_intake();
+        let dir = std::env::temp_dir().join(format!("ddt-stale-{:x}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("d.sock");
+        // Leave a stale file at the socket path with no lock holder.
+        std::fs::write(&socket, b"stale").unwrap();
+
+        let socket_for_daemon = socket.clone();
+        let config = test_config(&url);
+        let handle = std::thread::spawn(move || {
+            serve_socket(
+                &socket_for_daemon,
+                std::process::id(),
+                config,
+                Duration::from_millis(200),
+            )
+        });
+
+        run_client_session(&socket, "after_crash", &dir);
+        assert_eq!(handle.join().unwrap(), 0);
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+        assert!(!socket.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_relays_settings_and_upload_warnings_to_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 65536];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad");
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("ddt-warn-{:x}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("d.sock");
+        let socket_for_daemon = socket.clone();
+        let config = test_config(&url);
+        let handle = std::thread::spawn(move || {
+            serve_socket(
+                &socket_for_daemon,
+                std::process::id(),
+                config,
+                Duration::from_millis(200),
+            )
+        });
+
+        let stream = wait_for_socket(&socket);
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream).lines();
+        let hello = Hello {
+            module: "m".into(),
+            crate_name: "c".into(),
+            binary: "b".into(),
+            rustc_version: "1.91.1".into(),
+            library_version: "0.3.0".into(),
+            command: "cargo test".into(),
+            working_dir: dir.to_string_lossy().to_string(),
+            parent_pid: Some(std::process::id()),
+        };
+        writeln!(writer, "{}", Message::Hello(hello).encode()).unwrap();
+        writer.flush().unwrap();
+
+        let mut bootstrap_warns = Vec::new();
+        loop {
+            match Message::decode(&reader.next().unwrap().unwrap()).unwrap() {
+                Message::Warn(msg) => bootstrap_warns.push(msg),
+                Message::Bootstrap(_) => break,
+                other => panic!("unexpected message before bootstrap: {other:?}"),
+            }
+        }
+        assert!(
+            bootstrap_warns
+                .iter()
+                .any(|m| m.contains("could not fetch Test Optimization settings")),
+            "expected settings warning, got {bootstrap_warns:?}"
+        );
+
+        let record = TestRecord {
+            trace_id: new_id(),
+            span_id: new_id(),
+            suite: "s".into(),
+            name: "t".into(),
+            source_file: None,
+            start_line: 0,
+            end_line: 0,
+            start: 1_000,
+            duration: 500,
+            tags: BTreeMap::from([("test.status".to_string(), "pass".to_string())]),
+            error: None,
+            outcome: Some(Status::Pass),
+        };
+        writeln!(writer, "{}", Message::Test(record).encode()).unwrap();
+        writeln!(writer, "{}", Message::Finish(Finish::default()).encode()).unwrap();
+        writer.flush().unwrap();
+
+        let mut finish_warns = Vec::new();
+        loop {
+            match Message::decode(&reader.next().unwrap().unwrap()).unwrap() {
+                Message::Warn(msg) => finish_warns.push(msg),
+                Message::Finished => break,
+                other => panic!("unexpected message before finished: {other:?}"),
+            }
+        }
+        assert!(
+            finish_warns
+                .iter()
+                .any(|m| m.contains("could not send test results to Datadog")),
+            "expected upload warning, got {finish_warns:?}"
+        );
+
+        assert_eq!(handle.join().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
