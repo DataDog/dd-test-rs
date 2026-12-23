@@ -33,13 +33,24 @@ pub fn serve(input: impl BufRead, mut output: impl Write) -> i32 {
 
     let config = Config::from_env();
     dd_test_core::log::set_debug(config.debug);
-    if config.api_key.is_empty() {
+    let payloads_in_files = config.payloads_in_files;
+    if payloads_in_files {
+        if config.outputs_dir.is_none() {
+            reply(
+                &mut output,
+                Message::Error("TEST_UNDECLARED_OUTPUTS_DIR is not set".to_string()),
+            );
+            return 0;
+        }
+    } else if config.api_key.is_empty() {
         reply(&mut output, Message::Error("DD_API_KEY is not set".to_string()));
         return 0;
     }
     let (mut session, bootstrap) = AgentSession::start(&hello, config);
     reply(&mut output, Message::Bootstrap(bootstrap));
-    session.join_run(&hello);
+    if !payloads_in_files {
+        session.join_run(&hello);
+    }
 
     for line in lines {
         let Ok(line) = line else { break };

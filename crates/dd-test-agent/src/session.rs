@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::api::{self, RequestContext, Settings};
-use crate::ci::{self, ProcessEnv, Tags};
+use crate::ci::{self, Env, ProcessEnv, Tags};
 use crate::codeowners::Codeowners;
 use crate::config::Config;
-use crate::event::{encode_payload, Kind, Metadata, Span};
+use crate::event::{encode_payload, encode_payload_json, Kind, Metadata, Span};
 use crate::ids::{new_id, now_nanos};
 use crate::nextest;
 use crate::read_cache::{self, ReadCache, Scope};
@@ -25,6 +25,9 @@ use std::time::Instant;
 pub const FRAMEWORK: &str = "libtest";
 const DEFAULT_ATTEMPT_TO_FIX_RETRIES: u32 = 20;
 const EVENT_TAGS: [&str; 2] = ["test_framework:libtest", "event_type:test"];
+const GITHUB_EVENT_PATH: &str = "GITHUB_EVENT_PATH";
+/// Below the 5.1 MB limit of an uncompressed payload, with room for the uploader enrichment.
+const MAX_FILE_PAYLOAD: usize = 4_000_000;
 pub(crate) const INCOMPLETE_MESSAGE: &str = "The test binary exited before reporting all results";
 
 #[derive(Default)]
@@ -87,16 +90,65 @@ pub struct AgentSession {
     finalizer: Cell<Option<nextest::Finalizer>>,
 }
 
+/// `ProcessEnv` without the variables that name a file the build has not declared.
+struct SandboxedEnv<E>(E);
+
+impl<E: Env> Env for SandboxedEnv<E> {
+    fn get(&self, key: &str) -> Option<String> {
+        if key == GITHUB_EVENT_PATH {
+            return None;
+        }
+        self.0.get(key)
+    }
+
+    fn vars(&self) -> Vec<(String, String)> {
+        self.0
+            .vars()
+            .into_iter()
+            .filter(|(key, _)| key != GITHUB_EVENT_PATH)
+            .collect()
+    }
+
+    fn is_set(&self, key: &str) -> bool {
+        key != GITHUB_EVENT_PATH && self.0.is_set(key)
+    }
+}
+
 impl AgentSession {
     pub fn start(hello: &Hello, config: Config) -> (AgentSession, Bootstrap) {
-        let working_dir = canonical(Path::new(&hello.working_dir));
-        let provider_tags = ci::provider_tags(&ProcessEnv);
+        let from_files = config.payloads_in_files;
+        let working_dir = if from_files {
+            PathBuf::new()
+        } else {
+            canonical(Path::new(&hello.working_dir))
+        };
+        let provider_tags = if from_files {
+            ci::provider_tags(&SandboxedEnv(ProcessEnv))
+        } else {
+            ci::provider_tags(&ProcessEnv)
+        };
         let nextest_run_id = std::env::var("NEXTEST_RUN_ID").ok();
-        let cache = Scope::select(&provider_tags, nextest_run_id.as_deref(), hello.parent_pid)
-            .map(|scope| ReadCache::new(read_cache::default_dir(), &scope, &config, &hello.library_version));
-        let tags = ci::collect(&ProcessEnv, provider_tags, &working_dir, cache.as_ref());
-        let repo_root = repo_root(tags.get("ci.workspace_path").map(String::as_str), &working_dir);
-        let codeowners = Codeowners::discover(&repo_root);
+        let cache = if from_files {
+            None
+        } else {
+            Scope::select(&provider_tags, nextest_run_id.as_deref(), hello.parent_pid)
+                .map(|scope| ReadCache::new(read_cache::default_dir(), &scope, &config, &hello.library_version))
+        };
+        let tags = if from_files {
+            provider_tags
+        } else {
+            ci::collect(&ProcessEnv, provider_tags, &working_dir, cache.as_ref())
+        };
+        let repo_root = if from_files {
+            PathBuf::new()
+        } else {
+            repo_root(tags.get("ci.workspace_path").map(String::as_str), &working_dir)
+        };
+        let codeowners = if from_files {
+            None
+        } else {
+            Codeowners::discover(&repo_root)
+        };
         let user_service = config.service.clone();
         let service = user_service
             .clone()
@@ -116,6 +168,9 @@ impl AgentSession {
         let mut common = config.tags.clone();
         common.extend(tags.clone());
         common.extend(configurations.clone());
+        let bazel = Bazel::read(|key| std::env::var(key).ok());
+        let (name, shard_tags) = bazel.describe(config.session_name.as_deref(), &tags, &hello.command);
+        common.extend(shard_tags);
         for (key, value) in [
             ("_dd.origin", "ciapp-test"),
             ("language", "rust"),
@@ -157,15 +212,22 @@ impl AgentSession {
                 .filter_map(|(key, value)| Some((key.strip_prefix("test.configuration.")?.to_string(), value.clone())))
                 .collect(),
         };
-        let transport = match Transport::new(&config, cache.clone()) {
-            Ok(transport) => Some(transport),
-            Err(error) => {
-                warn!("test results will not be sent to Datadog: {error}");
-                None
+        let transport = if from_files {
+            None
+        } else {
+            match Transport::new(&config, cache.clone()) {
+                Ok(transport) => Some(transport),
+                Err(error) => {
+                    warn!("test results will not be sent to Datadog: {error}");
+                    None
+                }
             }
         };
-        let telemetry =
-            Telemetry::start(&config, &service, &env, &hello.rustc_version, &hello.library_version).map(Arc::new);
+        let telemetry = if from_files {
+            None
+        } else {
+            Telemetry::start(&config, &service, &env, &hello.rustc_version, &hello.library_version).map(Arc::new)
+        };
         let mut bootstrap = match &transport {
             Some(transport) => load_features(
                 transport,
@@ -177,23 +239,34 @@ impl AgentSession {
             ),
             None => Bootstrap::default(),
         };
-        bootstrap.repo_root = Some(repo_root.to_string_lossy().to_string());
-        bootstrap.runner_attempt = nextest::runner_attempt(hello);
+        if !from_files {
+            bootstrap.repo_root = Some(repo_root.to_string_lossy().to_string());
+            bootstrap.runner_attempt = nextest::runner_attempt(hello);
+        }
 
-        let working_directory = relative_directory(&repo_root, &working_dir);
+        let working_directory = if from_files {
+            file_working_directory(&hello.working_dir, tags.get("ci.workspace_path").map(String::as_str))
+        } else {
+            relative_directory(&repo_root, &working_dir)
+        };
         let metadata = Metadata {
             runtime_id: format!("{:016x}{:016x}", new_id(), new_id()),
             library_version: hello.library_version.clone(),
             env,
-            session_name: session_name(config.session_name.as_deref(), &tags, &hello.command),
+            session_name: name,
         };
-        let uploader = Uploader::start({
-            let telemetry = telemetry.clone();
-            let metadata = metadata.clone();
-            move |spans| {
-                upload(transport.as_ref(), telemetry.as_deref(), &metadata, &spans);
-            }
-        });
+        let session_id = new_id();
+        let uploader = if from_files {
+            Uploader::start(file_sink(&config, session_id, &metadata))
+        } else {
+            Uploader::start({
+                let telemetry = telemetry.clone();
+                let metadata = metadata.clone();
+                move |spans| {
+                    upload(transport.as_ref(), telemetry.as_deref(), &metadata, &spans);
+                }
+            })
+        };
         let session = AgentSession {
             uploader,
             telemetry,
@@ -210,7 +283,7 @@ impl AgentSession {
             codeowners_cache: HashMap::new(),
             metadata,
             common,
-            session_id: new_id(),
+            session_id,
             module_id: new_id(),
             start: now_nanos(),
             early_flake_detection: bootstrap.early_flake_detection.is_some(),
@@ -365,7 +438,7 @@ impl AgentSession {
         for (name, suite) in suites {
             let mut span = self.container(Kind::Suite, "libtest.test_suite", &format!("libtest.test_suite.{name}"));
             span.start = suite.start;
-            span.duration = suite.end - suite.start;
+            span.duration = (suite.end - suite.start).max(0);
             span.suite_id = suite.id;
             span.set("test.suite", name);
             if let Some(file) = &suite.source_file {
@@ -391,7 +464,7 @@ impl AgentSession {
             ),
         ] {
             let mut span = self.container(kind, name, &resource);
-            span.duration = end - self.start;
+            span.duration = (end - self.start).max(0);
             set_status(&mut span, status);
             if !complete {
                 span.set("error.message", INCOMPLETE_MESSAGE);
@@ -587,6 +660,136 @@ fn session_name(configured: Option<&str>, tags: &Tags, command: &str) -> String 
     }
 }
 
+/// The target `bazel test` runs in this process, with the shard it was given.
+struct Bazel {
+    target: Option<String>,
+    shard: Option<(u32, u32)>,
+}
+
+impl Bazel {
+    fn read(get: impl Fn(&str) -> Option<String>) -> Bazel {
+        let value = |key: &str| get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let total = value("TEST_TOTAL_SHARDS").and_then(|v| v.parse::<u32>().ok());
+        let index = value("TEST_SHARD_INDEX").and_then(|v| v.parse::<u32>().ok());
+        let shard = match (index, total) {
+            (Some(index), Some(total)) if total >= 2 && index < total => Some((index + 1, total)),
+            _ => None,
+        };
+        Bazel {
+            target: value("TEST_TARGET"),
+            shard,
+        }
+    }
+
+    /// The session name, and the tags that describe the shard it ran.
+    fn describe(&self, configured: Option<&str>, tags: &Tags, command: &str) -> (String, Tags) {
+        let shard_tags = match self.shard {
+            Some((index, total)) => Tags::from([
+                ("bazel.shard.index".to_string(), index.to_string()),
+                ("bazel.shard.total".to_string(), total.to_string()),
+            ]),
+            None => Tags::new(),
+        };
+        let name = match (configured, self.target.as_deref()) {
+            (Some(name), _) => name.to_string(),
+            (None, Some(target)) => match self.shard {
+                Some((index, total)) => format!("{target} (shard {index}/{total})"),
+                None => target.to_string(),
+            },
+            (None, None) => session_name(None, tags, command),
+        };
+        (name, shard_tags)
+    }
+}
+
+/// The directory an event reports for a test that runs in a sandbox of its own.
+fn file_working_directory(working_dir: &str, workspace: Option<&str>) -> String {
+    let path = Path::new(working_dir);
+    if path.is_relative() {
+        let relative = working_dir.replace('\\', "/");
+        return if relative.is_empty() { ".".to_string() } else { relative };
+    }
+    match workspace.and_then(|workspace| path.strip_prefix(workspace).ok()) {
+        Some(relative) if !relative.as_os_str().is_empty() => relative.to_string_lossy().replace('\\', "/"),
+        _ => ".".to_string(),
+    }
+}
+
+/// Writes every batch to the outputs directory, for a build that runs without network.
+fn file_sink(config: &Config, session_id: u64, metadata: &Metadata) -> impl FnMut(Vec<Span>) + Send + 'static {
+    let outputs = config.outputs_dir.clone();
+    let target_metadata = config.bazel_target_metadata_file.clone();
+    let metadata = metadata.clone();
+    let mut started = false;
+    let mut seq = 0u64;
+    move |spans: Vec<Span>| {
+        let Some(outputs) = outputs.as_deref() else { return };
+        if spans.is_empty() {
+            return;
+        }
+        let dir = outputs.join("payloads").join("tests");
+        if !started {
+            started = true;
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                warn!("could not create {}: {error}", dir.display());
+            }
+            if let Some(source) = &target_metadata {
+                stage_target_metadata(outputs, source);
+            }
+        }
+        write_spans(&dir, session_id, &metadata, &mut seq, spans, MAX_FILE_PAYLOAD);
+    }
+}
+
+/// Writes `spans` as one payload, split in half until each payload fits in `limit`.
+fn write_spans(dir: &Path, session_id: u64, metadata: &Metadata, seq: &mut u64, spans: Vec<Span>, limit: usize) {
+    if spans.is_empty() {
+        return;
+    }
+    let payload = encode_payload_json(metadata, &spans);
+    if payload.len() > limit {
+        if spans.len() > 1 {
+            let mut spans = spans;
+            let second = spans.split_off(spans.len() / 2);
+            write_spans(dir, session_id, metadata, seq, spans, limit);
+            write_spans(dir, session_id, metadata, seq, second, limit);
+            return;
+        }
+        warn!(
+            "a payload of {} bytes is above {limit}, it may not be uploaded",
+            payload.len()
+        );
+    }
+    *seq += 1;
+    let name = format!("span_events_{session_id:016x}_{seq}.json");
+    if let Err(error) = write_atomically(dir, &name, &payload) {
+        warn!("could not write {name}: {error}");
+    }
+}
+
+fn stage_target_metadata(outputs: &Path, source: &Path) {
+    let contents = match std::fs::read(source) {
+        Ok(contents) => contents,
+        Err(error) => {
+            warn!("could not read {}: {error}", source.display());
+            return;
+        }
+    };
+    if let Err(error) = write_atomically(outputs, "bazel_target_metadata.json", &contents) {
+        warn!("could not stage the Bazel target metadata: {error}");
+    }
+}
+
+/// Writes `contents` under `name`, through a file a reader never sees half-written.
+fn write_atomically(dir: &Path, name: &str, contents: &[u8]) -> std::io::Result<()> {
+    let temp = dir.join(format!(".{name}.{:x}.tmp", new_id()));
+    let written = std::fs::write(&temp, contents).and_then(|()| std::fs::rename(&temp, dir.join(name)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
 pub(crate) fn set_status(span: &mut Span, status: Status) {
     span.set("test.status", status.as_str());
     span.error = status == Status::Fail;
@@ -743,6 +946,341 @@ mod tests {
         tags.insert("ci.job.name".into(), "unit".into());
         assert_eq!(session_name(None, &tags, "cargo test"), "unit-cargo test");
         assert_eq!(session_name(Some("custom"), &tags, "cargo test"), "custom");
+    }
+
+    struct MapEnv(Tags);
+
+    impl Env for MapEnv {
+        fn get(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn vars(&self) -> Vec<(String, String)> {
+            self.0.clone().into_iter().collect()
+        }
+    }
+
+    #[test]
+    fn reads_no_github_event_file_in_file_mode() {
+        let dir = temp("event");
+        let event = dir.join("event.json");
+        std::fs::write(
+            &event,
+            r#"{"number":7,"pull_request":{"head":{"sha":"head"},"base":{"ref":"main","sha":"base"}}}"#,
+        )
+        .unwrap();
+        let mut vars = Tags::new();
+        vars.insert("GITHUB_SHA".into(), "abc".into());
+        vars.insert("GITHUB_REPOSITORY".into(), "DataDog/dd-test-rs".into());
+        vars.insert("GITHUB_EVENT_PATH".into(), event.to_string_lossy().to_string());
+
+        let tags = ci::provider_tags(&SandboxedEnv(MapEnv(vars.clone())));
+        assert_eq!(tags["ci.provider.name"], "github");
+        assert_eq!(tags["git.commit.sha"], "abc");
+        assert!(!tags.contains_key("pr.number"), "{tags:?}");
+        assert!(!tags.contains_key("git.pull_request.base_branch"));
+
+        let read = ci::provider_tags(&MapEnv(vars));
+        assert_eq!(
+            read["pr.number"], "7",
+            "the file the sandbox hides names the pull request"
+        );
+        assert_eq!(read["git.pull_request.base_branch"], "main");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bazel(vars: &[(&str, &str)]) -> Bazel {
+        let map: BTreeMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Bazel::read(|key| map.get(key).cloned())
+    }
+
+    #[test]
+    fn names_sessions_after_the_bazel_target() {
+        let mut tags = Tags::new();
+        tags.insert("ci.job.name".into(), "unit".into());
+        let describe =
+            |vars: &[(&str, &str)], configured: Option<&str>| bazel(vars).describe(configured, &tags, "bazel test");
+        assert_eq!(
+            Bazel::read(|_| None).describe(None, &Tags::new(), "bazel test").0,
+            "bazel test",
+            "without a job name the command names the session"
+        );
+        assert_eq!(describe(&[], None).0, "unit-bazel test");
+        assert_eq!(
+            describe(&[("TEST_TARGET", "//crates/a:test")], None).0,
+            "//crates/a:test"
+        );
+        assert_eq!(
+            describe(&[("TEST_TARGET", "//crates/a:test")], Some("custom")).0,
+            "custom"
+        );
+        assert_eq!(
+            describe(
+                &[
+                    ("TEST_TARGET", "//crates/a:test"),
+                    ("TEST_TOTAL_SHARDS", "3"),
+                    ("TEST_SHARD_INDEX", "1"),
+                ],
+                None
+            )
+            .0,
+            "//crates/a:test (shard 2/3)",
+            "shards are numbered from one"
+        );
+        assert_eq!(
+            describe(&[("TEST_TOTAL_SHARDS", "3"), ("TEST_SHARD_INDEX", "0")], None).0,
+            "unit-bazel test",
+            "a shard without a target keeps the name of the job"
+        );
+    }
+
+    #[test]
+    fn tags_the_shard_of_a_bazel_target() {
+        let (name, shard) = bazel(&[
+            ("TEST_TARGET", "//a:test"),
+            ("TEST_TOTAL_SHARDS", "2"),
+            ("TEST_SHARD_INDEX", "1"),
+        ])
+        .describe(None, &Tags::new(), "bazel test");
+        assert_eq!(name, "//a:test (shard 2/2)");
+        assert_eq!(shard["bazel.shard.index"], "2");
+        assert_eq!(shard["bazel.shard.total"], "2");
+
+        let (name, shard) = bazel(&[("TEST_TOTAL_SHARDS", "4"), ("TEST_SHARD_INDEX", "0")]).describe(
+            Some("custom"),
+            &Tags::new(),
+            "bazel test",
+        );
+        assert_eq!(name, "custom", "the name the user set wins");
+        assert_eq!(shard["bazel.shard.index"], "1");
+        assert_eq!(shard["bazel.shard.total"], "4");
+
+        for vars in [
+            [("TEST_TOTAL_SHARDS", "1"), ("TEST_SHARD_INDEX", "0")],
+            [("TEST_TOTAL_SHARDS", "0"), ("TEST_SHARD_INDEX", "0")],
+            [("TEST_TOTAL_SHARDS", "3"), ("TEST_SHARD_INDEX", "3")],
+            [("TEST_TOTAL_SHARDS", "3"), ("TEST_SHARD_INDEX", "-1")],
+            [("TEST_TOTAL_SHARDS", "3"), ("TEST_SHARD_INDEX", "first")],
+            [("TEST_TOTAL_SHARDS", "3"), ("TEST_SHARD_INDEX", "")],
+            [("TEST_TOTAL_SHARDS", "3"), ("TEST_SHARD_INDEX", "9")],
+        ] {
+            let (name, shard) = bazel(&vars).describe(None, &Tags::new(), "bazel test");
+            assert_eq!(name, "bazel test", "{vars:?}");
+            assert!(shard.is_empty(), "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn reports_a_working_directory_without_the_sandbox() {
+        assert_eq!(file_working_directory("crates/a", None), "crates/a");
+        assert_eq!(file_working_directory("", None), ".");
+        assert_eq!(file_working_directory("crates\\a", None), "crates/a");
+        assert_eq!(file_working_directory("/sandbox/ws", Some("/sandbox/ws")), ".");
+        assert_eq!(
+            file_working_directory("/sandbox/ws/crates/a", Some("/sandbox/ws")),
+            "crates/a"
+        );
+        assert_eq!(
+            file_working_directory("/sandbox/ws/crates/a", None),
+            ".",
+            "an absolute path the workspace does not hold is not reported"
+        );
+        assert_eq!(file_working_directory("/sandbox/other", Some("/sandbox/ws")), ".");
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dd-test-session-{name}-{:x}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn hello(working_dir: &Path) -> Hello {
+        Hello {
+            module: "m".into(),
+            crate_name: "c".into(),
+            binary: "b".into(),
+            rustc_version: "1.88.0".into(),
+            library_version: "0.0.0".into(),
+            command: "bazel test //crates/a:test".into(),
+            working_dir: working_dir.to_string_lossy().to_string(),
+            parent_pid: None,
+        }
+    }
+
+    fn file_mode_config(outputs: &Path, target_metadata: Option<&Path>) -> Config {
+        let outputs = outputs.to_string_lossy().to_string();
+        let target_metadata = target_metadata.map(Path::to_path_buf);
+        Config::from_lookup(move |key| match key {
+            "DD_TEST_OPTIMIZATION_PAYLOADS_IN_FILES" => Some("true".to_string()),
+            "TEST_UNDECLARED_OUTPUTS_DIR" => Some(outputs.clone()),
+            "DD_TEST_OPTIMIZATION_BAZEL_TARGET_METADATA_FILE" => target_metadata
+                .as_deref()
+                .map(|path| path.to_string_lossy().to_string()),
+            _ => None,
+        })
+    }
+
+    fn test_record() -> TestRecord {
+        TestRecord {
+            trace_id: 1,
+            span_id: 2,
+            suite: "s".into(),
+            name: "t".into(),
+            source_file: Some("src/lib.rs".into()),
+            start_line: 1,
+            end_line: 2,
+            start: now_nanos(),
+            duration: 1_000_000,
+            tags: BTreeMap::new(),
+            error: None,
+            outcome: Some(Status::Pass),
+        }
+    }
+
+    fn payload_files(outputs: &Path) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(outputs.join("payloads").join("tests"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn payload_events(outputs: &Path) -> Vec<serde_json::Value> {
+        payload_files(outputs)
+            .iter()
+            .flat_map(|path| {
+                let payload: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert_eq!(payload["version"], 1, "{}", path.display());
+                payload["events"].as_array().unwrap().clone()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn writes_the_results_of_a_file_mode_session() {
+        let dir = temp("files");
+        let (mut session, bootstrap) = AgentSession::start(&hello(&dir), file_mode_config(&dir, None));
+        assert_eq!(bootstrap.repo_root, None, "a file mode session reads no repository");
+        assert!(session.telemetry.is_none());
+        session.record(test_record());
+        session.finish(Some(Finish::default()));
+
+        let events = payload_events(&dir);
+        let types: Vec<&str> = events.iter().map(|event| event["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["test", "test_suite_end", "test_module_end", "test_session_end"]);
+        let names: Vec<String> = payload_files(&dir)
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|name| name.starts_with("span_events_") && name.ends_with(".json")),
+            "{names:?}"
+        );
+        assert!(!dir.join("bazel_target_metadata.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_a_payload_for_every_batch() {
+        let dir = temp("files-batches");
+        let source = dir.join("target.json");
+        std::fs::write(&source, r#"{"target":"//crates/a:test"}"#).unwrap();
+        let (mut session, _) = AgentSession::start(&hello(&dir), file_mode_config(&dir, Some(&source)));
+        for _ in 0..=crate::uploader::FLUSH_EVENTS {
+            session.record(test_record());
+        }
+        session.finish(Some(Finish::default()));
+
+        assert!(payload_files(&dir).len() >= 2, "a payload per batch");
+        assert_eq!(
+            payload_events(&dir).len(),
+            crate::uploader::FLUSH_EVENTS + 4,
+            "every test and its session, module and suite"
+        );
+        let staged = dir.join("bazel_target_metadata.json");
+        assert_eq!(
+            std::fs::read_to_string(&staged).unwrap(),
+            r#"{"target":"//crates/a:test"}"#
+        );
+        assert!(
+            std::fs::symlink_metadata(&staged).unwrap().is_file(),
+            "the metadata is copied, not linked"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_the_payloads_without_a_target_metadata_file() {
+        let dir = temp("files-metadata-missing");
+        let source = dir.join("absent.json");
+        let (mut session, _) = AgentSession::start(&hello(&dir), file_mode_config(&dir, Some(&source)));
+        session.record(test_record());
+        session.finish(Some(Finish::default()));
+
+        assert_eq!(payload_events(&dir).len(), 4, "the payloads are written anyway");
+        assert!(!dir.join("bazel_target_metadata.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn session_metadata() -> Metadata {
+        Metadata {
+            runtime_id: "0".repeat(32),
+            library_version: "0.0.0".into(),
+            env: "none".into(),
+            session_name: "session".into(),
+        }
+    }
+
+    fn large_spans(count: usize) -> Vec<Span> {
+        (0..count)
+            .map(|i| {
+                let mut span = Span::new(Kind::Test, &format!("libtest.test.{i}"), "s.t", "svc", 0);
+                span.set("test.parameter.value", "x".repeat(2_000));
+                span
+            })
+            .collect()
+    }
+
+    fn read_payloads(dir: &Path) -> Vec<Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| std::fs::read(entry.path()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn splits_a_payload_that_is_too_big() {
+        let dir = temp("payload-split");
+        let mut seq = 0;
+        write_spans(&dir, 1, &session_metadata(), &mut seq, large_spans(8), 10_000);
+
+        assert!(seq > 1, "an oversized batch becomes several payloads");
+        let mut events = 0;
+        for payload in read_payloads(&dir) {
+            assert!(payload.len() <= 10_000, "a payload of {} bytes", payload.len());
+            let payload: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            events += payload["events"].as_array().unwrap().len();
+        }
+        assert_eq!(events, 8, "splitting keeps every event");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_the_payload_of_a_single_span_that_is_too_big() {
+        let dir = temp("payload-split-single");
+        let mut seq = 0;
+        write_spans(&dir, 1, &session_metadata(), &mut seq, large_spans(1), 100);
+
+        assert_eq!(seq, 1, "the event is written whatever its size");
+        let sizes: Vec<usize> = read_payloads(&dir).iter().map(Vec::len).collect();
+        assert_eq!(sizes.len(), 1);
+        assert!(sizes[0] > 100, "{sizes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

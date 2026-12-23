@@ -152,6 +152,15 @@ struct Payload<'a> {
 
 /// A citestcycle MessagePack payload.
 pub fn encode_payload(metadata: &Metadata, spans: &[Span]) -> Vec<u8> {
+    rmp_serde::to_vec_named(&build_payload(metadata, spans)).unwrap_or_default()
+}
+
+/// A citestcycle payload as JSON, for a build that hands its results over in a file.
+pub fn encode_payload_json(metadata: &Metadata, spans: &[Span]) -> Vec<u8> {
+    serde_json::to_vec(&build_payload(metadata, spans)).unwrap_or_default()
+}
+
+fn build_payload<'a>(metadata: &'a Metadata, spans: &'a [Span]) -> Payload<'a> {
     let mut all = BTreeMap::new();
     all.insert("language", "rust");
     all.insert("runtime-id", metadata.runtime_id.as_str());
@@ -165,12 +174,11 @@ pub fn encode_payload(metadata: &Metadata, spans: &[Span]) -> Vec<u8> {
             BTreeMap::from([("test_session.name", metadata.session_name.as_str())]),
         );
     }
-    let payload = Payload {
+    Payload {
         version: 1,
         metadata: sections,
         events: spans.iter().map(Span::event).collect(),
-    };
-    rmp_serde::to_vec_named(&payload).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -195,5 +203,76 @@ mod tests {
         assert_eq!(payload["events"][0]["version"], 2);
         assert!(payload["events"][1]["content"].get("trace_id").is_none());
         assert!(payload["events"][1]["content"].get("test_suite_id").is_some());
+    }
+
+    #[test]
+    fn encodes_a_json_payload_for_a_file() {
+        let metadata = Metadata {
+            runtime_id: "2f8a1b4c6d8e0f12".into(),
+            library_version: "1.2.3".into(),
+            env: "ci".into(),
+            session_name: "unit".into(),
+        };
+        let start = 1_767_225_600_123_456_789;
+        let mut test = Span::new(Kind::Test, "libtest.test", "s.t", "svc", start);
+        test.trace_id = u64::MAX - 1;
+        test.span_id = 0x0123_4567_89ab_cdef;
+        test.duration = 1_000;
+        let mut suite = Span::new(Kind::Suite, "libtest.test_suite", "libtest.test_suite.s", "svc", start);
+        let mut module = Span::new(
+            Kind::Module,
+            "libtest.test_module",
+            "libtest.test_module.m",
+            "svc",
+            start,
+        );
+        let mut session = Span::new(
+            Kind::Session,
+            "libtest.test_session",
+            "libtest.test_session.c",
+            "svc",
+            start,
+        );
+        for span in [&mut test, &mut suite, &mut module, &mut session] {
+            span.session_id = 11;
+            span.module_id = 12;
+            span.suite_id = 13;
+        }
+
+        let payload: serde_json::Value =
+            serde_json::from_slice(&encode_payload_json(&metadata, &[test, suite, module, session])).unwrap();
+        assert_eq!(payload["version"], 1);
+        assert_eq!(payload["metadata"]["*"]["language"], "rust");
+        assert_eq!(payload["metadata"]["*"]["runtime-id"], "2f8a1b4c6d8e0f12");
+        assert_eq!(payload["metadata"]["*"]["library_version"], "1.2.3");
+        assert_eq!(payload["metadata"]["*"]["env"], "ci");
+        for event_type in ["test", "test_suite_end", "test_module_end", "test_session_end"] {
+            assert_eq!(payload["metadata"][event_type]["test_session.name"], "unit");
+        }
+
+        let events = payload["events"].as_array().unwrap();
+        let types: Vec<&str> = events.iter().map(|event| event["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["test", "test_suite_end", "test_module_end", "test_session_end"]);
+        assert_eq!(events[0]["version"], 2);
+        for event in &events[1..] {
+            assert_eq!(event["version"], 1);
+        }
+
+        let test_content = &events[0]["content"];
+        assert_eq!(test_content["trace_id"].as_u64(), Some(u64::MAX - 1));
+        assert_eq!(test_content["span_id"].as_u64(), Some(0x0123_4567_89ab_cdef));
+        assert_eq!(test_content["parent_id"].as_u64(), Some(0));
+        assert_eq!(test_content["test_session_id"].as_u64(), Some(11));
+        assert_eq!(test_content["test_module_id"].as_u64(), Some(12));
+        assert_eq!(test_content["test_suite_id"].as_u64(), Some(13));
+        assert_eq!(test_content["start"].as_i64(), Some(start));
+        assert_eq!(test_content["duration"].as_i64(), Some(1_000));
+        assert_eq!(test_content["error"].as_u64(), Some(0));
+
+        assert_eq!(events[1]["content"]["test_suite_id"].as_u64(), Some(13));
+        assert_eq!(events[2]["content"]["test_module_id"].as_u64(), Some(12));
+        assert!(events[2]["content"].get("test_suite_id").is_none());
+        assert_eq!(events[3]["content"]["test_session_id"].as_u64(), Some(11));
+        assert!(events[3]["content"].get("test_module_id").is_none());
     }
 }
