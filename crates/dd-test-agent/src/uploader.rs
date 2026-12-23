@@ -29,6 +29,9 @@ mod channel {
         sender_closed: bool,
         receiver_closed: bool,
         blocked_senders: usize,
+        manual_timeouts: bool,
+        pending_timeout: Option<Duration>,
+        timeout_fired: bool,
     }
 
     struct Inner<T> {
@@ -36,11 +39,13 @@ mod channel {
         not_empty: Condvar,
         not_full: Condvar,
         sender_blocked: Condvar,
+        timeout_waiting: Condvar,
     }
 
     pub struct SyncSender<T>(Arc<Inner<T>>);
     pub struct Receiver<T>(Arc<Inner<T>>);
     pub struct BlockProbe<T>(Arc<Inner<T>>);
+    pub struct TimeoutController<T>(Arc<Inner<T>>);
 
     pub fn sync_channel<T>(capacity: usize) -> (SyncSender<T>, Receiver<T>) {
         assert!(capacity > 0, "the test channel requires positive capacity");
@@ -51,10 +56,14 @@ mod channel {
                 sender_closed: false,
                 receiver_closed: false,
                 blocked_senders: 0,
+                manual_timeouts: false,
+                pending_timeout: None,
+                timeout_fired: false,
             }),
             not_empty: Condvar::new(),
             not_full: Condvar::new(),
             sender_blocked: Condvar::new(),
+            timeout_waiting: Condvar::new(),
         });
         (SyncSender(Arc::clone(&inner)), Receiver(inner))
     }
@@ -92,6 +101,12 @@ mod channel {
         pub fn block_probe(&self) -> BlockProbe<T> {
             BlockProbe(Arc::clone(&self.0))
         }
+
+        pub fn control_timeouts(&self) -> TimeoutController<T> {
+            let mut state = self.0.state.lock().unwrap();
+            state.manual_timeouts = true;
+            TimeoutController(Arc::clone(&self.0))
+        }
     }
 
     impl<T> Drop for SyncSender<T> {
@@ -100,6 +115,7 @@ mod channel {
             state.sender_closed = true;
             self.0.not_empty.notify_all();
             self.0.sender_blocked.notify_all();
+            self.0.timeout_waiting.notify_all();
         }
     }
 
@@ -129,6 +145,17 @@ mod channel {
                 if state.sender_closed {
                     return Err(RecvTimeoutError::Disconnected);
                 }
+                if state.manual_timeouts {
+                    if state.timeout_fired {
+                        state.timeout_fired = false;
+                        return Err(RecvTimeoutError::Timeout);
+                    }
+                    state.pending_timeout = Some(timeout);
+                    self.0.timeout_waiting.notify_all();
+                    state = self.0.not_empty.wait(state).unwrap();
+                    state.pending_timeout = None;
+                    continue;
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(RecvTimeoutError::Timeout);
@@ -147,6 +174,8 @@ mod channel {
             let mut state = self.0.state.lock().unwrap();
             state.receiver_closed = true;
             self.0.not_full.notify_all();
+            self.0.sender_blocked.notify_all();
+            self.0.timeout_waiting.notify_all();
         }
     }
 
@@ -157,10 +186,30 @@ mod channel {
                 .0
                 .sender_blocked
                 .wait_timeout_while(state, timeout, |state| {
-                    state.blocked_senders == 0 && !state.sender_closed
+                    state.blocked_senders == 0 && !state.sender_closed && !state.receiver_closed
                 })
                 .unwrap();
             state.blocked_senders > 0
+        }
+    }
+
+    impl<T> TimeoutController<T> {
+        pub fn wait_for_timeout(&self, timeout: Duration) -> Option<Duration> {
+            let state = self.0.state.lock().unwrap();
+            let (state, _) = self
+                .0
+                .timeout_waiting
+                .wait_timeout_while(state, timeout, |state| {
+                    state.pending_timeout.is_none() && !state.sender_closed && !state.receiver_closed
+                })
+                .unwrap();
+            state.pending_timeout
+        }
+
+        pub fn fire_timeout(&self) {
+            let mut state = self.0.state.lock().unwrap();
+            state.timeout_fired = true;
+            self.0.not_empty.notify_one();
         }
     }
 }
@@ -260,11 +309,32 @@ mod tests {
     #[test]
     fn flushes_partial_batches_on_time() {
         let (batches, received) = mpsc::channel();
-        let mut uploader = Uploader::start_with_interval(Duration::from_millis(50), move |spans| {
+        let mut uploader = Uploader::start(move |spans| {
             let _ = batches.send(spans.len());
         });
+        let timeouts = uploader.sender.as_ref().unwrap().control_timeouts();
 
+        let before = Instant::now();
         uploader.send(span());
+        let requested = timeouts
+            .wait_for_timeout(Duration::from_secs(5))
+            .expect("uploader should wait for the partial-batch deadline");
+        let elapsed = before.elapsed();
+        assert!(
+            requested <= FLUSH_INTERVAL,
+            "deadline wait {requested:?} exceeded FLUSH_INTERVAL {FLUSH_INTERVAL:?}"
+        );
+        assert!(
+            requested >= FLUSH_INTERVAL.saturating_sub(elapsed),
+            "deadline wait {requested:?} was shorter than FLUSH_INTERVAL {FLUSH_INTERVAL:?} minus {elapsed:?}"
+        );
+        assert_eq!(
+            received.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "partial batch should not flush before its deadline expires"
+        );
+
+        timeouts.fire_timeout();
         assert_eq!(received.recv_timeout(Duration::from_secs(5)), Ok(1));
         uploader.close();
     }
@@ -299,30 +369,42 @@ mod tests {
             }
             let _ = batches_tx.send(spans.len());
         });
+        let timeouts = uploader.sender.as_ref().unwrap().control_timeouts();
 
-        // Fill the first batch and wait until the uploader thread is blocked inside `send`.
-        for _ in 0..FLUSH_EVENTS {
-            uploader.send(span());
-        }
+        // Flush one span and wait for the callback with the queue empty.
+        uploader.send(span());
+        assert!(
+            timeouts.wait_for_timeout(Duration::from_secs(5)).is_some(),
+            "uploader should wait for the setup span's flush deadline"
+        );
+        timeouts.fire_timeout();
         assert_eq!(first_started_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
 
-        // Check the queue capacity while the uploader is still waiting for the release.
-        let sender = uploader.sender.as_ref().unwrap();
-        for _ in 0..MAX_QUEUED_EVENTS {
-            assert!(sender.try_send(span()).is_ok(), "the queue should have room");
-        }
-        let extra = match sender.try_send(span()) {
-            Err(mpsc::TrySendError::Full(span)) => span,
-            _ => panic!("the queue should be full"),
-        };
-
-        let probe = sender.block_probe();
+        // Fill the queue through `Uploader::send` while the callback is gated,
+        // confirm it completes without blocking, then verify the next send blocks.
+        let probe = uploader.sender.as_ref().unwrap().block_probe();
+        let (filled_tx, filled_rx) = mpsc::channel();
         let (unblocked_tx, unblocked_rx) = mpsc::channel();
         let sender_thread = std::thread::spawn(move || {
+            for _ in 0..MAX_QUEUED_EVENTS {
+                uploader.send(span());
+            }
+            let sender = uploader.sender.as_ref().unwrap();
+            let extra = match sender.try_send(span()) {
+                Err(mpsc::TrySendError::Full(span)) => span,
+                _ => panic!("the queue should be full"),
+            };
+            let _ = filled_tx.send(());
+
             uploader.send(extra);
             let _ = unblocked_tx.send(());
             uploader.close();
         });
+        assert_eq!(
+            filled_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(()),
+            "Uploader::send should fill the queue while the callback is gated"
+        );
 
         // Wait until `Uploader::send` is actually parked inside the full-queue
         // enqueue call, and confirm it has not returned before releasing the uploader.
@@ -341,7 +423,7 @@ mod tests {
         sender_thread.join().unwrap();
 
         let total: usize = batches_rx.try_iter().sum();
-        assert_eq!(total, FLUSH_EVENTS + MAX_QUEUED_EVENTS + 1);
+        assert_eq!(total, MAX_QUEUED_EVENTS + 2);
     }
 
     #[test]
