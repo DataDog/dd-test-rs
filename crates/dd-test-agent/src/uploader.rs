@@ -102,18 +102,27 @@ mod tests {
     }
 
     #[test]
-    fn sends_full_batches_on_time_and_on_close() {
+    fn flushes_partial_batches_on_time() {
         let (batches, received) = mpsc::channel();
         let mut uploader = Uploader::start_with_interval(Duration::from_millis(50), move |spans| {
+            let _ = batches.send(spans.len());
+        });
+
+        uploader.send(span());
+        assert_eq!(received.recv_timeout(Duration::from_secs(5)), Ok(1));
+        uploader.close();
+    }
+
+    #[test]
+    fn sends_full_batches_and_flushes_on_close() {
+        let (batches, received) = mpsc::channel();
+        let mut uploader = Uploader::start_with_interval(Duration::from_secs(30), move |spans| {
             let _ = batches.send(spans.len());
         });
         for _ in 0..FLUSH_EVENTS {
             uploader.send(span());
         }
         assert_eq!(received.recv_timeout(Duration::from_secs(5)), Ok(FLUSH_EVENTS));
-
-        uploader.send(span());
-        assert_eq!(received.recv_timeout(Duration::from_secs(5)), Ok(1));
 
         uploader.send(span());
         uploader.send(span());
@@ -141,23 +150,23 @@ mod tests {
         }
         assert_eq!(first_started_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
 
-        // Up to MAX_QUEUED_EVENTS additional sends fit in the bounded queue without blocking.
+        // Check the queue capacity while the uploader is still waiting for the release.
+        let sender = uploader.sender.as_ref().unwrap();
         for _ in 0..MAX_QUEUED_EVENTS {
-            uploader.send(span());
+            assert!(sender.try_send(span()).is_ok(), "the queue should have room");
         }
+        let extra = match sender.try_send(span()) {
+            Err(mpsc::TrySendError::Full(span)) => span,
+            _ => panic!("the queue should be full"),
+        };
 
-        // The next send must block until the in-flight `send` is released.
         let (unblocked_tx, unblocked_rx) = mpsc::channel();
         let sender_thread = std::thread::spawn(move || {
             let mut uploader = uploader;
-            uploader.send(span());
+            uploader.send(extra);
             let _ = unblocked_tx.send(());
             uploader.close();
         });
-        assert_eq!(
-            unblocked_rx.recv_timeout(Duration::from_millis(50)),
-            Err(RecvTimeoutError::Timeout)
-        );
 
         release_tx.send(()).unwrap();
         assert_eq!(unblocked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
