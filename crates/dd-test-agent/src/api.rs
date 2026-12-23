@@ -62,6 +62,14 @@ pub struct TestManagementSettings {
     pub attempt_to_fix_retries: Option<u32>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TestManagementResponse {
+    pub properties: HashMap<TestKey, TestProperties>,
+    /// Number of valid test entries in the response, including entries whose
+    /// policy flags are all `false`.
+    pub total_tests: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TestKey {
     pub module: String,
@@ -287,7 +295,7 @@ pub fn fetch_test_management(
     cache: Option<&ReadCache>,
     ctx: &RequestContext,
     telemetry: Option<&Telemetry>,
-) -> Result<HashMap<TestKey, TestProperties>, String> {
+) -> Result<TestManagementResponse, String> {
     let body = json!({
         "data": {
             "id": request_id(),
@@ -311,43 +319,56 @@ pub fn fetch_test_management(
             "test_management_tests.request_errors",
         ),
     )?;
-    let properties = parse_test_management(&response)?;
+    let parsed = parse_test_management(&response)?;
     if let Some(t) = telemetry {
         t.distribution("test_management_tests.response_bytes", bytes as f64, &[]);
-        t.distribution("test_management_tests.response_tests", properties.len() as f64, &[]);
+        t.distribution("test_management_tests.response_tests", parsed.total_tests as f64, &[]);
     }
-    Ok(properties)
+    Ok(parsed)
 }
 
-pub fn parse_test_management(response: &Value) -> Result<HashMap<TestKey, TestProperties>, String> {
+pub fn parse_test_management(response: &Value) -> Result<TestManagementResponse, String> {
     let modules = response
         .pointer("/data/attributes/modules")
         .and_then(Value::as_object)
         .ok_or("test management response has no data.attributes.modules")?;
     let mut properties = HashMap::new();
+    let mut total_tests = 0;
     for (module, module_value) in modules {
         let suites = module_value.get("suites").and_then(Value::as_object);
         for (suite, suite_value) in suites.into_iter().flatten() {
             let tests = suite_value.get("tests").and_then(Value::as_object);
             for (name, test_value) in tests.into_iter().flatten() {
-                let flag = |key: &str| {
-                    test_value
-                        .pointer(&format!("/properties/{key}"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
+                let Some(props_obj) = test_value.get("properties").and_then(Value::as_object) else {
+                    continue;
                 };
-                let props = TestProperties {
-                    quarantined: flag("quarantined"),
-                    disabled: flag("disabled"),
-                    attempt_to_fix: flag("attempt_to_fix"),
+                let flag = |key: &str| match props_obj.get(key) {
+                    None | Some(Value::Null) => Some(false),
+                    Some(value) => value.as_bool(),
                 };
-                if props.quarantined || props.disabled || props.attempt_to_fix {
-                    properties.insert(TestKey::new(module, suite, name), props);
+                let (Some(quarantined), Some(disabled), Some(attempt_to_fix)) =
+                    (flag("quarantined"), flag("disabled"), flag("attempt_to_fix"))
+                else {
+                    continue;
+                };
+                total_tests += 1;
+                if quarantined || disabled || attempt_to_fix {
+                    properties.insert(
+                        TestKey::new(module, suite, name),
+                        TestProperties {
+                            quarantined,
+                            disabled,
+                            attempt_to_fix,
+                        },
+                    );
                 }
             }
         }
     }
-    Ok(properties)
+    Ok(TestManagementResponse {
+        properties,
+        total_tests,
+    })
 }
 
 #[cfg(test)]
@@ -377,9 +398,10 @@ mod tests {
     fn parses_test_management_response() {
         let response = json!({"data":{"attributes":{"modules":{"m":{"suites":{"s":{"tests":{
             "t":{"properties":{"quarantined":true,"attempt_to_fix":true}}}}}}}}}});
-        let props = parse_test_management(&response).unwrap();
+        let parsed = parse_test_management(&response).unwrap();
+        assert_eq!(parsed.total_tests, 1);
         assert_eq!(
-            props[&TestKey::new("m", "s", "t")],
+            parsed.properties[&TestKey::new("m", "s", "t")],
             TestProperties {
                 quarantined: true,
                 disabled: false,
@@ -456,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_test_management_skips_all_false_or_malformed_entries() {
+    fn parse_test_management_counts_all_false_entries_and_skips_malformed() {
         let response = json!({
             "data": {
                 "attributes": {
@@ -476,6 +498,38 @@ mod tests {
                 }
             }
         });
-        assert!(parse_test_management(&response).unwrap().is_empty());
+        let parsed = parse_test_management(&response).unwrap();
+        assert!(parsed.properties.is_empty());
+        assert_eq!(parsed.total_tests, 1);
+    }
+
+    #[test]
+    fn parse_test_management_empty_or_malformed_only_has_zero_total_tests() {
+        let empty = json!({"data": {"attributes": {"modules": {}}}});
+        let parsed = parse_test_management(&empty).unwrap();
+        assert!(parsed.properties.is_empty());
+        assert_eq!(parsed.total_tests, 0);
+
+        let malformed_only = json!({
+            "data": {
+                "attributes": {
+                    "modules": {
+                        "m": {
+                            "suites": {
+                                "s": {
+                                    "tests": {
+                                        "malformed": {"properties": {"quarantined": "yes"}},
+                                        "missing": {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let parsed = parse_test_management(&malformed_only).unwrap();
+        assert!(parsed.properties.is_empty());
+        assert_eq!(parsed.total_tests, 0);
     }
 }

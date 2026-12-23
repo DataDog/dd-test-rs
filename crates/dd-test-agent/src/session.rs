@@ -646,12 +646,13 @@ fn load_features(
         None => None,
     };
     let test_management = match properties {
-        Some(Ok(properties)) if !properties.is_empty() => Some(TestManagement {
+        Some(Ok(response)) if response.total_tests > 0 => Some(TestManagement {
             attempt_to_fix_retries: config
                 .attempt_to_fix_retries
                 .or(settings.test_management.attempt_to_fix_retries)
                 .unwrap_or(DEFAULT_ATTEMPT_TO_FIX_RETRIES),
-            tests: properties
+            tests: response
+                .properties
                 .into_iter()
                 .filter(|(k, _)| k.module == module)
                 .map(|(k, p)| ((k.suite, k.name), p))
