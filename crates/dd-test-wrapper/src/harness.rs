@@ -410,7 +410,9 @@ fn build(request: &Request, staging: &Path, key: &str, release: &str) -> Result<
     let harness_src = write_sources(&staging.join("src/harness"), HARNESS_SOURCES)?;
     let metadata = format!("dd-test-{key}");
 
-    let api = resolve_libtest_api(release, || probe_libtest_api(request, staging))?;
+    let api = resolve_libtest_api(release, release_version_is_overridden(), || {
+        probe_libtest_api(request, staging)
+    })?;
 
     compile(&mut core_command(request, staging, &core_src, &metadata), "core")?;
 
@@ -436,12 +438,20 @@ enum LibtestApi {
 
 fn resolve_libtest_api(
     release: &str,
+    overridden: bool,
     probe: impl FnOnce() -> Result<LibtestApi, String>,
 ) -> Result<LibtestApi, String> {
+    if overridden {
+        return probe();
+    }
     match libtest_api_for_release(release) {
         Some(api) => Ok(api),
         None => probe(),
     }
+}
+
+fn release_version_is_overridden() -> bool {
+    std::env::var_os("RUSTC_OVERRIDE_VERSION_STRING").is_some()
 }
 
 /// Classifies the libtest API for known stable `rustc` semver releases without
@@ -1353,7 +1363,7 @@ mod tests {
     #[test]
     fn resolve_libtest_api_skips_probe_on_known_stable_and_falls_back_otherwise() {
         let mut probed = false;
-        let api = resolve_libtest_api("1.98.1", || {
+        let api = resolve_libtest_api("1.98.1", false, || {
             probed = true;
             Ok(LibtestApi::Static)
         })
@@ -1362,7 +1372,7 @@ mod tests {
         assert!(!probed, "known stable release must not spawn rustc probes");
 
         let mut probed = false;
-        let api = resolve_libtest_api("1.100.1", || {
+        let api = resolve_libtest_api("1.100.1", false, || {
             probed = true;
             Ok(LibtestApi::Static)
         })
@@ -1371,7 +1381,16 @@ mod tests {
         assert!(!probed);
 
         let mut probed = false;
-        let api = resolve_libtest_api("1.101.0-nightly", || {
+        let api = resolve_libtest_api("1.99.0", true, || {
+            probed = true;
+            Ok(LibtestApi::EnvArgs)
+        })
+        .unwrap();
+        assert_eq!(api, LibtestApi::EnvArgs);
+        assert!(probed, "overridden release string must fall back to probing");
+
+        let mut probed = false;
+        let api = resolve_libtest_api("1.101.0-nightly", false, || {
             probed = true;
             Ok(LibtestApi::EnvArgs)
         })
@@ -1379,7 +1398,7 @@ mod tests {
         assert_eq!(api, LibtestApi::EnvArgs);
         assert!(probed, "nightly release must fall back to probing");
 
-        let err = resolve_libtest_api("1.101.0-beta.1", || Err("probe failed".to_string())).unwrap_err();
+        let err = resolve_libtest_api("1.101.0-beta.1", false, || Err("probe failed".to_string())).unwrap_err();
         assert_eq!(err, "probe failed");
     }
 
