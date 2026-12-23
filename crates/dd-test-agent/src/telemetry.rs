@@ -531,7 +531,12 @@ mod tests {
                 let _ = stream.flush();
                 if !is_closing && !notified {
                     collect_series(&json, &mut pre_stop_totals);
-                    if !pre_stop_totals.is_empty() {
+                    let reached_initial_total = |metric: &str| {
+                        pre_stop_totals
+                            .iter()
+                            .any(|((name, _), &count)| name == metric && count >= 25.0)
+                    };
+                    if reached_initial_total("event_created") && reached_initial_total("event_finished") {
                         notified = true;
                         let _ = first_metrics_tx.send(pre_stop_totals.clone());
                     }
@@ -561,7 +566,7 @@ mod tests {
             telemetry.count("event_finished", &["test_framework:libtest", "event_type:test"]);
         }
 
-        // Wait until a heartbeat upload delivers the first batch before stop() is called.
+        // Wait until periodic uploads deliver the first batch before stop() is called.
         let before_stop = first_metrics_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         for _ in 0..10 {
