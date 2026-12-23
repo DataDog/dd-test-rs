@@ -12,7 +12,14 @@ use std::time::{Duration, Instant};
 
 #[cfg(not(test))]
 mod channel {
+    use std::sync::mpsc::Receiver;
     pub use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+    use std::time::Instant;
+
+    #[inline]
+    pub fn now<T>(_: &Receiver<T>) -> Instant {
+        Instant::now()
+    }
 }
 
 #[cfg(test)]
@@ -30,6 +37,7 @@ mod channel {
         receiver_closed: bool,
         blocked_senders: usize,
         manual_timeouts: bool,
+        manual_now: Option<Instant>,
         pending_timeout: Option<Duration>,
         timeout_fired: bool,
     }
@@ -57,6 +65,7 @@ mod channel {
                 receiver_closed: false,
                 blocked_senders: 0,
                 manual_timeouts: false,
+                manual_now: None,
                 pending_timeout: None,
                 timeout_fired: false,
             }),
@@ -105,8 +114,13 @@ mod channel {
         pub fn control_timeouts(&self) -> TimeoutController<T> {
             let mut state = self.0.state.lock().unwrap();
             state.manual_timeouts = true;
+            state.manual_now = Some(Instant::now());
             TimeoutController(Arc::clone(&self.0))
         }
+    }
+
+    pub fn now<T>(receiver: &Receiver<T>) -> Instant {
+        receiver.0.state.lock().unwrap().manual_now.unwrap_or_else(Instant::now)
     }
 
     impl<T> Drop for SyncSender<T> {
@@ -146,6 +160,9 @@ mod channel {
                     return Err(RecvTimeoutError::Disconnected);
                 }
                 if state.manual_timeouts {
+                    if timeout.is_zero() {
+                        return Err(RecvTimeoutError::Timeout);
+                    }
                     if state.timeout_fired {
                         state.timeout_fired = false;
                         return Err(RecvTimeoutError::Timeout);
@@ -245,12 +262,14 @@ impl Uploader {
                 let mut deadline: Option<Instant> = None;
                 loop {
                     let received = match deadline {
-                        Some(deadline) => events.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                        Some(deadline) => {
+                            events.recv_timeout(deadline.saturating_duration_since(channel::now(&events)))
+                        }
                         None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     };
                     match received {
                         Ok(span) => {
-                            deadline.get_or_insert_with(|| Instant::now() + flush_interval);
+                            deadline.get_or_insert_with(|| channel::now(&events) + flush_interval);
                             batch.push(span);
                             if batch.len() < FLUSH_EVENTS {
                                 continue;
@@ -314,20 +333,11 @@ mod tests {
         });
         let timeouts = uploader.sender.as_ref().unwrap().control_timeouts();
 
-        let before = Instant::now();
         uploader.send(span());
         let requested = timeouts
             .wait_for_timeout(Duration::from_secs(5))
             .expect("uploader should wait for the partial-batch deadline");
-        let elapsed = before.elapsed();
-        assert!(
-            requested <= FLUSH_INTERVAL,
-            "deadline wait {requested:?} exceeded FLUSH_INTERVAL {FLUSH_INTERVAL:?}"
-        );
-        assert!(
-            requested >= FLUSH_INTERVAL.saturating_sub(elapsed),
-            "deadline wait {requested:?} was shorter than FLUSH_INTERVAL {FLUSH_INTERVAL:?} minus {elapsed:?}"
-        );
+        assert_eq!(requested, FLUSH_INTERVAL);
         assert_eq!(
             received.try_recv(),
             Err(mpsc::TryRecvError::Empty),
