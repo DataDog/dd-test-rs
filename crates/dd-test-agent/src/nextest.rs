@@ -23,10 +23,10 @@ use crate::telemetry::Telemetry;
 use crate::transport::Transport;
 use crate::uploader;
 use dd_test_core::engine::split_test_name;
-use dd_test_core::protocol::{Hello, RunnerAttempt, Status};
+use dd_test_core::protocol::{Hello, RunnerAttempt, Status, TestId};
 use dd_test_core::{debug, warn};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -40,6 +40,8 @@ const EFD_STATE: &str = "efd.json";
 const EFD_LOCK: &str = "efd.lock";
 const ATR_STATE: &str = "atr.json";
 const ATR_LOCK: &str = "atr.lock";
+const ATF_STATE: &str = "atf.json";
+const ATF_LOCK: &str = "atf.lock";
 const EFD_MIN_NEW_TESTS_FOR_FAULTY: usize = 30;
 const COUNTER_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const COUNTER_LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
@@ -94,6 +96,18 @@ pub(crate) fn join(
         detach();
     }
     Some(member)
+}
+
+/// The canonical workspace root of a `cargo nextest run`, used so every package
+/// of the run resolves the same git repository and service even when a package
+/// lives inside a Git submodule with a different remote.
+pub(crate) fn workspace_root(hello: &Hello) -> Option<PathBuf> {
+    if !runner_command(&hello.command) || nextest_parent(hello.parent_pid).is_none() || RunEnv::from_env().is_none() {
+        return None;
+    }
+    let root = std::env::var("NEXTEST_WORKSPACE_ROOT").ok()?;
+    let root = root.trim();
+    (!root.is_empty()).then(|| canonical(Path::new(root)))
 }
 
 /// Consistent fallback `service` name for a `cargo nextest run` when neither
@@ -342,7 +356,7 @@ impl Member {
             }
         };
         let suite = split_test_name(&session.crate_name, &run.test_name).0;
-        let member = Member {
+        let mut member = Member {
             session_id: derived_id(&[&run.run_id, "session"]),
             module_id: derived_id(&[&run.run_id, "module", &session.module]),
             marker: dir.join(format!("j-{}-{:x}.json", std::process::id(), new_id())),
@@ -364,6 +378,12 @@ impl Member {
             start: session.start,
             tests: Vec::new(),
         };
+        // Publish the run context on join (first writer wins) and adopt its
+        // service so every test span and container span in the run agrees.
+        write_context(&member.dir, &member.context);
+        if let Some(published) = read_context(&member.dir) {
+            member.context.service = published.service;
+        }
         if let Err(error) = write_json(&member.marker, &member.journal()) {
             debug!(
                 "nextest: reporting one session per test [run:{} error:{error}]",
@@ -392,16 +412,28 @@ impl Member {
         self.module_id
     }
 
+    pub(crate) fn service(&self) -> &str {
+        &self.context.service
+    }
+
     pub(crate) fn suite_id(&self, suite: &str) -> u64 {
         derived_id(&[&self.run_id, "suite", &self.module, suite])
     }
 
-    pub(crate) fn efd_check(&self, total: usize, new: usize, threshold: f64) -> Option<bool> {
-        update_efd_state(&self.dir, total, new, threshold)
+    pub(crate) fn efd_check(&self, tests: &[(TestId, bool)], threshold: f64) -> Option<bool> {
+        update_efd_state(&self.dir, &self.module, tests, threshold)
     }
 
-    pub(crate) fn atr_admit(&self, budget: u32) -> Option<bool> {
-        admit_atr_budget(&self.dir, budget)
+    pub(crate) fn atr_admit(&self, test: &TestId, budget: u32) -> Option<bool> {
+        admit_atr_budget(&self.dir, &self.module, test, budget)
+    }
+
+    pub(crate) fn record_atf_failure(&self, suite: &str, name: &str) {
+        record_atf_failure(&self.dir, &self.module, suite, name);
+    }
+
+    pub(crate) fn has_atf_failure(&self, suite: &str, name: &str) -> Option<bool> {
+        has_atf_failure(&self.dir, &self.module, suite, name)
     }
 
     pub(crate) fn observe(&mut self, suite: &str, status: Status) {
@@ -548,7 +580,13 @@ impl Finalizer {
             debug!("nextest: no journals, nothing to report");
         } else {
             let context = read_context(&self.dir).unwrap_or_else(|| self.context.clone());
-            let folded = fold(&journals, self.own());
+            let mut folded = fold(&journals, self.own());
+            if let Some(faulty) = read_efd_faulty(&self.dir) {
+                folded.session.faulty = faulty && folded.session.early_flake_detection;
+                for module in &mut folded.modules {
+                    module.faulty = faulty && module.early_flake_detection;
+                }
+            }
             self.send(&context, &folded);
         }
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -1156,26 +1194,50 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
 
 #[derive(Default, Serialize, Deserialize)]
 struct EfdState {
-    total: usize,
-    new: usize,
-    faulty: bool,
+    seen: BTreeSet<(String, String, String)>,
+    new_tests: BTreeSet<(String, String, String)>,
+    #[serde(default)]
+    threshold: Option<f64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct AtrState {
-    admitted: u32,
+    admitted: BTreeSet<(String, String, String)>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct AtfState {
+    failed: BTreeSet<(String, String, String)>,
+}
+
+fn is_efd_faulty(total: usize, new_count: usize, threshold: f64) -> bool {
+    new_count > EFD_MIN_NEW_TESTS_FOR_FAULTY && (new_count as f64 * 100.0 / total.max(1) as f64) > threshold
+}
+
+/// Evaluates the final session-wide EFD faulty-session state from the
+/// deduplicated counts recorded across the run. Returns `None` when no EFD
+/// state was recorded so callers fall back to journal flags.
+fn read_efd_faulty(dir: &Path) -> Option<bool> {
+    let path = dir.join(EFD_STATE);
+    let bytes = std::fs::read(&path).ok()?;
+    let state: EfdState = serde_json::from_slice(&bytes).ok()?;
+    let threshold = state.threshold?;
+    Some(is_efd_faulty(state.seen.len(), state.new_tests.len(), threshold))
 }
 
 /// Coordinates EFD faulty-session detection across all test processes of one
-/// nextest run. Returns `None` on I/O or lock errors so callers degrade cleanly.
-fn update_efd_state(dir: &Path, total: usize, new: usize, threshold: f64) -> Option<bool> {
-    update_efd_state_with_timeout(dir, total, new, threshold, COUNTER_LOCK_TIMEOUT)
+/// nextest run, deduplicating tests by `(module, suite, name)`. Does not
+/// permanently latch a transient mid-run spike so that once known tests
+/// register and bring the ratio back within `threshold`, EFD recovers.
+/// Returns `None` on I/O or lock errors so callers degrade cleanly.
+fn update_efd_state(dir: &Path, module: &str, tests: &[(TestId, bool)], threshold: f64) -> Option<bool> {
+    update_efd_state_with_timeout(dir, module, tests, threshold, COUNTER_LOCK_TIMEOUT)
 }
 
 fn update_efd_state_with_timeout(
     dir: &Path,
-    total: usize,
-    new: usize,
+    module: &str,
+    tests: &[(TestId, bool)],
     threshold: f64,
     timeout: Duration,
 ) -> Option<bool> {
@@ -1194,31 +1256,44 @@ fn update_efd_state_with_timeout(
             return None;
         }
     };
-    state.total = state.total.saturating_add(total);
-    state.new = state.new.saturating_add(new);
-    if !state.faulty && state.new > EFD_MIN_NEW_TESTS_FOR_FAULTY {
-        let percentage = state.new as f64 * 100.0 / state.total.max(1) as f64;
-        if percentage > threshold {
-            state.faulty = true;
+    let mut changed = state.threshold != Some(threshold);
+    state.threshold = Some(threshold);
+    for ((suite, name), is_new) in tests {
+        let key = (module.to_string(), suite.clone(), name.clone());
+        if state.seen.insert(key.clone()) {
+            changed = true;
+        }
+        if *is_new && state.new_tests.insert(key) {
+            changed = true;
         }
     }
-    if total > 0 || new > 0 || !path.exists() {
+    if changed || !path.exists() {
         if let Err(error) = write_json(&path, &state) {
             debug!("nextest: could not write EFD state: {error}");
             return None;
         }
     }
-    Some(state.faulty)
+    Some(is_efd_faulty(state.seen.len(), state.new_tests.len(), threshold))
 }
 
 /// Reserves one unit of the session-wide ATR total retry budget across all
-/// test processes of one nextest run. Returns `None` on I/O or lock errors so
-/// callers degrade cleanly.
-fn admit_atr_budget(dir: &Path, budget: u32) -> Option<bool> {
-    admit_atr_budget_with_timeout(dir, budget, COUNTER_LOCK_TIMEOUT)
+/// test processes of one nextest run, charging each distinct `(module, suite,
+/// name)` at most once across runner attempts. Returns `None` on I/O or lock
+/// errors so callers degrade cleanly.
+fn admit_atr_budget(dir: &Path, module: &str, test: &TestId, budget: u32) -> Option<bool> {
+    admit_atr_budget_with_timeout(dir, module, test, budget, COUNTER_LOCK_TIMEOUT)
 }
 
-fn admit_atr_budget_with_timeout(dir: &Path, budget: u32, timeout: Duration) -> Option<bool> {
+fn admit_atr_budget_with_timeout(
+    dir: &Path,
+    module: &str,
+    test: &TestId,
+    budget: u32,
+    timeout: Duration,
+) -> Option<bool> {
+    if budget == 0 {
+        return Some(false);
+    }
     let _lock = match CounterLock::acquire(&dir.join(ATR_LOCK), timeout) {
         Ok(lock) => lock,
         Err(error) => {
@@ -1234,15 +1309,73 @@ fn admit_atr_budget_with_timeout(dir: &Path, budget: u32, timeout: Duration) -> 
             return None;
         }
     };
-    if state.admitted >= budget {
+    let key = (module.to_string(), test.0.clone(), test.1.clone());
+    if state.admitted.contains(&key) {
+        return Some(true);
+    }
+    if state.admitted.len() >= budget as usize {
         return Some(false);
     }
-    state.admitted += 1;
+    state.admitted.insert(key);
     if let Err(error) = write_json(&path, &state) {
         debug!("nextest: could not write ATR budget: {error}");
         return None;
     }
     Some(true)
+}
+
+/// Records that an Attempt to Fix test failed in this run so a subsequent
+/// nextest runner retry knows this specific test failed (as opposed to an
+/// additional test selected via `run-extra-args`).
+fn record_atf_failure(dir: &Path, module: &str, suite: &str, name: &str) {
+    let _lock = match CounterLock::acquire(&dir.join(ATF_LOCK), COUNTER_LOCK_TIMEOUT) {
+        Ok(lock) => lock,
+        Err(error) => {
+            debug!("nextest: could not lock ATF failure state: {error}");
+            return;
+        }
+    };
+    let path = dir.join(ATF_STATE);
+    let mut state: AtfState = match read_state_file(&path) {
+        Ok(state) => state,
+        Err(error) => {
+            debug!("nextest: could not read ATF failure state: {error}");
+            return;
+        }
+    };
+    if state
+        .failed
+        .insert((module.to_string(), suite.to_string(), name.to_string()))
+    {
+        if let Err(error) = write_json(&path, &state) {
+            debug!("nextest: could not write ATF failure state: {error}");
+        }
+    }
+}
+
+/// Returns whether `(module, suite, name)` had a recorded Attempt to Fix
+/// failure on an earlier attempt of this run.
+fn has_atf_failure(dir: &Path, module: &str, suite: &str, name: &str) -> Option<bool> {
+    let _lock = match CounterLock::acquire(&dir.join(ATF_LOCK), COUNTER_LOCK_TIMEOUT) {
+        Ok(lock) => lock,
+        Err(error) => {
+            debug!("nextest: could not lock ATF failure state: {error}");
+            return None;
+        }
+    };
+    let path = dir.join(ATF_STATE);
+    let state: AtfState = match read_state_file(&path) {
+        Ok(state) => state,
+        Err(error) => {
+            debug!("nextest: could not read ATF failure state: {error}");
+            return None;
+        }
+    };
+    Some(
+        state
+            .failed
+            .contains(&(module.to_string(), suite.to_string(), name.to_string())),
+    )
 }
 
 fn read_state_file<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> std::io::Result<T> {
@@ -2333,9 +2466,13 @@ mod tests {
                 source_file: None,
                 codeowners: None,
             };
-            Member::open(&dir, run, None, session, None)
-                .unwrap()
-                .finish(20, vec![suite], true, false)
+            let member = Member::open(&dir, run, None, session, None).unwrap();
+            assert_eq!(
+                member.service(),
+                "workspace-service",
+                "member must adopt the published run service before emitting test spans"
+            );
+            member.finish(20, vec![suite], true, false)
         };
         let run_dir = {
             let _first = member("a", "workspace-service", "one");
@@ -2377,13 +2514,14 @@ mod tests {
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
         let admitted = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         std::thread::scope(|scope| {
-            for _ in 0..workers {
+            for idx in 0..workers {
                 let dir = dir.clone();
                 let barrier = std::sync::Arc::clone(&barrier);
                 let admitted = std::sync::Arc::clone(&admitted);
                 scope.spawn(move || {
+                    let test = ("suite".to_string(), format!("test_{idx}"));
                     barrier.wait();
-                    if admit_atr_budget(&dir, budget) == Some(true) {
+                    if admit_atr_budget(&dir, "pkg", &test, budget) == Some(true) {
                         admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 });
@@ -2394,16 +2532,35 @@ mod tests {
             budget,
             "exactly `budget` concurrent callers must be admitted"
         );
-        assert_eq!(admit_atr_budget(&dir, budget), Some(false));
+        assert_eq!(
+            admit_atr_budget(&dir, "pkg", &("suite".to_string(), "extra".to_string()), budget),
+            Some(false)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_atr_budget_charges_each_test_once_across_attempts() {
+        let dir = temp_dir("atr-budget-dedup");
+        let first = ("suite".to_string(), "flaky_a".to_string());
+        let second = ("suite".to_string(), "flaky_b".to_string());
+        let third = ("suite".to_string(), "flaky_c".to_string());
+        // Budget of 2: first test admitted on attempt 1 and again on attempt 2
+        // must still only consume 1 slot, leaving room for the second test.
+        assert_eq!(admit_atr_budget(&dir, "pkg", &first, 2), Some(true));
+        assert_eq!(admit_atr_budget(&dir, "pkg", &first, 2), Some(true));
+        assert_eq!(admit_atr_budget(&dir, "pkg", &second, 2), Some(true));
+        assert_eq!(admit_atr_budget(&dir, "pkg", &third, 2), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn shared_atr_budget_handles_zero_and_degrades_on_io_error() {
         let dir = temp_dir("atr-budget-edge");
-        assert_eq!(admit_atr_budget(&dir, 0), Some(false));
+        let test = ("suite".to_string(), "t".to_string());
+        assert_eq!(admit_atr_budget(&dir, "pkg", &test, 0), Some(false));
         // Pointing at a non-existent directory degrades cleanly without panicking.
-        assert_eq!(admit_atr_budget(&dir.join("missing"), 5), None);
+        assert_eq!(admit_atr_budget(&dir.join("missing"), "pkg", &test, 5), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2414,13 +2571,14 @@ mod tests {
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
         let faulty_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::scope(|scope| {
-            for _ in 0..workers {
+            for idx in 0..workers {
                 let dir = dir.clone();
                 let barrier = std::sync::Arc::clone(&barrier);
                 let faulty_seen = std::sync::Arc::clone(&faulty_seen);
                 scope.spawn(move || {
+                    let test = (("suite".to_string(), format!("new_{idx}")), true);
                     barrier.wait();
-                    if update_efd_state(&dir, 1, 1, 30.0) == Some(true) {
+                    if update_efd_state(&dir, "pkg", &[test], 30.0) == Some(true) {
                         faulty_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 });
@@ -2431,11 +2589,72 @@ mod tests {
             faulty_seen.load(std::sync::atomic::Ordering::SeqCst),
             workers - EFD_MIN_NEW_TESTS_FOR_FAULTY
         );
-        // Faulty remains latched even if subsequent tests are known or runner retries (0, 0).
-        assert_eq!(update_efd_state(&dir, 0, 0, 30.0), Some(true));
-        assert_eq!(update_efd_state(&dir, 100, 0, 30.0), Some(true));
+        assert_eq!(read_efd_faulty(&dir), Some(true));
         // Pointing at a non-existent directory degrades cleanly without panicking.
-        assert_eq!(update_efd_state(&dir.join("missing"), 1, 1, 30.0), None);
+        assert_eq!(
+            update_efd_state(
+                &dir.join("missing"),
+                "pkg",
+                &[(("suite".to_string(), "x".to_string()), true)],
+                30.0
+            ),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_efd_state_deduplicates_extra_tests_and_does_not_permanently_latch() {
+        let dir = temp_dir("efd-dedup-and-unlatch");
+        let extra = (("suite".to_string(), "shared_extra_new".to_string()), true);
+        // 31 known scheduled tests each also running the same new extra test
+        // must only count 1 distinct new test out of 32 total (never faulty).
+        for idx in 0..31 {
+            let known = (("suite".to_string(), format!("known_{idx}")), false);
+            assert_eq!(
+                update_efd_state(&dir, "pkg", &[known, extra.clone()], 30.0),
+                Some(false)
+            );
+        }
+        assert_eq!(read_efd_faulty(&dir), Some(false));
+
+        // In a fresh run, 31 new tests starting before 100 known tests trigger
+        // faulty transiently, yet once the 100 known tests register (31/131 =
+        // 23.7% <= 30%), subsequent checks and the final session state recover.
+        let dir2 = temp_dir("efd-unlatch");
+        for idx in 0..31 {
+            let t = (("suite".to_string(), format!("new_{idx}")), true);
+            let faulty = update_efd_state(&dir2, "pkg", &[t], 30.0).unwrap();
+            assert_eq!(faulty, idx == 30);
+        }
+        for idx in 0..100 {
+            let t = (("suite".to_string(), format!("known_{idx}")), false);
+            let _ = update_efd_state(&dir2, "pkg", &[t], 30.0).unwrap();
+        }
+        assert_eq!(
+            update_efd_state(
+                &dir2,
+                "pkg",
+                &[(("suite".to_string(), "new_31".to_string()), true)],
+                30.0
+            ),
+            Some(false),
+            "32 / 132 = 24.2% <= 30% must not stay permanently disabled"
+        );
+        assert_eq!(read_efd_faulty(&dir2), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn shared_atf_failures_track_per_test_identity() {
+        let dir = temp_dir("atf-failures");
+        assert_eq!(has_atf_failure(&dir, "pkg", "suite", "scheduled"), Some(false));
+        record_atf_failure(&dir, "pkg", "suite", "extra");
+        assert_eq!(has_atf_failure(&dir, "pkg", "suite", "scheduled"), Some(false));
+        assert_eq!(has_atf_failure(&dir, "pkg", "suite", "extra"), Some(true));
+        record_atf_failure(&dir, "pkg", "suite", "scheduled");
+        assert_eq!(has_atf_failure(&dir, "pkg", "suite", "scheduled"), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3188,6 +3407,7 @@ mod tests {
                 number,
                 total,
                 test: scheduled_test(),
+                prior_failure: false,
             })
         };
         assert_eq!(attempt("2", "3"), expected(2, 3));

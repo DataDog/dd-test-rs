@@ -213,22 +213,8 @@ impl Session {
         };
         if let Some(efd) = &self.efd {
             let shared_faulty = if self.shared_session {
-                let mut counted_total = 0usize;
-                let mut counted_new = 0usize;
-                for (id, &is_new) in ids.iter().zip(&new_tests) {
-                    let is_runner_retry = self
-                        .runner_attempt
-                        .as_ref()
-                        .is_some_and(|attempt| attempt.number > 1 && attempt.test == *id);
-                    if !is_runner_retry {
-                        counted_total += 1;
-                        if is_new {
-                            counted_new += 1;
-                        }
-                    }
-                }
-                self.backend
-                    .efd_check(counted_total, counted_new, efd.faulty_session_threshold)
+                let entries: Vec<(TestId, bool)> = ids.iter().cloned().zip(new_tests.iter().copied()).collect();
+                self.backend.efd_check(&entries, efd.faulty_session_threshold)
             } else {
                 None
             };
@@ -341,6 +327,7 @@ impl Session {
         let quarantined = props.quarantined && !matches!(mode, Mode::AttemptToFix(_));
         let runner_attempt = self.runner_attempt.as_ref().filter(|attempt| attempt.test == plan.id);
         let runner_retry = runner_attempt.is_some_and(|attempt| attempt.number > 1);
+        let prior_failure = runner_attempt.is_some_and(|attempt| attempt.number > 1 && attempt.prior_failure);
 
         let mut executions = 0u32;
         let mut any_pass = false;
@@ -371,7 +358,7 @@ impl Session {
                     Mode::Normal => match self.auto_test_retries {
                         Some(atr) if !passed && atr.retries > 0 => {
                             if executions == 1 {
-                                atr_admitted = self.admit_auto_test_retry(atr.budget);
+                                atr_admitted = self.admit_auto_test_retry(&plan.id, atr.budget);
                             }
                             atr_admitted && executions <= atr.retries
                         }
@@ -405,9 +392,10 @@ impl Session {
             }
 
             let verdict = match mode {
-                // The runner retries only a failed attempt, so a retried Attempt to Fix
-                // test already had a failing execution and cannot pass.
-                Mode::AttemptToFix(_) => !any_fail && !runner_retry,
+                // Only fail a retried Attempt to Fix test when this scheduled test itself
+                // failed on an earlier runner attempt (not when an extra test triggered
+                // the retry).
+                Mode::AttemptToFix(_) => !any_fail && !prior_failure,
                 _ => any_pass || quarantined,
             };
             let outcome = if verdict { Status::Pass } else { Status::Fail };
@@ -457,9 +445,9 @@ impl Session {
             .map_or(0, |(_, executions)| *executions)
     }
 
-    fn admit_auto_test_retry(&self, budget: u32) -> bool {
+    fn admit_auto_test_retry(&self, test: &TestId, budget: u32) -> bool {
         if self.shared_session {
-            if let Some(admitted) = self.backend.atr_admit(budget) {
+            if let Some(admitted) = self.backend.atr_admit(test, budget) {
                 return admitted;
             }
         }
@@ -882,6 +870,7 @@ mod tests {
                 number,
                 total,
                 test: ("c".to_string(), test.to_string()),
+                prior_failure: false,
             }),
             ..Bootstrap::default()
         }
@@ -1231,27 +1220,31 @@ mod tests {
     }
 
     #[test]
-    fn attempt_to_fix_never_passes_on_an_attempt_that_the_runner_retried() {
+    fn attempt_to_fix_fails_runner_retry_only_when_scheduled_test_previously_failed() {
         let properties = TestProperties {
             attempt_to_fix: true,
             ..TestProperties::default()
         };
-        let bootstrap = |number, total| Bootstrap {
-            test_management: Some(TestManagement {
-                attempt_to_fix_retries: 1,
-                tests: [(("c".to_string(), "flaky".to_string()), properties)]
-                    .into_iter()
-                    .collect(),
-            }),
-            ..attempt_of(number, total, "flaky")
+        let bootstrap = |number, total, prior_failure| {
+            let mut b = Bootstrap {
+                test_management: Some(TestManagement {
+                    attempt_to_fix_retries: 1,
+                    tests: [(("c".to_string(), "flaky".to_string()), properties)]
+                        .into_iter()
+                        .collect(),
+                }),
+                ..attempt_of(number, total, "flaky")
+            };
+            b.runner_attempt.as_mut().unwrap().prior_failure = prior_failure;
+            b
         };
 
-        let first = executions(bootstrap(1, 2), &[true, true]);
+        let first = executions(bootstrap(1, 2, false), &[true, true]);
         assert_eq!(first[1].tags["test.test_management.attempt_to_fix_passed"], "true");
         assert_eq!(first[1].tags["test.final_status"], "pass");
         assert_eq!(first[1].outcome, Some(Status::Pass));
 
-        let failed = executions(bootstrap(1, 2), &[false]);
+        let failed = executions(bootstrap(1, 2, false), &[false]);
         assert_eq!(
             failed[0].tags.get("test.test_management.attempt_to_fix_passed"),
             None,
@@ -1264,17 +1257,30 @@ mod tests {
         );
         assert_eq!(failed[0].outcome, Some(Status::Fail));
 
-        // Intermediate runner retry (attempt 2 of 3) still passes its executions,
-        // yet cannot pass Attempt to Fix because attempt 1 failed, and is not final.
-        let middle = executions(bootstrap(2, 3), &[true, true]);
+        // When nextest retries the process because an additional test failed
+        // (`prior_failure == false`), a passing scheduled Attempt to Fix test
+        // must still pass Attempt to Fix.
+        let extra_retry = executions(bootstrap(2, 2, false), &[true, true]);
+        assert_eq!(
+            extra_retry[1].tags["test.test_management.attempt_to_fix_passed"],
+            "true"
+        );
+        assert_eq!(extra_retry[1].tags["test.final_status"], "pass");
+        assert_eq!(extra_retry[1].outcome, Some(Status::Pass));
+
+        // Intermediate runner retry (attempt 2 of 3) after this test failed on
+        // attempt 1 still passes its executions, yet cannot pass Attempt to Fix
+        // and is not final.
+        let middle = executions(bootstrap(2, 3, true), &[true, true]);
         assert_eq!(middle[1].tags.get("test.test_management.attempt_to_fix_passed"), None);
         assert_eq!(middle[1].tags.get("test.final_status"), None);
         assert_eq!(middle[1].outcome, Some(Status::Fail));
 
-        // Final runner retry (attempt 2 of 2) passes its executions, yet must fail
-        // both Attempt to Fix and the test result so tags and runner outcome agree.
+        // Final runner retry (attempt 2 of 2) after a recorded failure passes its
+        // executions, yet must fail both Attempt to Fix and the test result so
+        // tags and runner outcome agree.
         let recorder = Arc::new(Recorder {
-            bootstrap: bootstrap(2, 2),
+            bootstrap: bootstrap(2, 2, true),
             ..Recorder::default()
         });
         let session = Session::start(&hello(), Box::new(Arc::clone(&recorder))).unwrap();
@@ -1283,7 +1289,7 @@ mod tests {
         let result = session.run(&test, &plan, true, &mut |_| ran(Ok(Ok(()))));
         assert!(
             matches!(result, Ok(Err(_))),
-            "a retried Attempt to Fix test must fail libtest even if the retry passes"
+            "a retried Attempt to Fix test with a prior failure must fail libtest even if the retry passes"
         );
         let retried = recorder.records.lock().unwrap();
         assert_eq!(retried[1].tags["test.test_management.attempt_to_fix_passed"], "false");
@@ -1293,11 +1299,12 @@ mod tests {
 
     #[test]
     fn shared_session_coordinates_efd_and_atr_through_backend() {
+        type EfdCall = (Vec<(TestId, bool)>, f64);
         struct SharedBackend {
             bootstrap: Bootstrap,
-            efd_calls: Mutex<Vec<(usize, usize, f64)>>,
+            efd_calls: Mutex<Vec<EfdCall>>,
             efd_faulty: AtomicBool,
-            atr_calls: Mutex<Vec<u32>>,
+            atr_calls: Mutex<Vec<(TestId, u32)>>,
             atr_admitted: AtomicU32,
             records: Mutex<Vec<TestRecord>>,
             finished: Mutex<Option<Finish>>,
@@ -1313,12 +1320,12 @@ mod tests {
             fn finish(&self, finish: Finish) {
                 *self.finished.lock().unwrap() = Some(finish);
             }
-            fn efd_check(&self, total: usize, new: usize, threshold: f64) -> Option<bool> {
-                self.efd_calls.lock().unwrap().push((total, new, threshold));
+            fn efd_check(&self, tests: &[(TestId, bool)], threshold: f64) -> Option<bool> {
+                self.efd_calls.lock().unwrap().push((tests.to_vec(), threshold));
                 Some(self.efd_faulty.load(Ordering::SeqCst))
             }
-            fn atr_admit(&self, budget: u32) -> Option<bool> {
-                self.atr_calls.lock().unwrap().push(budget);
+            fn atr_admit(&self, test: &TestId, budget: u32) -> Option<bool> {
+                self.atr_calls.lock().unwrap().push((test.clone(), budget));
                 Some(self.atr_admitted.fetch_add(1, Ordering::SeqCst) < budget)
             }
         }
@@ -1347,7 +1354,10 @@ mod tests {
         let test = info("fresh");
         let plans = session.plan(std::slice::from_ref(&test));
         assert!(!plans[0].is_new, "shared faulty session disables EFD");
-        assert_eq!(*shared.efd_calls.lock().unwrap(), vec![(1, 1, 30.0)]);
+        assert_eq!(
+            *shared.efd_calls.lock().unwrap(),
+            vec![(vec![(("c".to_string(), "fresh".to_string()), true)], 30.0)]
+        );
         // First failure consumes the shared ATR budget of 1.
         let _ = session.run(&test, &plans[0], true, &mut |_| ran(Ok(Err("fails".into()))));
         // Second failure in another process sharing the same backend is denied.
@@ -1357,33 +1367,16 @@ mod tests {
         let _ = session2.run(&test2, &plans2[0], true, &mut |_| ran(Ok(Err("fails".into()))));
         session.finish();
         assert_eq!(*shared.finished.lock().unwrap(), Some(Finish { efd_faulty: true }));
-        assert_eq!(*shared.atr_calls.lock().unwrap(), vec![1, 1]);
+        assert_eq!(
+            *shared.atr_calls.lock().unwrap(),
+            vec![
+                (("c".to_string(), "fresh".to_string()), 1),
+                (("c".to_string(), "second".to_string()), 1),
+            ]
+        );
         let records = shared.records.lock().unwrap();
         let count = |name: &str| records.iter().filter(|r| r.name == name).count();
         assert_eq!((count("fresh"), count("second")), (3, 1));
-
-        // Runner retries do not double-count EFD totals.
-        let retry_backend = Arc::new(SharedBackend {
-            bootstrap: Bootstrap {
-                shared_session: true,
-                early_flake_detection: Some(EarlyFlakeDetection {
-                    buckets: vec![(Duration::from_secs(5), 3)],
-                    faulty_session_threshold: 30.0,
-                    known_tests: [("c".to_string(), "known".to_string())].into_iter().collect(),
-                }),
-                ..attempt_of(2, 3, "fresh")
-            },
-            efd_calls: Mutex::new(Vec::new()),
-            efd_faulty: AtomicBool::new(false),
-            atr_calls: Mutex::new(Vec::new()),
-            atr_admitted: AtomicU32::new(0),
-            records: Mutex::new(Vec::new()),
-            finished: Mutex::new(None),
-        });
-        let retry_session = Session::start(&hello(), Box::new(Arc::clone(&retry_backend))).unwrap();
-        let plans = retry_session.plan(std::slice::from_ref(&test));
-        assert!(plans[0].is_new);
-        assert_eq!(*retry_backend.efd_calls.lock().unwrap(), vec![(0, 0, 30.0)]);
     }
 
     #[test]

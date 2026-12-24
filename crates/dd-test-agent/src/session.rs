@@ -13,7 +13,8 @@ use crate::telemetry::{self, Telemetry};
 use crate::transport::{Intake, SharedClient, Transport};
 use crate::uploader::Uploader;
 use dd_test_core::protocol::{
-    AutoTestRetries, Bootstrap, EarlyFlakeDetection, Finish, Hello, Status, TestManagement, TestRecord,
+    AutoTestRetries, Bootstrap, EarlyFlakeDetection, Finish, Hello, RunnerAttempt, Status, TestId, TestManagement,
+    TestRecord,
 };
 use dd_test_core::{debug, warn};
 use std::cell::Cell;
@@ -235,6 +236,8 @@ pub struct AgentSession {
     test_management: bool,
     suites: BTreeMap<String, SuiteState>,
     counts: Counts,
+    scheduled_attempt_to_fix: Option<TestId>,
+    scheduled_atf_passed: bool,
     run: Option<nextest::Member>,
     finalizer: Cell<Option<nextest::Finalizer>>,
 }
@@ -242,12 +245,13 @@ pub struct AgentSession {
 impl AgentSession {
     pub fn start(hello: &Hello, config: Config) -> (AgentSession, Bootstrap) {
         let working_dir = canonical(Path::new(&hello.working_dir));
+        let git_dir = nextest::workspace_root(hello).unwrap_or_else(|| working_dir.clone());
         let provider_tags = ci::provider_tags(&ProcessEnv);
         let nextest_run_id = std::env::var("NEXTEST_RUN_ID").ok();
         let cache = Scope::select(&provider_tags, nextest_run_id.as_deref(), hello.parent_pid)
             .map(|scope| ReadCache::new(read_cache::default_dir(), &scope, &config, &hello.library_version));
-        let tags = ci::collect(&ProcessEnv, provider_tags, &working_dir, cache.as_ref());
-        let repo_root = repo_root(tags.get("ci.workspace_path").map(String::as_str), &working_dir);
+        let tags = ci::collect(&ProcessEnv, provider_tags, &git_dir, cache.as_ref());
+        let repo_root = repo_root(tags.get("ci.workspace_path").map(String::as_str), &git_dir);
         let codeowners = Codeowners::discover(&repo_root).map(Arc::new);
         let transport = match Transport::new(&config, cache.clone()) {
             Ok(transport) => Some(Arc::new(transport)),
@@ -389,6 +393,17 @@ impl AgentSession {
                 upload(transport.as_deref(), telemetry.as_deref(), &metadata, &spans);
             }
         });
+        let scheduled_attempt_to_fix = bootstrap
+            .runner_attempt
+            .as_ref()
+            .filter(|attempt| {
+                bootstrap
+                    .test_management
+                    .as_ref()
+                    .and_then(|tm| tm.tests.get(&attempt.test))
+                    .is_some_and(|props| props.attempt_to_fix)
+            })
+            .map(|attempt| attempt.test.clone());
         let session = AgentSession {
             cache: cache.cloned(),
             uploader,
@@ -414,6 +429,8 @@ impl AgentSession {
             test_management: bootstrap.test_management.is_some(),
             suites: BTreeMap::new(),
             counts: Counts::default(),
+            scheduled_attempt_to_fix,
+            scheduled_atf_passed: false,
             run: None,
             finalizer: Cell::new(None),
         };
@@ -449,6 +466,7 @@ impl AgentSession {
         ) else {
             return;
         };
+        self.service = run.service().to_string();
         self.working_directory = run.working_directory().to_string();
         self.session_id = run.session_id();
         self.module_id = run.module_id();
@@ -459,12 +477,23 @@ impl AgentSession {
         self.run.is_some()
     }
 
-    pub fn efd_check(&self, total: usize, new: usize, threshold: f64) -> Option<bool> {
-        self.run.as_ref()?.efd_check(total, new, threshold)
+    pub fn resolve_runner_attempt(&self, attempt: &mut RunnerAttempt) {
+        if attempt.number <= 1 {
+            attempt.prior_failure = false;
+            return;
+        }
+        attempt.prior_failure = match &self.run {
+            Some(run) => run.has_atf_failure(&attempt.test.0, &attempt.test.1).unwrap_or(true),
+            None => true,
+        };
     }
 
-    pub fn atr_admit(&self, budget: u32) -> Option<bool> {
-        self.run.as_ref()?.atr_admit(budget)
+    pub fn efd_check(&self, tests: &[(TestId, bool)], threshold: f64) -> Option<bool> {
+        self.run.as_ref()?.efd_check(tests, threshold)
+    }
+
+    pub fn atr_admit(&self, test: &TestId, budget: u32) -> Option<bool> {
+        self.run.as_ref()?.atr_admit(test, budget)
     }
 
     /// The `test.codeowners` tag of the file a test lives in, looked up once per file.
@@ -504,6 +533,25 @@ impl AgentSession {
             t.count("event_created", &EVENT_TAGS);
             let tags = event_finished_tags(&record.tags);
             t.count("event_finished", &tags.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        let is_atf = record
+            .tags
+            .get("test.test_management.is_attempt_to_fix")
+            .is_some_and(|v| v == "true");
+        let exec_failed = record.tags.get("test.status").is_some_and(|v| v == "fail");
+        if is_atf {
+            if exec_failed || record.outcome == Some(Status::Fail) {
+                if let Some(run) = &self.run {
+                    run.record_atf_failure(&record.suite, &record.name);
+                }
+            } else if record.outcome == Some(Status::Pass)
+                && self
+                    .scheduled_attempt_to_fix
+                    .as_ref()
+                    .is_some_and(|(s, n)| s == &record.suite && n == &record.name)
+            {
+                self.scheduled_atf_passed = true;
+            }
         }
         span.meta.extend(record.tags);
         if let Some(error) = record.error {
@@ -550,6 +598,11 @@ impl AgentSession {
         let end = now_nanos();
         let has_codeowner = self.codeowners.is_some();
         if let Some(run) = self.run.take() {
+            if finish.is_none() && !self.scheduled_atf_passed {
+                if let Some((suite, name)) = &self.scheduled_attempt_to_fix {
+                    run.record_atf_failure(suite, name);
+                }
+            }
             self.uploader.close();
             let suites = std::mem::take(&mut self.suites)
                 .into_iter()

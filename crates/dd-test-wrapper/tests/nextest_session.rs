@@ -17,12 +17,91 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 const FAKE_NEXTEST_ENV: &str = "DD_TEST_NEXTEST_SESSION_FAKE_NEXTEST";
+
+/// CI provider and Datadog/Git override env vars scrubbed from child agents so
+/// tests are deterministic locally and under GitHub Actions or other CI.
+const SCRUBBED_ENV_VARS: &[&str] = &[
+    "APPVEYOR",
+    "TF_BUILD",
+    "BITBUCKET_COMMIT",
+    "BUDDY",
+    "BUILDKITE",
+    "CIRCLECI",
+    "GITHUB_SHA",
+    "GITHUB_REPOSITORY",
+    "GITHUB_SERVER_URL",
+    "GITLAB_CI",
+    "JENKINS_URL",
+    "TEAMCITY_VERSION",
+    "TRAVIS",
+    "BITRISE_BUILD_SLUG",
+    "CF_BUILD_ID",
+    "CODEBUILD_INITIATOR",
+    "DRONE",
+    "DD_SERVICE",
+    "DD_ENV",
+    "DD_TAGS",
+    "DD_TEST_SESSION_NAME",
+    "DD_GIT_REPOSITORY_URL",
+    "DD_GIT_COMMIT_SHA",
+    "DD_GIT_BRANCH",
+    "DD_GIT_TAG",
+];
+
+struct Rendezvous {
+    state: Mutex<(usize, bool)>,
+    wake: Condvar,
+    total: usize,
+}
+
+impl Rendezvous {
+    fn new(total: usize) -> Arc<Rendezvous> {
+        Arc::new(Rendezvous {
+            state: Mutex::new((0, false)),
+            wake: Condvar::new(),
+            total,
+        })
+    }
+
+    fn arrive(&self, timeout: Duration) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 += 1;
+        if guard.0 == self.total {
+            self.wake.notify_all();
+            return !guard.1;
+        }
+        let (guard, _) = self
+            .wake
+            .wait_timeout_while(guard, timeout, |state| state.0 < self.total && !state.1)
+            .unwrap_or_else(|e| e.into_inner());
+        guard.0 == self.total && !guard.1
+    }
+
+    fn abort(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        self.wake.notify_all();
+    }
+}
+
+struct RendezvousGuard {
+    rendezvous: Arc<Rendezvous>,
+    arrived: bool,
+}
+
+impl Drop for RendezvousGuard {
+    fn drop(&mut self) {
+        if !self.arrived {
+            self.rendezvous.abort();
+        }
+    }
+}
 
 #[test]
 #[ignore]
@@ -50,7 +129,7 @@ fn nextest_shares_atr_budget_and_efd_faulty_across_processes() {
     let total_processes = 35usize;
     let atr_contenders = 10usize;
     let atr_budget = 3u32;
-    let barrier = Arc::new(Barrier::new(total_processes));
+    let rendezvous = Rendezvous::new(total_processes);
     let efd_faulty_count = Arc::new(AtomicUsize::new(0));
     let atr_admitted_count = Arc::new(AtomicU32::new(0));
     let children: Arc<Mutex<Vec<Process>>> = Arc::new(Mutex::new(Vec::new()));
@@ -60,11 +139,15 @@ fn nextest_shares_atr_budget_and_efd_faulty_across_processes() {
             let dir_path = dir.path().to_path_buf();
             let url = url.clone();
             let run_id = run_id.clone();
-            let barrier = Arc::clone(&barrier);
+            let rendezvous = Arc::clone(&rendezvous);
             let efd_faulty_count = Arc::clone(&efd_faulty_count);
             let atr_admitted_count = Arc::clone(&atr_admitted_count);
             let children = Arc::clone(&children);
             scope.spawn(move || {
+                let mut guard = RendezvousGuard {
+                    rendezvous: Arc::clone(&rendezvous),
+                    arrived: false,
+                };
                 let test_name = format!("new_{idx}");
                 let mut child = agent_command(&dir_path, &dir_path, &url, &run_id, "pkg", &test_name, true)
                     .spawn()
@@ -79,32 +162,52 @@ fn nextest_shares_atr_budget_and_efd_faulty_across_processes() {
                 };
                 assert!(bootstrap.shared_session, "nextest agent must join shared session");
 
-                barrier.wait();
+                guard.arrived = true;
+                assert!(
+                    rendezvous.arrive(REPLY_TIMEOUT),
+                    "not all agents bootstrapped within {REPLY_TIMEOUT:?}"
+                );
 
                 send(
                     &mut stdin,
                     Message::EfdCheck {
-                        total: 1,
-                        new: 1,
+                        id: 1,
+                        tests: vec![(("integration".to_string(), test_name.clone()), true)],
                         threshold: 30.0,
                     },
                 );
                 let faulty = match reply(&replies) {
-                    Message::EfdChecked { faulty: Some(faulty) } => faulty,
-                    other => panic!("expected EfdChecked(Some(_)), got {other:?}"),
+                    Message::EfdChecked {
+                        id: 1,
+                        faulty: Some(faulty),
+                    } => faulty,
+                    other => panic!("expected EfdChecked(id=1, Some(_)), got {other:?}"),
                 };
                 if faulty {
                     efd_faulty_count.fetch_add(1, Ordering::SeqCst);
                 }
 
                 if idx < atr_contenders {
-                    send(&mut stdin, Message::AtrAdmit { budget: atr_budget });
+                    send(
+                        &mut stdin,
+                        Message::AtrAdmit {
+                            id: 2,
+                            test: ("integration".to_string(), test_name.clone()),
+                            budget: atr_budget,
+                        },
+                    );
                     match reply(&replies) {
-                        Message::AtrAdmitted { admitted: Some(true) } => {
+                        Message::AtrAdmitted {
+                            id: 2,
+                            admitted: Some(true),
+                        } => {
                             atr_admitted_count.fetch_add(1, Ordering::SeqCst);
                         }
-                        Message::AtrAdmitted { admitted: Some(false) } => {}
-                        other => panic!("expected AtrAdmitted(Some(_)), got {other:?}"),
+                        Message::AtrAdmitted {
+                            id: 2,
+                            admitted: Some(false),
+                        } => {}
+                        other => panic!("expected AtrAdmitted(id=2, Some(_)), got {other:?}"),
                     }
                 }
 
@@ -209,6 +312,173 @@ fn nextest_workspace_packages_share_session_service_without_git_or_dd_service() 
     }
 }
 
+#[test]
+fn nextest_workspace_with_submodule_shares_single_service_for_tests_and_containers() {
+    let dir = TempDir::new("nextest-submodule-svc");
+    let workspace = dir.path().join("workspace");
+    let root_pkg = workspace.join("pkg-root");
+    let sub_pkg = workspace.join("pkg-sub");
+    std::fs::create_dir_all(&root_pkg).unwrap();
+    std::fs::create_dir_all(&sub_pkg).unwrap();
+
+    let init_repo = |path: &Path, remote: &str| {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(path)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["remote", "add", "origin", remote]);
+        std::fs::write(path.join("README.md"), remote).unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-q", "--no-gpg-sign", "-m", "init"]);
+    };
+
+    init_repo(&workspace, "https://github.com/example/parent-repo.git");
+    init_repo(&sub_pkg, "https://github.com/example/submodule-repo.git");
+
+    let run_id = format!("abcdef0123456789-{:08x}", new_id() as u32);
+    let recorded = Arc::new(Mutex::new(Recorded::default()));
+    let url = serve(&recorded);
+
+    let mut parent = Process::new(
+        nextest_parent_command(dir.path())
+            .spawn()
+            .expect("the fake nextest starts"),
+    );
+    let parent_pid = parent.id();
+
+    let mut agents = Vec::new();
+    // Run the submodule package first to prove even first-writer order cannot
+    // leak the submodule's remote name into test or container spans.
+    for (module, pkg_dir, test_name) in [("pkg-sub", &sub_pkg, "sub_test"), ("pkg-root", &root_pkg, "root_test")] {
+        let mut child = agent_command(dir.path(), &workspace, &url, &run_id, module, test_name, false)
+            .current_dir(pkg_dir)
+            .spawn()
+            .expect("agent starts");
+        let mut stdin = child.stdin.take().unwrap();
+        let replies = read_replies(child.stdout.take().unwrap());
+
+        send(&mut stdin, Message::Hello(hello(pkg_dir, module, parent_pid)));
+        assert!(matches!(reply(&replies), Message::Bootstrap(_)));
+        send(&mut stdin, Message::Test(test_record(test_name)));
+        send(&mut stdin, Message::Finish(Finish::default()));
+        drop(stdin);
+        assert!(matches!(reply(&replies), Message::Finished));
+        agents.push(Process::new(child));
+    }
+
+    parent.stop();
+    for agent in &mut agents {
+        let status = wait_for_exit(agent.child(), EXIT_TIMEOUT);
+        assert!(status.success(), "agent exited with {status}");
+    }
+
+    let recorded = recorded.lock().unwrap();
+    let test_events = recorded
+        .events
+        .iter()
+        .filter(|e| e.get("type").and_then(Value::as_str) == Some("test"))
+        .count();
+    let session_events = recorded
+        .events
+        .iter()
+        .filter(|e| e.get("type").and_then(Value::as_str) == Some("test_session_end"))
+        .count();
+    assert_eq!(test_events, 2, "both test events must be emitted");
+    assert_eq!(session_events, 1, "one session event must be emitted");
+    for event in &recorded.events {
+        assert_eq!(
+            event["content"]["service"].as_str(),
+            Some("parent-repo"),
+            "every test and container span must share the workspace service: {event}"
+        );
+    }
+}
+
+#[test]
+fn nextest_attempt_to_fix_prior_failure_tracks_scheduled_test_across_attempts() {
+    let dir = TempDir::new("nextest-atf-prior");
+    let run_id = format!("0123456789fedcba-{:08x}", new_id() as u32);
+    let recorded = Arc::new(Mutex::new(Recorded::default()));
+    let url = serve(&recorded);
+
+    let mut parent = Process::new(
+        nextest_parent_command(dir.path())
+            .spawn()
+            .expect("the fake nextest starts"),
+    );
+    let parent_pid = parent.id();
+
+    let run_attempt = |test_name: &str, attempt: u32, total: u32, record: Option<TestRecord>| {
+        let mut child = agent_command(dir.path(), dir.path(), &url, &run_id, "pkg", test_name, true)
+            .env("NEXTEST_ATTEMPT", attempt.to_string())
+            .env("NEXTEST_TOTAL_ATTEMPTS", total.to_string())
+            .spawn()
+            .expect("agent starts");
+        let mut stdin = child.stdin.take().unwrap();
+        let replies = read_replies(child.stdout.take().unwrap());
+
+        send(&mut stdin, Message::Hello(hello(dir.path(), "pkg", parent_pid)));
+        let bootstrap = match reply(&replies) {
+            Message::Bootstrap(b) => b,
+            other => panic!("expected bootstrap, got {other:?}"),
+        };
+        if let Some(rec) = record {
+            send(&mut stdin, Message::Test(rec));
+        }
+        send(&mut stdin, Message::Finish(Finish::default()));
+        drop(stdin);
+        assert!(matches!(reply(&replies), Message::Finished));
+        (bootstrap, Process::new(child))
+    };
+
+    // Case 1: scheduled ATF test passes on attempt 1 (e.g., an extra test failed
+    // and triggered the retry). Attempt 2 must observe prior_failure == false.
+    let mut passing_atf = test_record("atf_passed");
+    passing_atf.suite = "pkg".into();
+    passing_atf
+        .tags
+        .insert("test.test_management.is_attempt_to_fix".into(), "true".into());
+    let (b1, p1) = run_attempt("atf_passed", 1, 2, Some(passing_atf));
+    assert!(!b1.runner_attempt.as_ref().unwrap().prior_failure);
+    let (b2, p2) = run_attempt("atf_passed", 2, 2, None);
+    assert!(
+        !b2.runner_attempt.as_ref().unwrap().prior_failure,
+        "scheduled ATF test that passed on attempt 1 must not have prior_failure set"
+    );
+
+    // Case 2: scheduled ATF test fails on attempt 1. Attempt 2 must observe
+    // prior_failure == true.
+    let mut failing_atf = test_record("atf_failed");
+    failing_atf.suite = "pkg".into();
+    failing_atf.tags.insert("test.status".into(), "fail".into());
+    failing_atf
+        .tags
+        .insert("test.test_management.is_attempt_to_fix".into(), "true".into());
+    failing_atf.outcome = Some(Status::Fail);
+    let (b3, p3) = run_attempt("atf_failed", 1, 2, Some(failing_atf));
+    assert!(!b3.runner_attempt.as_ref().unwrap().prior_failure);
+    let (b4, p4) = run_attempt("atf_failed", 2, 2, None);
+    assert!(
+        b4.runner_attempt.as_ref().unwrap().prior_failure,
+        "scheduled ATF test that failed on attempt 1 must have prior_failure set"
+    );
+
+    parent.stop();
+    for mut p in [p1, p2, p3, p4] {
+        let status = wait_for_exit(p.child(), EXIT_TIMEOUT);
+        assert!(status.success(), "agent exited with {status}");
+    }
+}
+
 fn hello(dir: &Path, module: &str, parent_pid: u32) -> Hello {
     Hello {
         module: module.to_string(),
@@ -290,6 +560,9 @@ fn agent_command(
     with_git: bool,
 ) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dd-test-wrapper"));
+    for var in SCRUBBED_ENV_VARS {
+        command.env_remove(var);
+    }
     command
         .arg("agent")
         .current_dir(workspace_dir)
@@ -305,8 +578,6 @@ fn agent_command(
         .env("DD_TEST_READ_CACHE_DIR", cache_dir)
         .env("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "false")
         .env("DD_TEST_MANAGEMENT_ENABLED", "false")
-        .env_remove("DD_SERVICE")
-        .env_remove("DD_GIT_REPOSITORY_URL")
         .env("GIT_CEILING_DIRECTORIES", cache_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
