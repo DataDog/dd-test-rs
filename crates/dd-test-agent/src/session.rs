@@ -428,13 +428,14 @@ impl AgentSession {
         let LoadedFeatures {
             mut bootstrap,
             test_management_failed,
-        } = match &transport {
-            Some(transport) => load_features(transport, cache, telemetry.as_deref(), &context, config, &hello.module),
-            None => LoadedFeatures {
-                bootstrap: Bootstrap::default(),
-                test_management_failed: false,
-            },
-        };
+        } = load_features(
+            transport.as_deref(),
+            cache,
+            telemetry.as_deref(),
+            &context,
+            config,
+            &hello.module,
+        );
         bootstrap.repo_root = Some(repo_root.to_string_lossy().to_string());
         bootstrap.runner_attempt = nextest::runner_attempt(hello);
 
@@ -930,13 +931,20 @@ struct LoadedFeatures {
 }
 
 fn load_features(
-    transport: &Transport,
+    transport: Option<&Transport>,
     cache: Option<&ReadCache>,
     telemetry: Option<&Telemetry>,
     context: &RequestContext,
     config: &Config,
     module: &str,
 ) -> LoadedFeatures {
+    let tm_eligible = config.test_management_enabled && !context.repository_url.is_empty();
+    let Some(transport) = transport else {
+        return LoadedFeatures {
+            bootstrap: Bootstrap::default(),
+            test_management_failed: tm_eligible,
+        };
+    };
     let (settings, settings_failed) = match api::fetch_settings(transport, cache, context, telemetry) {
         Ok(settings) => (settings, false),
         Err(error) => {
@@ -950,7 +958,6 @@ fn load_features(
             retries: config.flaky_retry_count,
             budget: config.total_flaky_retry_count,
         });
-    let tm_eligible = config.test_management_enabled && !context.repository_url.is_empty();
     let want_efd =
         settings.early_flake_detection.enabled && settings.known_tests_enabled && config.early_flake_detection_enabled;
     let want_tm = settings.test_management.enabled && tm_eligible;
@@ -1267,8 +1274,9 @@ mod tests {
         let scope = Scope::select(&Tags::new(), None, Some(1)).unwrap();
         let cache = ReadCache::new(dir.clone(), &scope, &config, "0");
         let context = RequestContext::default();
-        let load =
-            |transport: &Transport| load_features(transport, Some(&cache), None, &context, &config, "m").bootstrap;
+        let load = |transport: &Transport| {
+            load_features(Some(transport), Some(&cache), None, &context, &config, "m").bootstrap
+        };
 
         let first = Transport::new(&config, Some(cache.clone())).unwrap();
         assert!(load(&first).auto_test_retries.is_some());
@@ -1722,15 +1730,15 @@ mod tests {
         let url_err = serve_once(bad_req, bad_req);
         let cfg = make_config(&url_err, true);
         let t = Transport::new(&cfg, None).unwrap();
-        assert!(!load_features(&t, None, None, &no_repo, &cfg, "m").test_management_failed);
+        assert!(!load_features(Some(&t), None, None, &no_repo, &cfg, "m").test_management_failed);
 
         // 2. Eligible + settings failure -> test_management_failed == true.
-        assert!(load_features(&t, None, None, &with_repo, &cfg, "m").test_management_failed);
+        assert!(load_features(Some(&t), None, None, &with_repo, &cfg, "m").test_management_failed);
 
         // 3. Disabled in local config -> test_management_failed == false.
         let cfg_off = make_config(&url_err, false);
         let t_off = Transport::new(&cfg_off, None).unwrap();
-        assert!(!load_features(&t_off, None, None, &with_repo, &cfg_off, "m").test_management_failed);
+        assert!(!load_features(Some(&t_off), None, None, &with_repo, &cfg_off, "m").test_management_failed);
 
         // 4. Disabled in backend settings -> test_management_failed == false.
         let settings_off =
@@ -1738,7 +1746,7 @@ mod tests {
         let url_disabled = serve_once(settings_off, bad_req);
         let cfg_dis = make_config(&url_disabled, true);
         let t_dis = Transport::new(&cfg_dis, None).unwrap();
-        assert!(!load_features(&t_dis, None, None, &with_repo, &cfg_dis, "m").test_management_failed);
+        assert!(!load_features(Some(&t_dis), None, None, &with_repo, &cfg_dis, "m").test_management_failed);
 
         // 5. Eligible + enabled in settings + TM endpoint fails -> test_management_failed == true.
         let settings_on =
@@ -1746,15 +1754,22 @@ mod tests {
         let url_tm_err = serve_once(settings_on, bad_req);
         let cfg_tm_err = make_config(&url_tm_err, true);
         let t_tm_err = Transport::new(&cfg_tm_err, None).unwrap();
-        assert!(load_features(&t_tm_err, None, None, &with_repo, &cfg_tm_err, "m").test_management_failed);
+        assert!(load_features(Some(&t_tm_err), None, None, &with_repo, &cfg_tm_err, "m").test_management_failed);
 
         // 6. Eligible + enabled in settings + TM endpoint succeeds empty -> test_management_failed == false.
         let tm_empty = Box::leak(ok_json(r#"{"data":{"attributes":{"modules":{}}}}"#).into_boxed_str());
         let url_tm_empty = serve_once(settings_on, tm_empty);
         let cfg_tm_empty = make_config(&url_tm_empty, true);
         let t_tm_empty = Transport::new(&cfg_tm_empty, None).unwrap();
-        let loaded = load_features(&t_tm_empty, None, None, &with_repo, &cfg_tm_empty, "m");
+        let loaded = load_features(Some(&t_tm_empty), None, None, &with_repo, &cfg_tm_empty, "m");
         assert!(loaded.bootstrap.test_management.is_none());
         assert!(!loaded.test_management_failed);
+
+        // 7. Transport startup failure (transport = None): eligible -> true, ineligible/disabled -> false.
+        let loaded_none_eligible = load_features(None, None, None, &with_repo, &cfg, "m");
+        assert!(loaded_none_eligible.bootstrap.test_management.is_none());
+        assert!(loaded_none_eligible.test_management_failed);
+        assert!(!load_features(None, None, None, &no_repo, &cfg, "m").test_management_failed);
+        assert!(!load_features(None, None, None, &with_repo, &cfg_off, "m").test_management_failed);
     }
 }
