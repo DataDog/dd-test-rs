@@ -523,7 +523,7 @@ impl AgentSession {
     }
 
     pub fn resolve_runner_attempt(&self, attempt: &mut RunnerAttempt) {
-        if attempt.number <= 1 {
+        if attempt.number <= 1 || self.scheduled_attempt_to_fix.is_none() {
             attempt.prior_failure = false;
             return;
         }
@@ -584,18 +584,20 @@ impl AgentSession {
             .get("test.test_management.is_attempt_to_fix")
             .is_some_and(|v| v == "true");
         let exec_failed = record.tags.get("test.status").is_some_and(|v| v == "fail");
-        if is_atf {
+        let is_scheduled_atf = self
+            .scheduled_attempt_to_fix
+            .as_ref()
+            .is_some_and(|(s, n)| s == &record.suite && n == &record.name);
+        if is_atf && is_scheduled_atf {
             if exec_failed || record.outcome == Some(Status::Fail) {
                 if let Some(run) = &self.run {
                     run.record_atf_failure(&record.suite, &record.name);
                 }
-            } else if record.outcome == Some(Status::Pass)
-                && self
-                    .scheduled_attempt_to_fix
-                    .as_ref()
-                    .is_some_and(|(s, n)| s == &record.suite && n == &record.name)
-            {
+            } else if record.outcome == Some(Status::Pass) {
                 self.scheduled_atf_passed = true;
+                if let Some(run) = &self.run {
+                    run.record_atf_pass(&record.suite, &record.name);
+                }
             }
         }
         span.meta.extend(record.tags);

@@ -37,11 +37,12 @@ const NEXTEST: &str = "nextest";
 const LOCK: &str = "finalizer.lock";
 const CONTEXT: &str = "context.json";
 const EFD_STATE: &str = "efd.json";
+const EFD_DIRTY: &str = "efd.dirty";
 const EFD_KEYS_DIR: &str = "efd-keys";
 const EFD_LOCK: &str = "efd.lock";
 const ATR_STATE: &str = "atr.json";
 const ATR_LOCK: &str = "atr.lock";
-const ATF_STATE: &str = "atf.json";
+const ATF_DIR: &str = "atf";
 const ATF_LOCK: &str = "atf.lock";
 const EFD_MIN_NEW_TESTS_FOR_FAULTY: usize = 30;
 const COUNTER_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -429,15 +430,42 @@ impl Member {
         admit_atr_budget(&self.dir, &self.binary_id, &self.module, test, budget)
     }
 
+    pub(crate) fn record_atf_pass(&self, suite: &str, name: &str) {
+        record_atf_outcome(
+            &self.dir,
+            &self.binary_id,
+            &self.module,
+            suite,
+            name,
+            self.stress,
+            self.attempt,
+            true,
+        );
+    }
+
     pub(crate) fn record_atf_failure(&self, suite: &str, name: &str) {
-        record_atf_failure(&self.dir, &self.binary_id, &self.module, suite, name);
+        record_atf_outcome(
+            &self.dir,
+            &self.binary_id,
+            &self.module,
+            suite,
+            name,
+            self.stress,
+            self.attempt,
+            false,
+        );
     }
 
     pub(crate) fn has_atf_failure(&self, suite: &str, name: &str) -> Option<bool> {
-        if has_incomplete_earlier_attempt(&self.dir, &self.binary_id, &self.test_name, self.stress, self.attempt) {
-            return Some(true);
-        }
-        has_atf_failure(&self.dir, &self.binary_id, &self.module, suite, name)
+        has_atf_failure(
+            &self.dir,
+            &self.binary_id,
+            &self.module,
+            suite,
+            name,
+            self.stress,
+            self.attempt,
+        )
     }
 
     pub(crate) fn observe(&mut self, suite: &str, status: Status) {
@@ -1210,6 +1238,11 @@ struct EfdState {
 }
 
 #[derive(Serialize, Deserialize)]
+struct EfdDirty {
+    threshold: f64,
+}
+
+#[derive(Serialize, Deserialize)]
 struct EfdKeyEntry {
     key: SharedTestKey,
     is_new: bool,
@@ -1220,9 +1253,14 @@ struct AtrState {
     admitted: BTreeSet<SharedTestKey>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct AtfState {
-    failed: BTreeSet<SharedTestKey>,
+#[derive(Serialize, Deserialize)]
+struct AtfKeyEntry {
+    key: SharedTestKey,
+    stress: Option<u64>,
+    #[serde(default)]
+    passed_attempts: BTreeSet<u32>,
+    #[serde(default)]
+    failed_attempts: BTreeSet<u32>,
 }
 
 fn is_efd_faulty(total: usize, new_count: usize, threshold: f64) -> bool {
@@ -1238,13 +1276,78 @@ fn efd_key_bucket_path(dir: &Path, key: &SharedTestKey) -> PathBuf {
         .join(format!("{}.json", &hex[2..]))
 }
 
+fn atf_key_bucket_path(dir: &Path, key: &SharedTestKey, stress: Option<u64>) -> PathBuf {
+    let stress_part = stress.map_or_else(String::new, |s| s.to_string());
+    let hi = derived_id(&["atf-key-hi", &key.0, &key.1, &key.2, &key.3, &stress_part]);
+    let lo = derived_id(&["atf-key-lo", &key.0, &key.1, &key.2, &key.3, &stress_part]);
+    let hex = format!("{hi:016x}{lo:016x}");
+    dir.join(ATF_DIR).join(&hex[..2]).join(format!("{}.json", &hex[2..]))
+}
+
+/// Rebuilds `efd.json` from the per-key deduplication buckets after an
+/// interrupted update left `efd.dirty` behind. Caller must hold `EFD_LOCK`.
+fn recover_efd_state(dir: &Path, state_path: &Path, dirty_path: &Path) -> std::io::Result<EfdState> {
+    let existing_threshold = read_state_file::<EfdState>(state_path)
+        .ok()
+        .and_then(|state| state.threshold);
+    let dirty_threshold = std::fs::read(dirty_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<EfdDirty>(&bytes).ok())
+        .map(|dirty| dirty.threshold);
+    let mut total = 0usize;
+    let mut new_tests = 0usize;
+    let keys_dir = dir.join(EFD_KEYS_DIR);
+    match std::fs::read_dir(&keys_dir) {
+        Ok(shards) => {
+            for shard in shards {
+                let shard = shard?;
+                if !shard.file_type()?.is_dir() {
+                    continue;
+                }
+                for entry in std::fs::read_dir(shard.path())? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with('.') || !name.ends_with(".json") {
+                        continue;
+                    }
+                    let bucket: Vec<EfdKeyEntry> = read_state_file(&entry.path())?;
+                    total += bucket.len();
+                    new_tests += bucket.iter().filter(|item| item.is_new).count();
+                }
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let state = EfdState {
+        total,
+        new_tests,
+        threshold: existing_threshold.or(dirty_threshold),
+    };
+    write_json(state_path, &state)?;
+    let _ = std::fs::remove_file(dirty_path);
+    Ok(state)
+}
+
 /// Evaluates the final session-wide EFD faulty-session state from the
 /// deduplicated counts recorded across the run. Returns `None` when no EFD
 /// state was recorded so callers fall back to journal flags.
 fn read_efd_faulty(dir: &Path) -> Option<bool> {
     let path = dir.join(EFD_STATE);
-    let bytes = std::fs::read(&path).ok()?;
-    let state: EfdState = serde_json::from_slice(&bytes).ok()?;
+    let dirty_path = dir.join(EFD_DIRTY);
+    let state: EfdState = if dirty_path.exists() {
+        let _lock = CounterLock::acquire(&dir.join(EFD_LOCK), COUNTER_LOCK_TIMEOUT).ok()?;
+        if dirty_path.exists() {
+            recover_efd_state(dir, &path, &dirty_path).ok()?
+        } else {
+            let bytes = std::fs::read(&path).ok()?;
+            serde_json::from_slice(&bytes).ok()?
+        }
+    } else {
+        let bytes = std::fs::read(&path).ok()?;
+        serde_json::from_slice(&bytes).ok()?
+    };
     let threshold = state.threshold?;
     Some(is_efd_faulty(state.total, state.new_tests, threshold))
 }
@@ -1290,32 +1393,50 @@ fn update_efd_state_with_timeout(
         }
     };
     let path = dir.join(EFD_STATE);
-    let mut state: EfdState = match read_state_file(&path) {
-        Ok(state) => state,
-        Err(error) => {
-            debug!("nextest: could not read EFD state: {error}");
-            return None;
+    let dirty_path = dir.join(EFD_DIRTY);
+    let mut state: EfdState = if dirty_path.exists() {
+        match recover_efd_state(dir, &path, &dirty_path) {
+            Ok(state) => state,
+            Err(error) => {
+                debug!("nextest: could not recover EFD state: {error}");
+                return None;
+            }
+        }
+    } else {
+        match read_state_file(&path) {
+            Ok(state) => state,
+            Err(error) => {
+                debug!("nextest: could not read EFD state: {error}");
+                return None;
+            }
         }
     };
     let mut changed = state.threshold != Some(threshold);
     state.threshold = Some(threshold);
+    let mut buckets: BTreeMap<PathBuf, Vec<EfdKeyEntry>> = BTreeMap::new();
+    let mut dirty_buckets: BTreeSet<PathBuf> = BTreeSet::new();
     for ((suite, name), is_new) in tests {
         let key = (binary_id.to_string(), module.to_string(), suite.clone(), name.clone());
         let bucket_path = efd_key_bucket_path(dir, &key);
-        let mut bucket: Vec<EfdKeyEntry> = match read_state_file(&bucket_path) {
-            Ok(bucket) => bucket,
-            Err(error) => {
-                debug!("nextest: could not read EFD key bucket: {error}");
-                return None;
+        let bucket = match buckets.entry(bucket_path.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let loaded: Vec<EfdKeyEntry> = match read_state_file(&bucket_path) {
+                    Ok(bucket) => bucket,
+                    Err(error) => {
+                        debug!("nextest: could not read EFD key bucket: {error}");
+                        return None;
+                    }
+                };
+                entry.insert(loaded)
             }
         };
-        let mut bucket_changed = false;
         if let Some(existing) = bucket.iter_mut().find(|entry| entry.key == key) {
             if *is_new && !existing.is_new {
                 existing.is_new = true;
                 state.new_tests += 1;
                 changed = true;
-                bucket_changed = true;
+                dirty_buckets.insert(bucket_path);
             }
         } else {
             bucket.push(EfdKeyEntry { key, is_new: *is_new });
@@ -1324,9 +1445,18 @@ fn update_efd_state_with_timeout(
                 state.new_tests += 1;
             }
             changed = true;
-            bucket_changed = true;
+            dirty_buckets.insert(bucket_path);
         }
-        if bucket_changed {
+    }
+    if !dirty_buckets.is_empty() {
+        // Mark the counters dirty before mutating any bucket so an exit or I/O
+        // failure between bucket writes and `efd.json` is detected and
+        // recovered on the next registration or at finalization.
+        if let Err(error) = write_json(&dirty_path, &EfdDirty { threshold }) {
+            debug!("nextest: could not write EFD dirty marker: {error}");
+            return None;
+        }
+        for bucket_path in &dirty_buckets {
             if let Some(parent) = bucket_path.parent() {
                 if let Err(error) =
                     read_cache::create_dir(&dir.join(EFD_KEYS_DIR)).and_then(|()| read_cache::create_dir(parent))
@@ -1335,13 +1465,17 @@ fn update_efd_state_with_timeout(
                     return None;
                 }
             }
-            if let Err(error) = write_json(&bucket_path, &bucket) {
+            if let Err(error) = write_json(bucket_path, &buckets[bucket_path]) {
                 debug!("nextest: could not write EFD key bucket: {error}");
                 return None;
             }
         }
-    }
-    if changed || !path.exists() {
+        if let Err(error) = write_json(&path, &state) {
+            debug!("nextest: could not write EFD state: {error}");
+            return None;
+        }
+        let _ = std::fs::remove_file(&dirty_path);
+    } else if changed || !path.exists() {
         if let Err(error) = write_json(&path, &state) {
             debug!("nextest: could not write EFD state: {error}");
             return None;
@@ -1404,93 +1538,120 @@ fn admit_atr_budget_with_timeout(
     Some(true)
 }
 
-/// Records that an Attempt to Fix test failed in this run so a subsequent
-/// nextest runner retry knows this specific test failed (as opposed to an
-/// additional test selected via `run-extra-args`).
-fn record_atf_failure(dir: &Path, binary_id: &str, module: &str, suite: &str, name: &str) {
-    let _lock = match CounterLock::acquire(&dir.join(ATF_LOCK), COUNTER_LOCK_TIMEOUT) {
-        Ok(lock) => lock,
-        Err(error) => {
-            debug!("nextest: could not lock ATF failure state: {error}");
-            return;
-        }
-    };
-    let path = dir.join(ATF_STATE);
-    let mut state: AtfState = match read_state_file(&path) {
-        Ok(state) => state,
-        Err(error) => {
-            debug!("nextest: could not read ATF failure state: {error}");
-            return;
-        }
-    };
-    if state.failed.insert((
-        binary_id.to_string(),
-        module.to_string(),
-        suite.to_string(),
-        name.to_string(),
-    )) {
-        if let Err(error) = write_json(&path, &state) {
-            debug!("nextest: could not write ATF failure state: {error}");
-        }
-    }
-}
-
-/// Returns whether `(binary_id, module, suite, name)` had a recorded Attempt
-/// to Fix failure on an earlier attempt of this run.
-fn has_atf_failure(dir: &Path, binary_id: &str, module: &str, suite: &str, name: &str) -> Option<bool> {
-    let _lock = match CounterLock::acquire(&dir.join(ATF_LOCK), COUNTER_LOCK_TIMEOUT) {
-        Ok(lock) => lock,
-        Err(error) => {
-            debug!("nextest: could not lock ATF failure state: {error}");
-            return None;
-        }
-    };
-    let path = dir.join(ATF_STATE);
-    let state: AtfState = match read_state_file(&path) {
-        Ok(state) => state,
-        Err(error) => {
-            debug!("nextest: could not read ATF failure state: {error}");
-            return None;
-        }
-    };
-    Some(state.failed.contains(&(
-        binary_id.to_string(),
-        module.to_string(),
-        suite.to_string(),
-        name.to_string(),
-    )))
-}
-
-/// Returns `true` when any earlier attempt (`1..attempt`) of this scheduled
-/// nextest test did not complete cleanly — for example, when nextest timed out
-/// the attempt and killed the agent before it could record an Attempt to Fix
-/// failure in `atf.json`.
-fn has_incomplete_earlier_attempt(
+/// Records the outcome of a scheduled Attempt to Fix test for `attempt` in a
+/// per-test bucket file so subsequent nextest runner retries can determine
+/// whether any earlier attempt failed or aborted before passing without
+/// scanning the run's journals.
+#[allow(clippy::too_many_arguments)]
+fn record_atf_outcome(
     dir: &Path,
     binary_id: &str,
-    test_name: &str,
+    module: &str,
+    suite: &str,
+    name: &str,
     stress: Option<u64>,
     attempt: u32,
-) -> bool {
+    passed: bool,
+) {
+    if attempt == 0 {
+        return;
+    }
+    let _lock = match CounterLock::acquire(&dir.join(ATF_LOCK), COUNTER_LOCK_TIMEOUT) {
+        Ok(lock) => lock,
+        Err(error) => {
+            debug!("nextest: could not lock ATF outcome state: {error}");
+            return;
+        }
+    };
+    let key = (
+        binary_id.to_string(),
+        module.to_string(),
+        suite.to_string(),
+        name.to_string(),
+    );
+    let bucket_path = atf_key_bucket_path(dir, &key, stress);
+    let mut bucket: Vec<AtfKeyEntry> = match read_state_file(&bucket_path) {
+        Ok(bucket) => bucket,
+        Err(error) => {
+            debug!("nextest: could not read ATF outcome bucket: {error}");
+            return;
+        }
+    };
+    let entry = match bucket.iter_mut().find(|e| e.key == key && e.stress == stress) {
+        Some(entry) => entry,
+        None => {
+            bucket.push(AtfKeyEntry {
+                key,
+                stress,
+                passed_attempts: BTreeSet::new(),
+                failed_attempts: BTreeSet::new(),
+            });
+            bucket.last_mut().expect("just pushed")
+        }
+    };
+    let changed = if passed {
+        !entry.failed_attempts.contains(&attempt) && entry.passed_attempts.insert(attempt)
+    } else {
+        entry.passed_attempts.remove(&attempt) | entry.failed_attempts.insert(attempt)
+    };
+    if changed {
+        if let Some(parent) = bucket_path.parent() {
+            if let Err(error) = read_cache::create_dir(&dir.join(ATF_DIR)).and_then(|()| read_cache::create_dir(parent))
+            {
+                debug!("nextest: could not create ATF outcome directory: {error}");
+                return;
+            }
+        }
+        if let Err(error) = write_json(&bucket_path, &bucket) {
+            debug!("nextest: could not write ATF outcome bucket: {error}");
+        }
+    }
+}
+
+/// Returns whether `(binary_id, module, suite, name, stress)` had a failure or
+/// did not record a passing outcome on any earlier attempt (`1..attempt`).
+/// Reads only this test's per-key bucket file in O(1) disk I/O.
+fn has_atf_failure(
+    dir: &Path,
+    binary_id: &str,
+    module: &str,
+    suite: &str,
+    name: &str,
+    stress: Option<u64>,
+    attempt: u32,
+) -> Option<bool> {
     if attempt <= 1 {
-        return false;
+        return Some(false);
     }
-    let mut completed = BTreeSet::new();
-    for journal in read_journals(dir) {
-        if journal.binary_id != binary_id
-            || journal.test_name != test_name
-            || journal.stress != stress
-            || journal.attempt >= attempt
-            || journal.attempt == 0
-        {
-            continue;
+    let _lock = match CounterLock::acquire(&dir.join(ATF_LOCK), COUNTER_LOCK_TIMEOUT) {
+        Ok(lock) => lock,
+        Err(error) => {
+            debug!("nextest: could not lock ATF outcome state: {error}");
+            return None;
         }
-        if journal.state == State::Running || !journal.complete {
-            return true;
+    };
+    let key = (
+        binary_id.to_string(),
+        module.to_string(),
+        suite.to_string(),
+        name.to_string(),
+    );
+    let bucket_path = atf_key_bucket_path(dir, &key, stress);
+    let bucket: Vec<AtfKeyEntry> = match read_state_file(&bucket_path) {
+        Ok(bucket) => bucket,
+        Err(error) => {
+            debug!("nextest: could not read ATF outcome bucket: {error}");
+            return None;
         }
-        completed.insert(journal.attempt);
-    }
-    (1..attempt).any(|earlier| !completed.contains(&earlier))
+    };
+    let Some(entry) = bucket.iter().find(|e| e.key == key && e.stress == stress) else {
+        // No earlier attempt recorded a pass (e.g. attempt 1 timed out or was
+        // killed before the scheduled test finished).
+        return Some(true);
+    };
+    let had_failure = (1..attempt)
+        .any(|earlier| entry.failed_attempts.contains(&earlier) || !entry.passed_attempts.contains(&earlier));
+    Some(had_failure)
 }
 
 fn read_state_file<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> std::io::Result<T> {
@@ -2780,22 +2941,127 @@ mod tests {
     }
 
     #[test]
-    fn shared_atf_failures_track_per_test_identity() {
-        let dir = temp_dir("atf-failures");
-        assert_eq!(
-            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "scheduled"),
-            Some(false)
+    fn shared_efd_state_recovers_after_interrupted_write_between_bucket_and_state() {
+        let dir = temp_dir("efd-recovery");
+        // Register 30 new tests cleanly (just below the >30 faulty-session guard).
+        for idx in 0..30 {
+            let t = (("suite".to_string(), format!("new_{idx}")), true);
+            assert_eq!(update_efd_state(&dir, "pkg::lib", "pkg", &[t], 30.0), Some(false));
+        }
+        assert_eq!(read_efd_faulty(&dir), Some(false));
+
+        // Simulate an agent exiting after writing `efd.dirty` and the 31st new
+        // test's bucket, before updating `efd.json`.
+        let key31 = (
+            "pkg::lib".to_string(),
+            "pkg".to_string(),
+            "suite".to_string(),
+            "new_30".to_string(),
         );
-        record_atf_failure(&dir, "pkg::lib", "pkg", "suite", "extra");
+        let bucket_path = efd_key_bucket_path(&dir, &key31);
+        read_cache::create_dir(&dir.join(EFD_KEYS_DIR)).unwrap();
+        read_cache::create_dir(bucket_path.parent().unwrap()).unwrap();
+        write_json(&dir.join(EFD_DIRTY), &EfdDirty { threshold: 30.0 }).unwrap();
+        write_json(
+            &bucket_path,
+            &vec![EfdKeyEntry {
+                key: key31,
+                is_new: true,
+            }],
+        )
+        .unwrap();
+
+        // Retrying the exact same 31st new test must recover the lost count
+        // (31/31 -> faulty) without double-counting and remove the dirty marker.
         assert_eq!(
-            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "scheduled"),
-            Some(false)
-        );
-        assert_eq!(has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "extra"), Some(true));
-        record_atf_failure(&dir, "pkg::lib", "pkg", "suite", "scheduled");
-        assert_eq!(
-            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "scheduled"),
+            update_efd_state(
+                &dir,
+                "pkg::lib",
+                "pkg",
+                &[(("suite".to_string(), "new_30".to_string()), true)],
+                30.0
+            ),
             Some(true)
+        );
+        assert!(!dir.join(EFD_DIRTY).exists(), "recovery must clear the dirty marker");
+        let recovered: EfdState = read_state_file(&dir.join(EFD_STATE)).unwrap();
+        assert_eq!(recovered.total, 31);
+        assert_eq!(recovered.new_tests, 31);
+
+        // Finalization must also recover if the very last process in the run
+        // crashed after writing a bucket and before writing `efd.json`.
+        let dir2 = temp_dir("efd-recovery-finalizer");
+        for idx in 0..30 {
+            let t = (("suite".to_string(), format!("new_{idx}")), true);
+            assert_eq!(update_efd_state(&dir2, "pkg::lib", "pkg", &[t], 30.0), Some(false));
+        }
+        let key_last = (
+            "pkg::lib".to_string(),
+            "pkg".to_string(),
+            "suite".to_string(),
+            "new_last".to_string(),
+        );
+        let last_bucket = efd_key_bucket_path(&dir2, &key_last);
+        read_cache::create_dir(last_bucket.parent().unwrap()).unwrap();
+        write_json(&dir2.join(EFD_DIRTY), &EfdDirty { threshold: 30.0 }).unwrap();
+        write_json(
+            &last_bucket,
+            &vec![EfdKeyEntry {
+                key: key_last,
+                is_new: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(read_efd_faulty(&dir2), Some(true));
+        assert!(!dir2.join(EFD_DIRTY).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn shared_atf_outcomes_track_per_test_and_per_attempt_identity() {
+        let dir = temp_dir("atf-outcomes");
+        // Attempt 1 never has a prior failure.
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "scheduled", None, 1),
+            Some(false)
+        );
+        // If attempt 1 recorded a pass, attempt 2 sees no prior failure even if
+        // an unrelated test failed or an incomplete journal exists in the dir.
+        record_atf_outcome(&dir, "pkg::lib", "pkg", "suite", "scheduled", None, 1, true);
+        record_atf_outcome(&dir, "pkg::lib", "pkg", "suite", "extra", None, 1, false);
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "scheduled", None, 2),
+            Some(false)
+        );
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "extra", None, 2),
+            Some(true)
+        );
+        // If attempt 1 never recorded a pass (e.g. timed out / killed), attempt 2
+        // infers a prior failure.
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "timed_out", None, 2),
+            Some(true)
+        );
+        // A failure on attempt 1 cannot be cleared by a pass on attempt 2.
+        record_atf_outcome(&dir, "pkg::lib", "pkg", "suite", "flaky", None, 1, false);
+        record_atf_outcome(&dir, "pkg::lib", "pkg", "suite", "flaky", None, 2, true);
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "flaky", None, 3),
+            Some(true)
+        );
+        // Stress iterations are isolated.
+        record_atf_outcome(&dir, "pkg::lib", "pkg", "suite", "stressed", Some(1), 1, false);
+        record_atf_outcome(&dir, "pkg::lib", "pkg", "suite", "stressed", Some(2), 1, true);
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "stressed", Some(1), 2),
+            Some(true)
+        );
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "stressed", Some(2), 2),
+            Some(false)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2813,14 +3079,15 @@ mod tests {
             Some(false)
         );
 
-        // ATF: failure in lib target must not mark bin target as failed.
-        record_atf_failure(&dir, "pkg", "pkg", &same_test.0, &same_test.1);
+        // ATF: failure in lib target must not mark bin target as failed when bin passed.
+        record_atf_outcome(&dir, "pkg", "pkg", &same_test.0, &same_test.1, None, 1, false);
+        record_atf_outcome(&dir, "pkg::bin/pkg", "pkg", &same_test.0, &same_test.1, None, 1, true);
         assert_eq!(
-            has_atf_failure(&dir, "pkg", "pkg", &same_test.0, &same_test.1),
+            has_atf_failure(&dir, "pkg", "pkg", &same_test.0, &same_test.1, None, 2),
             Some(true)
         );
         assert_eq!(
-            has_atf_failure(&dir, "pkg::bin/pkg", "pkg", &same_test.0, &same_test.1),
+            has_atf_failure(&dir, "pkg::bin/pkg", "pkg", &same_test.0, &same_test.1, None, 2),
             Some(false)
         );
 
@@ -2841,64 +3108,32 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_earlier_attempt_journals_count_as_prior_atf_failure() {
-        let dir = temp_dir("atf-incomplete-journal");
-        let make_journal = |binary_id: &str, test_name: &str, attempt: u32, state: State, complete: bool| Journal {
-            v: JOURNAL_VERSION,
-            state,
-            pid: 100 + attempt,
-            pstart: 1,
-            binary_id: binary_id.to_string(),
-            test_name: test_name.to_string(),
-            attempt,
-            stress: None,
-            module: "pkg".to_string(),
-            service: "svc".to_string(),
-            working_directory: ".".to_string(),
-            start: 1,
-            end: 2,
-            complete,
-            early_flake_detection: false,
-            efd_faulty: false,
-            test_management: true,
-            suites: Vec::new(),
-            tests: Vec::new(),
-        };
+    fn atf_retry_lookup_preserves_passing_outcome_despite_incomplete_journals() {
+        let dir = temp_dir("atf-pass-ignores-journals");
+        // Write an incomplete Running journal for attempt 1 (as happens when an
+        // extra test aborts or times out after the scheduled ATF test passed)
+        // plus an unrelated unreadable journal directory.
+        let mut running = journal("pkg", "pkg", "t_pass_then_abort", None);
+        running.binary_id = "pkg".to_string();
+        running.state = State::Running;
+        running.complete = false;
+        write_json(&dir.join("j-1-running.json"), &running).unwrap();
+        std::fs::create_dir(dir.join("j-unreadable.json")).unwrap();
 
-        // Attempt 1 never has an earlier attempt.
-        assert!(!has_incomplete_earlier_attempt(&dir, "pkg", "t_running", None, 1));
+        // Persisting the passing outcome for attempt 1 preserves `prior_failure = false`
+        // on attempt 2 without reading any journals.
+        record_atf_outcome(&dir, "pkg", "pkg", "pkg", "t_pass_then_abort", None, 1, true);
+        assert_eq!(
+            has_atf_failure(&dir, "pkg", "pkg", "pkg", "t_pass_then_abort", None, 2),
+            Some(false)
+        );
 
-        // Killed/timed-out attempt 1 leaves a Running journal -> attempt 2 sees prior failure.
-        write_json(
-            &dir.join("j-1-running.json"),
-            &make_journal("pkg", "t_running", 1, State::Running, false),
-        )
-        .unwrap();
-        assert!(has_incomplete_earlier_attempt(&dir, "pkg", "t_running", None, 2));
-        // Another binary with the same test name that completed cleanly is unaffected.
-        write_json(
-            &dir.join("j-1-bin-done.json"),
-            &make_journal("pkg::bin/pkg", "t_running", 1, State::Done, true),
-        )
-        .unwrap();
-        assert!(!has_incomplete_earlier_attempt(
-            &dir,
-            "pkg::bin/pkg",
-            "t_running",
-            None,
-            2
-        ));
-
-        // Attempt 1 that finished cleanly (`Done` + `complete: true`) is not an incomplete attempt.
-        write_json(
-            &dir.join("j-2-done.json"),
-            &make_journal("pkg", "t_clean", 1, State::Done, true),
-        )
-        .unwrap();
-        assert!(!has_incomplete_earlier_attempt(&dir, "pkg", "t_clean", None, 2));
-
-        // Attempt 2 with no journal at all for attempt 1 (killed before joining) counts as incomplete.
-        assert!(has_incomplete_earlier_attempt(&dir, "pkg", "t_missing", None, 2));
+        // Without a persisted passing outcome (scheduled test itself timed out),
+        // attempt 2 still reports `prior_failure = true`.
+        assert_eq!(
+            has_atf_failure(&dir, "pkg", "pkg", "pkg", "t_timed_out", None, 2),
+            Some(true)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

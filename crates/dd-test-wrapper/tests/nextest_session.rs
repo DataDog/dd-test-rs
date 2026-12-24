@@ -401,8 +401,9 @@ fn nextest_attempt_to_fix_prior_failure_tracks_scheduled_test_across_attempts() 
     let mut parent = spawn_nextest_parent(dir.path());
     let parent_pid = parent.id();
 
-    let run_attempt = |test_name: &str, attempt: u32, total: u32, record: Option<TestRecord>| {
+    let run_attempt = |test_name: &str, attempt: u32, total: u32, tm_enabled: bool, record: Option<TestRecord>| {
         let mut child = agent_command(dir.path(), dir.path(), &url, &run_id, "pkg", test_name, true)
+            .env("DD_TEST_MANAGEMENT_ENABLED", if tm_enabled { "true" } else { "false" })
             .env("NEXTEST_ATTEMPT", attempt.to_string())
             .env("NEXTEST_TOTAL_ATTEMPTS", total.to_string())
             .spawn()
@@ -431,9 +432,9 @@ fn nextest_attempt_to_fix_prior_failure_tracks_scheduled_test_across_attempts() 
     passing_atf
         .tags
         .insert("test.test_management.is_attempt_to_fix".into(), "true".into());
-    let (b1, p1) = run_attempt("atf_passed", 1, 2, Some(passing_atf));
+    let (b1, p1) = run_attempt("atf_passed", 1, 2, true, Some(passing_atf));
     assert!(!b1.runner_attempt.as_ref().unwrap().prior_failure);
-    let (b2, p2) = run_attempt("atf_passed", 2, 2, None);
+    let (b2, p2) = run_attempt("atf_passed", 2, 2, true, None);
     assert!(
         !b2.runner_attempt.as_ref().unwrap().prior_failure,
         "scheduled ATF test that passed on attempt 1 must not have prior_failure set"
@@ -448,18 +449,18 @@ fn nextest_attempt_to_fix_prior_failure_tracks_scheduled_test_across_attempts() 
         .tags
         .insert("test.test_management.is_attempt_to_fix".into(), "true".into());
     failing_atf.outcome = Some(Status::Fail);
-    let (b3, p3) = run_attempt("atf_failed", 1, 2, Some(failing_atf));
+    let (b3, p3) = run_attempt("atf_failed", 1, 2, true, Some(failing_atf));
     assert!(!b3.runner_attempt.as_ref().unwrap().prior_failure);
-    let (b4, p4) = run_attempt("atf_failed", 2, 2, None);
+    let (b4, p4) = run_attempt("atf_failed", 2, 2, true, None);
     assert!(
         b4.runner_attempt.as_ref().unwrap().prior_failure,
         "scheduled ATF test that failed on attempt 1 must have prior_failure set"
     );
 
     // Case 3: scheduled ATF test times out and nextest kills its agent before
-    // recording a failure in atf.json (leaving an unfinished Running journal).
-    // Attempt 2 must still observe prior_failure == true.
+    // recording a passing outcome. Attempt 2 must observe prior_failure == true.
     let mut killed_child = agent_command(dir.path(), dir.path(), &url, &run_id, "pkg", "atf_killed", true)
+        .env("DD_TEST_MANAGEMENT_ENABLED", "true")
         .env("NEXTEST_ATTEMPT", "1")
         .env("NEXTEST_TOTAL_ATTEMPTS", "2")
         .spawn()
@@ -476,14 +477,63 @@ fn nextest_attempt_to_fix_prior_failure_tracks_scheduled_test_across_attempts() 
     let _ = killed_child.wait();
     drop(killed_stdin);
 
-    let (b5, p5) = run_attempt("atf_killed", 2, 2, None);
+    let (b5, p5) = run_attempt("atf_killed", 2, 2, true, None);
     assert!(
         b5.runner_attempt.as_ref().unwrap().prior_failure,
         "scheduled ATF test whose attempt 1 agent was killed must have prior_failure set"
     );
 
+    // Case 4: scheduled ATF test passes on attempt 1, then an extra test aborts
+    // the process without sending `Finish` (leaving an incomplete journal).
+    // Attempt 2 must still observe prior_failure == false.
+    let mut aborted_child = agent_command(
+        dir.path(),
+        dir.path(),
+        &url,
+        &run_id,
+        "pkg",
+        "atf_passed_then_aborted",
+        true,
+    )
+    .env("DD_TEST_MANAGEMENT_ENABLED", "true")
+    .env("NEXTEST_ATTEMPT", "1")
+    .env("NEXTEST_TOTAL_ATTEMPTS", "2")
+    .spawn()
+    .expect("agent starts");
+    let mut aborted_stdin = aborted_child.stdin.take().unwrap();
+    let aborted_replies = read_replies(aborted_child.stdout.take().unwrap());
+    send(&mut aborted_stdin, Message::Hello(hello(dir.path(), "pkg", parent_pid)));
+    let b_aborted = match reply(&aborted_replies) {
+        Message::Bootstrap(b) => b,
+        other => panic!("expected bootstrap, got {other:?}"),
+    };
+    assert!(!b_aborted.runner_attempt.as_ref().unwrap().prior_failure);
+    let mut passed_before_abort = test_record("atf_passed_then_aborted");
+    passed_before_abort.suite = "pkg".into();
+    passed_before_abort
+        .tags
+        .insert("test.test_management.is_attempt_to_fix".into(), "true".into());
+    send(&mut aborted_stdin, Message::Test(passed_before_abort));
+    // Close stdin without `Finish` so the agent records an incomplete journal.
+    drop(aborted_stdin);
+    let aborted_status = wait_for_exit(&mut aborted_child, EXIT_TIMEOUT);
+    assert!(aborted_status.success(), "aborted agent exited with {aborted_status}");
+
+    let (b6, p6) = run_attempt("atf_passed_then_aborted", 2, 2, true, None);
+    assert!(
+        !b6.runner_attempt.as_ref().unwrap().prior_failure,
+        "scheduled ATF test that passed before an extra test aborted must not have prior_failure set"
+    );
+
+    // Case 5: non-ATF retry (either Test Management disabled or test not marked
+    // attempt_to_fix) skips prior-attempt lookup and keeps prior_failure == false.
+    let (b7, p7) = run_attempt("non_atf_test", 2, 2, false, None);
+    assert!(!b7.runner_attempt.as_ref().unwrap().prior_failure);
+    let (b8, p8) = run_attempt("non_atf_test", 2, 2, true, None);
+    assert!(!b8.runner_attempt.as_ref().unwrap().prior_failure);
+
     parent.stop();
-    for mut p in [p1, p2, p3, p4, p5] {
+    for mut p in [p1, p2, p3, p4, p5, p6, p7, p8] {
         let status = wait_for_exit(p.child(), EXIT_TIMEOUT);
         assert!(status.success(), "agent exited with {status}");
     }
@@ -819,7 +869,7 @@ fn handle(mut stream: TcpStream, recorded: &Arc<Mutex<Recorded>>) {
                     recorded.lock().unwrap().tm_repo_urls.push(repo_url.to_string());
                 }
             }
-            r#"{"data":{"attributes":{"modules":{"pkg-nested-git":{"suites":{"integration":{"tests":{"nested_test":{"properties":{"quarantined":true}}}}}}}}}}"#
+            r#"{"data":{"attributes":{"modules":{"pkg":{"suites":{"pkg":{"tests":{"atf_passed":{"properties":{"attempt_to_fix":true}},"atf_failed":{"properties":{"attempt_to_fix":true}},"atf_killed":{"properties":{"attempt_to_fix":true}},"atf_passed_then_aborted":{"properties":{"attempt_to_fix":true}}}}}},"pkg-nested-git":{"suites":{"integration":{"tests":{"nested_test":{"properties":{"quarantined":true}}}}}}}}}}"#
                 .to_string()
         }
         "/api/v2/citestcycle" => {
