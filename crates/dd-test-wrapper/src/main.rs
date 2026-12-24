@@ -25,6 +25,17 @@ fn main() -> ExitCode {
         close_inherited_fds();
         return ExitCode::from(dd_test_agent::run().clamp(0, 255) as u8);
     }
+    #[cfg(unix)]
+    if rustc == "daemon" {
+        close_inherited_fds();
+        let Some(socket) = args.next().map(PathBuf::from) else {
+            return ExitCode::from(2);
+        };
+        let Some(parent_pid) = args.next().and_then(|s| s.to_str()?.parse::<u32>().ok()) else {
+            return ExitCode::from(2);
+        };
+        return ExitCode::from(dd_test_agent::run_daemon(&socket, parent_pid).clamp(0, 255) as u8);
+    }
     if rustc == "--version" || rustc == "-V" {
         println!("dd-test-wrapper {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;

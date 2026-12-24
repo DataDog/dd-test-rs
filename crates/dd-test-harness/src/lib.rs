@@ -263,7 +263,8 @@ fn make_owned(test: &TestDescAndFn) -> TestDescAndFn {
 
 fn start_session(crate_name: &str, working_dir: &Path) -> Result<Session, String> {
     let agent = locate_agent(AGENT_PATH).ok_or("the dd-test-wrapper agent was not found")?;
-    let client = AgentClient::spawn(&agent)?;
+    let parent = parent_pid();
+    let client = AgentClient::connect_or_spawn(&agent, parent)?;
     let hello = Hello {
         module: ["DD_TEST_MODULE", "CARGO_PKG_NAME"]
             .iter()
@@ -278,7 +279,7 @@ fn start_session(crate_name: &str, working_dir: &Path) -> Result<Session, String
         library_version: LIBRARY_VERSION.to_string(),
         command: command(),
         working_dir: working_dir.to_string_lossy().to_string(),
-        parent_pid: parent_pid(),
+        parent_pid: parent,
     };
     Session::start(&hello, Box::new(client))
 }
