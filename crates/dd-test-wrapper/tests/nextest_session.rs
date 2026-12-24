@@ -729,6 +729,93 @@ fn nextest_atr_recovered_pass_preserved_when_test_management_recovers() {
 }
 
 #[test]
+fn nextest_efd_recovered_pass_preserved_in_atf_history() {
+    let dir = TempDir::new("nextest-efd-atf-recover");
+    let run_id = format!("2233445566778899-{:08x}", new_id() as u32);
+    let recorded = Arc::new(Mutex::new(Recorded::default()));
+    let url = serve(&recorded);
+
+    let mut parent = spawn_nextest_parent(dir.path());
+    let parent_pid = parent.id();
+
+    let run_attempt = |test_name: &str, attempt: u32, total: u32, records: Vec<TestRecord>| {
+        let mut child = agent_command(dir.path(), dir.path(), &url, &run_id, "pkg", test_name, true)
+            .env("DD_TEST_MANAGEMENT_ENABLED", "true")
+            .env("NEXTEST_ATTEMPT", attempt.to_string())
+            .env("NEXTEST_TOTAL_ATTEMPTS", total.to_string())
+            .spawn()
+            .expect("agent starts");
+        let mut stdin = child.stdin.take().unwrap();
+        let replies = read_replies(child.stdout.take().unwrap());
+
+        send(&mut stdin, Message::Hello(hello(dir.path(), "pkg", parent_pid)));
+        let bootstrap = match reply(&replies) {
+            Message::Bootstrap(b) => b,
+            other => panic!("expected bootstrap, got {other:?}"),
+        };
+        for rec in records {
+            send(&mut stdin, Message::Test(rec));
+        }
+        send(&mut stdin, Message::Finish(Finish::default()));
+        drop(stdin);
+        assert!(matches!(reply(&replies), Message::Finished));
+        (bootstrap, Process::new(child))
+    };
+
+    // Attempt 1: Test Management is loaded with Attempt to Fix properties for
+    // `atf_passed`, but because the test is new it runs under EFD. Its first
+    // execution fails (intermediate record with outcome == None) and its EFD
+    // retry passes (terminal record with outcome == Some(Status::Pass)). An
+    // extra test fails and causes nextest to schedule attempt 2.
+    let mut efd_initial_fail = test_record("atf_passed");
+    efd_initial_fail.suite = "pkg".into();
+    efd_initial_fail.tags.insert("test.is_new".into(), "true".into());
+    efd_initial_fail.tags.insert("test.status".into(), "fail".into());
+    efd_initial_fail
+        .tags
+        .insert("test.failure_suppression_reason".into(), "early_flake_detection".into());
+    efd_initial_fail.outcome = None;
+
+    let mut efd_retry_pass = test_record("atf_passed");
+    efd_retry_pass.suite = "pkg".into();
+    efd_retry_pass.tags.insert("test.is_new".into(), "true".into());
+    efd_retry_pass.tags.insert("test.status".into(), "pass".into());
+    efd_retry_pass.tags.insert("test.is_retry".into(), "true".into());
+    efd_retry_pass
+        .tags
+        .insert("test.retry_reason".into(), "early_flake_detection".into());
+    efd_retry_pass.outcome = Some(Status::Pass);
+
+    let mut extra_fail = test_record("extra_test");
+    extra_fail.suite = "pkg".into();
+    extra_fail.tags.insert("test.status".into(), "fail".into());
+    extra_fail.outcome = Some(Status::Fail);
+
+    let (b1, p1) = run_attempt("atf_passed", 1, 2, vec![efd_initial_fail, efd_retry_pass, extra_fail]);
+    assert!(
+        b1.test_management
+            .as_ref()
+            .and_then(|tm| tm.tests.get(&("pkg".into(), "atf_passed".into())))
+            .is_some_and(|props| props.attempt_to_fix),
+        "Test Management must have Attempt to Fix properties loaded on attempt 1"
+    );
+
+    // Attempt 2: Even if EFD is later disabled and the test switches to
+    // Attempt to Fix, attempt 1's EFD-recovered pass must not mark prior_failure.
+    let (b2, p2) = run_attempt("atf_passed", 2, 2, Vec::new());
+    assert!(
+        !b2.runner_attempt.as_ref().unwrap().prior_failure,
+        "scheduled test recovered by EFD on attempt 1 must not have prior_failure set on attempt 2"
+    );
+
+    parent.stop();
+    for mut p in [p1, p2] {
+        let status = wait_for_exit(p.child(), EXIT_TIMEOUT);
+        assert!(status.success(), "agent exited with {status}");
+    }
+}
+
+#[test]
 fn nextest_skips_atf_outcome_writes_when_test_management_ineligible() {
     let dir = TempDir::new("nextest-tm-ineligible");
     let workspace = dir.path().join("workspace-no-git");

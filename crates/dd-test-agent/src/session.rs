@@ -551,8 +551,8 @@ impl AgentSession {
             return;
         }
         attempt.prior_failure = match &self.run {
-            Some(run) => run.has_atf_failure(&attempt.test.0, &attempt.test.1).unwrap_or(true),
-            None => true,
+            Some(run) => run.has_atf_failure(&attempt.test.0, &attempt.test.1).unwrap_or(false),
+            None => false,
         };
     }
 
@@ -602,13 +602,12 @@ impl AgentSession {
             let tags = event_finished_tags(&record.tags);
             t.count("event_finished", &tags.iter().map(String::as_str).collect::<Vec<_>>());
         }
-        let exec_failed = record.tags.get("test.status").is_some_and(|v| v == "fail");
         let is_scheduled_retryable = self
             .scheduled_retryable_test
             .as_ref()
             .is_some_and(|(s, n)| s == &record.suite && n == &record.name);
         if is_scheduled_retryable {
-            if record.outcome == Some(Status::Fail) || (self.scheduled_attempt_to_fix && exec_failed) {
+            if record.outcome == Some(Status::Fail) {
                 if let Some(run) = &self.run {
                     run.record_atf_failure(&record.suite, &record.name);
                 }
@@ -1771,5 +1770,45 @@ mod tests {
         assert!(loaded_none_eligible.test_management_failed);
         assert!(!load_features(None, None, None, &no_repo, &cfg, "m").test_management_failed);
         assert!(!load_features(None, None, None, &with_repo, &cfg_off, "m").test_management_failed);
+    }
+
+    #[test]
+    fn resolve_runner_attempt_uses_current_attempt_when_shared_run_unavailable() {
+        let hello = Hello {
+            module: "m".into(),
+            crate_name: "c".into(),
+            binary: "b".into(),
+            rustc_version: "1.88.0".into(),
+            library_version: "0.0.0".into(),
+            command: "cargo test".into(),
+            working_dir: std::env::temp_dir()
+                .join(format!("dd-test-session-atf-{:x}", new_id()))
+                .to_string_lossy()
+                .to_string(),
+            parent_pid: None,
+        };
+        let (url, _) = poisoning_server();
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_CIVISIBILITY_AGENTLESS_URL" => Some(url.clone()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("false".into()),
+            _ => None,
+        });
+        let (mut session, _) = AgentSession::start(&hello, config);
+        session.scheduled_attempt_to_fix = true;
+        assert!(session.run.is_none());
+
+        let mut attempt = RunnerAttempt {
+            number: 2,
+            total: 2,
+            test: ("s".into(), "t".into()),
+            prior_failure: true,
+        };
+        session.resolve_runner_attempt(&mut attempt);
+        assert!(
+            !attempt.prior_failure,
+            "missing shared run coordination must fall back to the current attempt result"
+        );
+        session.finish(Some(Finish::default()));
     }
 }

@@ -427,7 +427,7 @@ impl Member {
     }
 
     pub(crate) fn atr_admit(&self, test: &TestId, budget: u32) -> Option<bool> {
-        admit_atr_budget(&self.dir, &self.binary_id, &self.module, test, budget)
+        admit_atr_budget(&self.dir, &self.binary_id, &self.module, test, self.stress, budget)
     }
 
     pub(crate) fn record_atf_pass(&self, suite: &str, name: &str) {
@@ -1228,6 +1228,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
 /// `NEXTEST_BINARY_ID` so library and binary targets with the same crate name
 /// and test name never collide in ATR, EFD, or Attempt to Fix state.
 type SharedTestKey = (String, String, String, String);
+type AtrKey = (String, String, String, String, Option<u64>);
 
 #[derive(Default, Serialize, Deserialize)]
 struct EfdState {
@@ -1250,7 +1251,7 @@ struct EfdKeyEntry {
 
 #[derive(Default, Serialize, Deserialize)]
 struct AtrState {
-    admitted: BTreeSet<SharedTestKey>,
+    admitted: BTreeSet<AtrKey>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1261,6 +1262,16 @@ struct AtfKeyEntry {
     passed_attempts: BTreeSet<u32>,
     #[serde(default)]
     failed_attempts: BTreeSet<u32>,
+}
+
+/// Combines EFD faulty-session thresholds across registrations using the
+/// strictest (minimum) threshold so the final verdict is independent of
+/// registration order and unaffected by retries.
+fn merge_efd_threshold(existing: Option<f64>, incoming: f64) -> f64 {
+    match existing {
+        Some(current) => current.min(incoming),
+        None => incoming,
+    }
 }
 
 /// Evaluates the EFD faulty-session threshold against the tests registered so
@@ -1326,10 +1337,14 @@ fn recover_efd_state(dir: &Path, state_path: &Path, dirty_path: &Path) -> std::i
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    let threshold = match (existing_threshold, dirty_threshold) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     let state = EfdState {
         total,
         new_tests,
-        threshold: existing_threshold.or(dirty_threshold),
+        threshold,
     };
     write_json(state_path, &state)?;
     let _ = std::fs::remove_file(dirty_path);
@@ -1417,8 +1432,9 @@ fn update_efd_state_with_timeout(
             }
         }
     };
-    let mut changed = state.threshold != Some(threshold);
-    state.threshold = Some(threshold);
+    let effective_threshold = merge_efd_threshold(state.threshold, threshold);
+    let mut changed = state.threshold != Some(effective_threshold);
+    state.threshold = Some(effective_threshold);
     let mut buckets: BTreeMap<PathBuf, Vec<EfdKeyEntry>> = BTreeMap::new();
     let mut dirty_buckets: BTreeSet<PathBuf> = BTreeSet::new();
     for ((suite, name), is_new) in tests {
@@ -1458,7 +1474,12 @@ fn update_efd_state_with_timeout(
         // Mark the counters dirty before mutating any bucket so an exit or I/O
         // failure between bucket writes and `efd.json` is detected and
         // recovered on the next registration or at finalization.
-        if let Err(error) = write_json(&dirty_path, &EfdDirty { threshold }) {
+        if let Err(error) = write_json(
+            &dirty_path,
+            &EfdDirty {
+                threshold: effective_threshold,
+            },
+        ) {
             debug!("nextest: could not write EFD dirty marker: {error}");
             return None;
         }
@@ -1487,15 +1508,24 @@ fn update_efd_state_with_timeout(
             return None;
         }
     }
-    Some(is_efd_faulty(state.total, state.new_tests, threshold))
+    Some(is_efd_faulty(state.total, state.new_tests, effective_threshold))
 }
 
 /// Reserves one unit of the session-wide ATR total retry budget across all
 /// test processes of one nextest run, charging each distinct `(binary_id,
-/// module, suite, name)` at most once across runner attempts. Returns `None`
-/// on I/O or lock errors so callers degrade cleanly.
-fn admit_atr_budget(dir: &Path, binary_id: &str, module: &str, test: &TestId, budget: u32) -> Option<bool> {
-    admit_atr_budget_with_timeout(dir, binary_id, module, test, budget, COUNTER_LOCK_TIMEOUT)
+/// module, suite, name, stress)` at most once across runner attempts within
+/// the same stress iteration while charging separate stress iterations
+/// independently. Returns `None` on I/O or lock errors so callers degrade
+/// cleanly.
+fn admit_atr_budget(
+    dir: &Path,
+    binary_id: &str,
+    module: &str,
+    test: &TestId,
+    stress: Option<u64>,
+    budget: u32,
+) -> Option<bool> {
+    admit_atr_budget_with_timeout(dir, binary_id, module, test, stress, budget, COUNTER_LOCK_TIMEOUT)
 }
 
 fn admit_atr_budget_with_timeout(
@@ -1503,6 +1533,7 @@ fn admit_atr_budget_with_timeout(
     binary_id: &str,
     module: &str,
     test: &TestId,
+    stress: Option<u64>,
     budget: u32,
     timeout: Duration,
 ) -> Option<bool> {
@@ -1529,6 +1560,7 @@ fn admit_atr_budget_with_timeout(
         module.to_string(),
         test.0.clone(),
         test.1.clone(),
+        stress,
     );
     if state.admitted.contains(&key) {
         return Some(true);
@@ -2804,7 +2836,7 @@ mod tests {
                 scope.spawn(move || {
                     let test = ("suite".to_string(), format!("test_{idx}"));
                     barrier.wait();
-                    if admit_atr_budget(&dir, "pkg::lib", "pkg", &test, budget) == Some(true) {
+                    if admit_atr_budget(&dir, "pkg::lib", "pkg", &test, None, budget) == Some(true) {
                         admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 });
@@ -2821,6 +2853,7 @@ mod tests {
                 "pkg::lib",
                 "pkg",
                 &("suite".to_string(), "extra".to_string()),
+                None,
                 budget
             ),
             Some(false)
@@ -2836,21 +2869,54 @@ mod tests {
         let third = ("suite".to_string(), "flaky_c".to_string());
         // Budget of 2: first test admitted on attempt 1 and again on attempt 2
         // must still only consume 1 slot, leaving room for the second test.
-        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &first, 2), Some(true));
-        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &first, 2), Some(true));
-        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &second, 2), Some(true));
-        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &third, 2), Some(false));
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &first, None, 2), Some(true));
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &first, None, 2), Some(true));
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &second, None, 2), Some(true));
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &third, None, 2), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_atr_budget_charges_each_stress_iteration_separately() {
+        let dir = temp_dir("atr-budget-stress");
+        let test = ("suite".to_string(), "flaky_stress".to_string());
+        // Budget of 1: iteration 1 is admitted and shares its admission across
+        // nextest retries within iteration 1, while iteration 2 must not reuse
+        // iteration 1's slot.
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &test, Some(1), 1), Some(true));
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &test, Some(1), 1), Some(true));
+        assert_eq!(
+            admit_atr_budget(&dir, "pkg::lib", "pkg", &test, Some(2), 1),
+            Some(false)
+        );
+
+        // Budget of 2: iterations 1 and 2 each consume one slot, exhausting
+        // the budget before iteration 3.
+        let dir2 = temp_dir("atr-budget-stress-2");
+        assert_eq!(
+            admit_atr_budget(&dir2, "pkg::lib", "pkg", &test, Some(1), 2),
+            Some(true)
+        );
+        assert_eq!(
+            admit_atr_budget(&dir2, "pkg::lib", "pkg", &test, Some(2), 2),
+            Some(true)
+        );
+        assert_eq!(
+            admit_atr_budget(&dir2, "pkg::lib", "pkg", &test, Some(3), 2),
+            Some(false)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]
     fn shared_atr_budget_handles_zero_and_degrades_on_io_error() {
         let dir = temp_dir("atr-budget-edge");
         let test = ("suite".to_string(), "t".to_string());
-        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &test, 0), Some(false));
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &test, None, 0), Some(false));
         // Pointing at a non-existent directory degrades cleanly without panicking.
         assert_eq!(
-            admit_atr_budget(&dir.join("missing"), "pkg::lib", "pkg", &test, 5),
+            admit_atr_budget(&dir.join("missing"), "pkg::lib", "pkg", &test, None, 5),
             None
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -3027,6 +3093,79 @@ mod tests {
     }
 
     #[test]
+    fn shared_efd_threshold_is_independent_of_registration_order() {
+        let dir_strict_first = temp_dir("efd-threshold-strict-first");
+        let dir_loose_first = temp_dir("efd-threshold-loose-first");
+
+        let register_group = |dir: &Path, binary_id: &str, new_count: usize, known_count: usize, threshold: f64| {
+            let mut batch = Vec::with_capacity(new_count + known_count);
+            for i in 0..new_count {
+                batch.push((("suite".to_string(), format!("{binary_id}_new_{i}")), true));
+            }
+            for i in 0..known_count {
+                batch.push((("suite".to_string(), format!("{binary_id}_known_{i}")), false));
+            }
+            update_efd_state(dir, binary_id, "pkg", &batch, threshold)
+        };
+
+        // 40 new tests out of 100 total (40%) with thresholds 30% and 60%.
+        // Both registration orders must settle on the strictest threshold (30%)
+        // and produce faulty == true.
+        register_group(&dir_strict_first, "repo_a", 20, 30, 30.0);
+        register_group(&dir_strict_first, "repo_b", 20, 30, 60.0);
+        // A retry from the looser threshold that adds no new tests must not flip it.
+        let retry_test = (("suite".to_string(), "repo_b_known_0".to_string()), false);
+        assert_eq!(
+            update_efd_state(
+                &dir_strict_first,
+                "repo_b",
+                "pkg",
+                std::slice::from_ref(&retry_test),
+                60.0
+            ),
+            Some(true)
+        );
+        assert_eq!(read_efd_faulty(&dir_strict_first), Some(true));
+
+        register_group(&dir_loose_first, "repo_b", 20, 30, 60.0);
+        register_group(&dir_loose_first, "repo_a", 20, 30, 30.0);
+        assert_eq!(
+            update_efd_state(
+                &dir_loose_first,
+                "repo_b",
+                "pkg",
+                std::slice::from_ref(&retry_test),
+                60.0
+            ),
+            Some(true)
+        );
+        assert_eq!(read_efd_faulty(&dir_loose_first), Some(true));
+
+        let state_a: EfdState = read_state_file(&dir_strict_first.join(EFD_STATE)).unwrap();
+        let state_b: EfdState = read_state_file(&dir_loose_first.join(EFD_STATE)).unwrap();
+        assert_eq!(state_a.threshold, Some(30.0));
+        assert_eq!(state_b.threshold, Some(30.0));
+
+        // Crash recovery must also keep the minimum across efd.json and efd.dirty.
+        write_json(
+            &dir_loose_first.join(EFD_STATE),
+            &EfdState {
+                total: 100,
+                new_tests: 40,
+                threshold: Some(60.0),
+            },
+        )
+        .unwrap();
+        write_json(&dir_loose_first.join(EFD_DIRTY), &EfdDirty { threshold: 30.0 }).unwrap();
+        assert_eq!(read_efd_faulty(&dir_loose_first), Some(true));
+        let recovered: EfdState = read_state_file(&dir_loose_first.join(EFD_STATE)).unwrap();
+        assert_eq!(recovered.threshold, Some(30.0));
+
+        let _ = std::fs::remove_dir_all(&dir_strict_first);
+        let _ = std::fs::remove_dir_all(&dir_loose_first);
+    }
+
+    #[test]
     fn shared_atf_outcomes_track_per_test_and_per_attempt_identity() {
         let dir = temp_dir("atf-outcomes");
         // Attempt 1 never has a prior failure.
@@ -3080,9 +3219,9 @@ mod tests {
 
         // ATR: with budget 1, lib and bin targets with identical (module, suite, name)
         // must not share the same admission slot.
-        assert_eq!(admit_atr_budget(&dir, "pkg", "pkg", &same_test, 1), Some(true));
+        assert_eq!(admit_atr_budget(&dir, "pkg", "pkg", &same_test, None, 1), Some(true));
         assert_eq!(
-            admit_atr_budget(&dir, "pkg::bin/pkg", "pkg", &same_test, 1),
+            admit_atr_budget(&dir, "pkg::bin/pkg", "pkg", &same_test, None, 1),
             Some(false)
         );
 
