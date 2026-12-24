@@ -34,6 +34,7 @@ pub struct Hello {
 pub struct Bootstrap {
     pub repo_root: Option<String>,
     pub runner_attempt: Option<RunnerAttempt>,
+    pub shared_session: bool,
     pub auto_test_retries: Option<AutoTestRetries>,
     pub early_flake_detection: Option<EarlyFlakeDetection>,
     pub test_management: Option<TestManagement>,
@@ -145,6 +146,10 @@ pub struct Finish {
 pub enum Message {
     Hello(Hello),
     Bootstrap(Bootstrap),
+    EfdCheck { total: usize, new: usize, threshold: f64 },
+    EfdChecked { faulty: Option<bool> },
+    AtrAdmit { budget: u32 },
+    AtrAdmitted { admitted: Option<bool> },
     Test(TestRecord),
     Finish(Finish),
     Finished,
@@ -199,6 +204,9 @@ impl Message {
                         ]),
                     ));
                 }
+                if b.shared_session {
+                    body.push(("shared_session", Value::Bool(true)));
+                }
                 if let Some(atr) = b.auto_test_retries {
                     body.push((
                         "auto_test_retries",
@@ -246,6 +254,23 @@ impl Message {
                 }
                 ("bootstrap", body)
             }
+            Message::EfdCheck { total, new, threshold } => (
+                "efd_check",
+                vec![
+                    ("total", n(*total as f64)),
+                    ("new", n(*new as f64)),
+                    ("threshold", n(*threshold)),
+                ],
+            ),
+            Message::EfdChecked { faulty } => (
+                "efd_checked",
+                faulty.map(|v| ("faulty", Value::Bool(v))).into_iter().collect(),
+            ),
+            Message::AtrAdmit { budget } => ("atr_admit", vec![("budget", n(*budget as f64))]),
+            Message::AtrAdmitted { admitted } => (
+                "atr_admitted",
+                admitted.map(|v| ("admitted", Value::Bool(v))).into_iter().collect(),
+            ),
             Message::Test(t) => {
                 let mut body = vec![
                     ("trace_id", s(&t.trace_id.to_string())),
@@ -366,11 +391,26 @@ impl Message {
                             decode_pair(a.get("test")?)?,
                         )
                     }),
+                    shared_session: value.get("shared_session").and_then(Value::as_bool).unwrap_or(false),
                     auto_test_retries: atr,
                     early_flake_detection: efd,
                     test_management: tm,
                 })
             }
+            "efd_check" => Message::EfdCheck {
+                total: num(&value, "total").max(0.0) as usize,
+                new: num(&value, "new").max(0.0) as usize,
+                threshold: num(&value, "threshold"),
+            },
+            "efd_checked" => Message::EfdChecked {
+                faulty: value.get("faulty").and_then(Value::as_bool),
+            },
+            "atr_admit" => Message::AtrAdmit {
+                budget: num(&value, "budget").max(0.0) as u32,
+            },
+            "atr_admitted" => Message::AtrAdmitted {
+                admitted: value.get("admitted").and_then(Value::as_bool),
+            },
             "test" => {
                 let error = value.get("error").map(|e| ErrorInfo {
                     kind: e.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -461,6 +501,7 @@ mod tests {
                 total: 3,
                 test: ("s".to_string(), "r".to_string()),
             }),
+            shared_session: true,
             auto_test_retries: Some(AutoTestRetries {
                 retries: 5,
                 budget: 1000,
@@ -485,6 +526,16 @@ mod tests {
             }),
         }));
         round_trip(Message::Bootstrap(Bootstrap::default()));
+        round_trip(Message::EfdCheck {
+            total: 1,
+            new: 1,
+            threshold: 30.0,
+        });
+        round_trip(Message::EfdChecked { faulty: Some(true) });
+        round_trip(Message::EfdChecked { faulty: None });
+        round_trip(Message::AtrAdmit { budget: 10 });
+        round_trip(Message::AtrAdmitted { admitted: Some(false) });
+        round_trip(Message::AtrAdmitted { admitted: None });
         round_trip(Message::Test(TestRecord {
             trace_id: u64::MAX - 1,
             span_id: 9_007_199_254_740_993,

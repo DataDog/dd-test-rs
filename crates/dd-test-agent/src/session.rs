@@ -214,6 +214,7 @@ fn find_git_root(working_dir: &Path) -> Option<PathBuf> {
 
 /// One test session: one test binary, or the run of a `cargo nextest run`.
 pub struct AgentSession {
+    cache: Option<ReadCache>,
     uploader: Uploader,
     telemetry: Option<Arc<Telemetry>>,
     owns_telemetry: bool,
@@ -309,6 +310,7 @@ impl AgentSession {
         let service = user_service
             .clone()
             .or_else(|| tags.get("git.repository_url").and_then(|url| repository_name(url)))
+            .or_else(|| nextest::workspace_service(hello))
             .unwrap_or_else(|| hello.module.clone());
         let env = config.env.clone().unwrap_or_else(|| "none".to_string());
 
@@ -388,6 +390,7 @@ impl AgentSession {
             }
         });
         let session = AgentSession {
+            cache: cache.cloned(),
             uploader,
             telemetry,
             owns_telemetry,
@@ -441,6 +444,7 @@ impl AgentSession {
             &self.repo_root,
             &self.metadata.runtime_id,
             self.start,
+            self.cache.clone(),
             context,
         ) else {
             return;
@@ -449,6 +453,18 @@ impl AgentSession {
         self.session_id = run.session_id();
         self.module_id = run.module_id();
         self.run = Some(run);
+    }
+
+    pub fn is_shared_run(&self) -> bool {
+        self.run.is_some()
+    }
+
+    pub fn efd_check(&self, total: usize, new: usize, threshold: f64) -> Option<bool> {
+        self.run.as_ref()?.efd_check(total, new, threshold)
+    }
+
+    pub fn atr_admit(&self, budget: u32) -> Option<bool> {
+        self.run.as_ref()?.atr_admit(budget)
     }
 
     /// The `test.codeowners` tag of the file a test lives in, looked up once per file.
@@ -881,6 +897,7 @@ fn load_features(
     Bootstrap {
         repo_root: None,
         runner_attempt: None,
+        shared_session: false,
         auto_test_retries,
         early_flake_detection,
         test_management,

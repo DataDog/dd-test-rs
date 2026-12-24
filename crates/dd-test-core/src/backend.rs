@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(180);
+const COORDINATION_TIMEOUT: Duration = Duration::from_secs(10);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(120);
 const WARN_CHANNEL_CAPACITY: usize = 64;
 const WARN_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
@@ -22,6 +23,20 @@ pub trait Backend: Send + Sync {
     fn send(&self, record: TestRecord);
     /// Blocks until every record sent so far is handled.
     fn finish(&self, finish: Finish);
+    /// Coordinates Early Flake Detection faulty-session detection across
+    /// processes of a shared run. Returns `None` when the run is not shared or
+    /// coordination is unavailable, so the caller falls back to in-process
+    /// evaluation.
+    fn efd_check(&self, _total: usize, _new: usize, _threshold: f64) -> Option<bool> {
+        None
+    }
+    /// Reserves one unit of the session-wide Auto Test Retries budget across
+    /// processes of a shared run. Returns `None` when the run is not shared or
+    /// coordination is unavailable, so the caller falls back to its local
+    /// counter.
+    fn atr_admit(&self, _budget: u32) -> Option<bool> {
+        None
+    }
 }
 
 enum Writer {
@@ -55,6 +70,7 @@ impl Writer {
 /// `send` returns, so they reach the agent even if the test binary exits right
 /// after.
 pub struct AgentClient {
+    rpc: Mutex<()>,
     writer: Mutex<Option<Writer>>,
     replies: Mutex<Receiver<Message>>,
     warn_flush: Mutex<Arc<WarnFlush>>,
@@ -154,6 +170,7 @@ impl AgentClient {
         let (replies, warn_flush) = spawn_reader(stdout)?;
 
         Ok(AgentClient {
+            rpc: Mutex::new(()),
             writer: Mutex::new(Some(Writer::Pipe(stdin))),
             replies: Mutex::new(replies),
             warn_flush: Mutex::new(warn_flush),
@@ -171,6 +188,7 @@ impl AgentClient {
         let reader_stream = stream.try_clone().map_err(|e| e.to_string())?;
         let (replies, warn_flush) = spawn_reader(reader_stream)?;
         Ok(AgentClient {
+            rpc: Mutex::new(()),
             writer: Mutex::new(Some(Writer::Socket(stream))),
             replies: Mutex::new(replies),
             warn_flush: Mutex::new(warn_flush),
@@ -304,6 +322,7 @@ where
 
 impl Backend for AgentClient {
     fn bootstrap(&self, hello: &Hello) -> Result<Bootstrap, String> {
+        let _rpc = self.rpc.lock().unwrap_or_else(|e| e.into_inner());
         let has_fallback = self.fallback_program.is_some();
         match self.bootstrap_once(hello, !has_fallback) {
             Ok(bootstrap) => Ok(bootstrap),
@@ -330,6 +349,7 @@ impl Backend for AgentClient {
     }
 
     fn finish(&self, finish: Finish) {
+        let _rpc = self.rpc.lock().unwrap_or_else(|e| e.into_inner());
         self.write(&Message::Finish(finish));
         if let Some(writer) = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take() {
             writer.close();
@@ -341,6 +361,28 @@ impl Backend for AgentClient {
             }
             Ok(other) => warn!("unexpected agent reply {other:?}"),
             Err(error) => warn!("test results may be incomplete: {}", reply_error(error, FINISH_TIMEOUT)),
+        }
+    }
+
+    fn efd_check(&self, total: usize, new: usize, threshold: f64) -> Option<bool> {
+        let _rpc = self.rpc.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.try_write(&Message::EfdCheck { total, new, threshold }, false) {
+            return None;
+        }
+        match self.reply(COORDINATION_TIMEOUT) {
+            Ok(Message::EfdChecked { faulty }) => faulty,
+            _ => None,
+        }
+    }
+
+    fn atr_admit(&self, budget: u32) -> Option<bool> {
+        let _rpc = self.rpc.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.try_write(&Message::AtrAdmit { budget }, false) {
+            return None;
+        }
+        match self.reply(COORDINATION_TIMEOUT) {
+            Ok(Message::AtrAdmitted { admitted }) => admitted,
+            _ => None,
         }
     }
 }

@@ -182,13 +182,22 @@ fn serve_connection(stream: UnixStream, shared: Arc<SharedState>) {
             return;
         }
 
-        let (mut session, bootstrap) = AgentSession::start_shared(&hello, &shared);
-        reply(&output, Message::Bootstrap(bootstrap));
+        let (mut session, mut bootstrap) = AgentSession::start_shared(&hello, &shared);
         session.join_run(&hello);
+        bootstrap.shared_session = session.is_shared_run();
+        reply(&output, Message::Bootstrap(bootstrap));
 
         for line in lines {
             let Ok(line) = line else { break };
             match Message::decode(&line) {
+                Ok(Message::EfdCheck { total, new, threshold }) => {
+                    let faulty = session.efd_check(total, new, threshold);
+                    reply(&output, Message::EfdChecked { faulty });
+                }
+                Ok(Message::AtrAdmit { budget }) => {
+                    let admitted = session.atr_admit(budget);
+                    reply(&output, Message::AtrAdmitted { admitted });
+                }
                 Ok(Message::Test(record)) => session.record(record),
                 Ok(Message::Finish(finish)) => {
                     session.finish(Some(finish));

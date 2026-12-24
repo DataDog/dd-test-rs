@@ -17,7 +17,7 @@
 use crate::config::Config;
 use crate::event::{Kind, Metadata, Span};
 use crate::ids::{new_id, now_nanos};
-use crate::read_cache;
+use crate::read_cache::{self, ReadCache};
 use crate::session::{self, Counts, INCOMPLETE_MESSAGE};
 use crate::telemetry::Telemetry;
 use crate::transport::Transport;
@@ -36,6 +36,16 @@ const JOURNAL_VERSION: u32 = 2;
 const NEXTEST: &str = "nextest";
 const LOCK: &str = "finalizer.lock";
 const CONTEXT: &str = "context.json";
+const EFD_STATE: &str = "efd.json";
+const EFD_LOCK: &str = "efd.lock";
+const ATR_STATE: &str = "atr.json";
+const ATR_LOCK: &str = "atr.lock";
+const EFD_MIN_NEW_TESTS_FOR_FAULTY: usize = 30;
+const COUNTER_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const COUNTER_LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const COUNTER_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(10);
+#[cfg(not(unix))]
+const COUNTER_LOCK_STALE_AFTER: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// The longest CI job, so the finalizer never outlives the run by much more.
 const RUNNER_WAIT_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
@@ -53,6 +63,7 @@ pub(crate) fn join(
     repo_root: &Path,
     runtime_id: &str,
     start: i64,
+    cache: Option<ReadCache>,
     context: impl FnOnce() -> Context,
 ) -> Option<Member> {
     let run = RunEnv::from_env()?;
@@ -77,12 +88,34 @@ pub(crate) fn join(
         start,
         context: context(),
     };
-    let member = Member::open(&root, run, Some(runner), session)?;
+    let member = Member::open(&root, run, Some(runner), session, cache)?;
     if member.lock.is_some() {
         // The finalizer outlives nextest, which kills the process group of a test when it times out.
         detach();
     }
     Some(member)
+}
+
+/// Consistent fallback `service` name for a `cargo nextest run` when neither
+/// `DD_SERVICE` nor `git.repository_url` is available, derived from the
+/// workspace root directory so every package in the workspace agrees with the
+/// session.
+pub(crate) fn workspace_service(hello: &Hello) -> Option<String> {
+    if !runner_command(&hello.command) || nextest_parent(hello.parent_pid).is_none() || RunEnv::from_env().is_none() {
+        return None;
+    }
+    let workspace_root = std::env::var("NEXTEST_WORKSPACE_ROOT").ok();
+    workspace_service_from(workspace_root.as_deref())
+}
+
+fn workspace_service_from(workspace_root: Option<&str>) -> Option<String> {
+    let root = workspace_root.map(str::trim).filter(|root| !root.is_empty())?;
+    let name = canonical(Path::new(root))
+        .file_name()?
+        .to_string_lossy()
+        .trim()
+        .to_string();
+    (!name.is_empty()).then_some(name)
 }
 
 /// The attempt of the `cargo nextest run` this test process runs, read before
@@ -263,6 +296,7 @@ pub(crate) struct Member {
     /// Held from the moment this process is the finalizer.
     lock: Option<File>,
     runner: Option<ProcessId>,
+    cache: Option<ReadCache>,
     context: Context,
     runtime_id: String,
     binary_id: String,
@@ -281,7 +315,13 @@ pub(crate) struct Member {
 }
 
 impl Member {
-    fn open(root: &Path, run: RunEnv, runner: Option<ProcessId>, session: SessionInfo) -> Option<Member> {
+    fn open(
+        root: &Path,
+        run: RunEnv,
+        runner: Option<ProcessId>,
+        session: SessionInfo,
+        cache: Option<ReadCache>,
+    ) -> Option<Member> {
         let started = Instant::now();
         let dir = root.join(&run.run_id);
         if let Err(error) = read_cache::create_dir(&dir) {
@@ -310,6 +350,7 @@ impl Member {
             run_id: run.run_id,
             lock,
             runner,
+            cache,
             context: session.context,
             runtime_id: session.runtime_id,
             binary_id: run.binary_id,
@@ -353,6 +394,14 @@ impl Member {
 
     pub(crate) fn suite_id(&self, suite: &str) -> u64 {
         derived_id(&[&self.run_id, "suite", &self.module, suite])
+    }
+
+    pub(crate) fn efd_check(&self, total: usize, new: usize, threshold: f64) -> Option<bool> {
+        update_efd_state(&self.dir, total, new, threshold)
+    }
+
+    pub(crate) fn atr_admit(&self, budget: u32) -> Option<bool> {
+        admit_atr_budget(&self.dir, budget)
     }
 
     pub(crate) fn observe(&mut self, suite: &str, status: Status) {
@@ -416,6 +465,7 @@ impl Member {
             dir: self.dir,
             runner: self.runner,
             lock: self.lock,
+            cache: self.cache,
             runtime_id: self.runtime_id,
             context: self.context,
             start: self.start,
@@ -467,6 +517,7 @@ pub(crate) struct Finalizer {
     runner: Option<ProcessId>,
     /// The lock when this process took it at the start of the run.
     lock: Option<File>,
+    cache: Option<ReadCache>,
     /// The runtime id of this process, so its container events match its tests.
     runtime_id: String,
     /// The context of this process, used when `context.json` is missing.
@@ -567,7 +618,7 @@ impl Finalizer {
             let provider = format!("provider:{}", context.provider);
             telemetry.count("test_session", &[provider.as_str()]);
         }
-        let transport = match Transport::new(&config, None) {
+        let transport = match Transport::new(&config, self.cache.clone()) {
             Ok(transport) => Some(transport),
             Err(error) => {
                 warn!("nextest: test results will not be sent to Datadog: {error}");
@@ -1103,6 +1154,207 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     })
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct EfdState {
+    total: usize,
+    new: usize,
+    faulty: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct AtrState {
+    admitted: u32,
+}
+
+/// Coordinates EFD faulty-session detection across all test processes of one
+/// nextest run. Returns `None` on I/O or lock errors so callers degrade cleanly.
+fn update_efd_state(dir: &Path, total: usize, new: usize, threshold: f64) -> Option<bool> {
+    update_efd_state_with_timeout(dir, total, new, threshold, COUNTER_LOCK_TIMEOUT)
+}
+
+fn update_efd_state_with_timeout(
+    dir: &Path,
+    total: usize,
+    new: usize,
+    threshold: f64,
+    timeout: Duration,
+) -> Option<bool> {
+    let _lock = match CounterLock::acquire(&dir.join(EFD_LOCK), timeout) {
+        Ok(lock) => lock,
+        Err(error) => {
+            debug!("nextest: could not lock EFD state: {error}");
+            return None;
+        }
+    };
+    let path = dir.join(EFD_STATE);
+    let mut state: EfdState = match read_state_file(&path) {
+        Ok(state) => state,
+        Err(error) => {
+            debug!("nextest: could not read EFD state: {error}");
+            return None;
+        }
+    };
+    state.total = state.total.saturating_add(total);
+    state.new = state.new.saturating_add(new);
+    if !state.faulty && state.new > EFD_MIN_NEW_TESTS_FOR_FAULTY {
+        let percentage = state.new as f64 * 100.0 / state.total.max(1) as f64;
+        if percentage > threshold {
+            state.faulty = true;
+        }
+    }
+    if total > 0 || new > 0 || !path.exists() {
+        if let Err(error) = write_json(&path, &state) {
+            debug!("nextest: could not write EFD state: {error}");
+            return None;
+        }
+    }
+    Some(state.faulty)
+}
+
+/// Reserves one unit of the session-wide ATR total retry budget across all
+/// test processes of one nextest run. Returns `None` on I/O or lock errors so
+/// callers degrade cleanly.
+fn admit_atr_budget(dir: &Path, budget: u32) -> Option<bool> {
+    admit_atr_budget_with_timeout(dir, budget, COUNTER_LOCK_TIMEOUT)
+}
+
+fn admit_atr_budget_with_timeout(dir: &Path, budget: u32, timeout: Duration) -> Option<bool> {
+    let _lock = match CounterLock::acquire(&dir.join(ATR_LOCK), timeout) {
+        Ok(lock) => lock,
+        Err(error) => {
+            debug!("nextest: could not lock ATR budget: {error}");
+            return None;
+        }
+    };
+    let path = dir.join(ATR_STATE);
+    let mut state: AtrState = match read_state_file(&path) {
+        Ok(state) => state,
+        Err(error) => {
+            debug!("nextest: could not read ATR budget: {error}");
+            return None;
+        }
+    };
+    if state.admitted >= budget {
+        return Some(false);
+    }
+    state.admitted += 1;
+    if let Err(error) = write_json(&path, &state) {
+        debug!("nextest: could not write ATR budget: {error}");
+        return None;
+    }
+    Some(true)
+}
+
+fn read_state_file<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> std::io::Result<T> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Short-lived exclusive file lock for cross-process counter updates in the
+/// nextest run directory. Uses kernel `flock` on Unix (automatically released
+/// if a process dies) and an exclusive lock file with stale recovery elsewhere.
+struct CounterLock {
+    #[cfg(unix)]
+    _file: File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl CounterLock {
+    #[cfg(unix)]
+    fn acquire(path: &Path, timeout: Duration) -> std::io::Result<CounterLock> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        let started = Instant::now();
+        let mut backoff = COUNTER_LOCK_INITIAL_BACKOFF;
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(CounterLock { _file: file });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() != ErrorKind::WouldBlock {
+                return Err(error);
+            }
+            let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "timed out waiting for counter lock",
+                ));
+            };
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "timed out waiting for counter lock",
+                ));
+            }
+            std::thread::sleep(backoff.min(remaining));
+            backoff = (backoff * 2).min(COUNTER_LOCK_MAX_BACKOFF);
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn acquire(path: &Path, timeout: Duration) -> std::io::Result<CounterLock> {
+        let started = Instant::now();
+        let mut backoff = COUNTER_LOCK_INITIAL_BACKOFF;
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(_file) => {
+                    return Ok(CounterLock {
+                        path: path.to_path_buf(),
+                    });
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(path)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age > COUNTER_LOCK_STALE_AFTER);
+                    if stale {
+                        let _ = std::fs::remove_file(path);
+                        continue;
+                    }
+                    let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                        return Err(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            "timed out waiting for counter lock",
+                        ));
+                    };
+                    if remaining.is_zero() {
+                        return Err(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            "timed out waiting for counter lock",
+                        ));
+                    }
+                    std::thread::sleep(backoff.min(remaining));
+                    backoff = (backoff * 2).min(COUNTER_LOCK_MAX_BACKOFF);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for CounterLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 fn cleanup_stale(root: &Path) {
     cleanup_stale_within(root, CLEANUP_MAX_DURATION);
 }
@@ -1160,7 +1412,6 @@ struct Folded {
 struct FoldedSuite {
     module: String,
     name: String,
-    service: String,
     working_directory: String,
     start: i64,
     end: i64,
@@ -1171,8 +1422,6 @@ struct FoldedSuite {
 
 struct FoldedContainer {
     module: Option<String>,
-    /// The service of the package, `None` on the session, which keeps the service of the run.
-    service: Option<String>,
     working_directory: String,
     start: i64,
     end: i64,
@@ -1208,7 +1457,6 @@ fn fold(journals: &[Journal], own: OwnSession<'_>) -> Folded {
 
     let mut session = FoldedContainer {
         module: None,
-        service: None,
         working_directory: String::new(),
         start: 0,
         end: 0,
@@ -1251,7 +1499,6 @@ fn fold(journals: &[Journal], own: OwnSession<'_>) -> Folded {
             .entry(journal.module.clone())
             .or_insert_with(|| FoldedContainer {
                 module: Some(journal.module.clone()),
-                service: Some(journal.service.clone()),
                 working_directory: journal.working_directory.clone(),
                 start: journal.start,
                 end,
@@ -1270,7 +1517,6 @@ fn fold(journals: &[Journal], own: OwnSession<'_>) -> Folded {
                 .or_insert_with(|| FoldedSuite {
                     module: journal.module.clone(),
                     name: suite.name.clone(),
-                    service: journal.service.clone(),
                     working_directory: journal.working_directory.clone(),
                     start: suite.start,
                     end: suite_end,
@@ -1375,7 +1621,7 @@ fn emit(run_id: &str, context: &Context, folded: &Folded) -> Vec<Span> {
             Kind::Suite,
             "libtest.test_suite",
             &resource,
-            &suite.service,
+            &context.service,
             suite.start,
         );
         span.session_id = session_id;
@@ -1405,7 +1651,7 @@ fn emit(run_id: &str, context: &Context, folded: &Folded) -> Vec<Span> {
             Kind::Module,
             "libtest.test_module",
             &resource,
-            module.service.as_deref().unwrap_or(&context.service),
+            &context.service,
             module.start,
         );
         span.session_id = session_id;
@@ -1665,6 +1911,7 @@ mod tests {
             run_env("0b8a2f6e-4f3e-4f0a-9a1e-9d6c7b3f2a10"),
             None,
             session_info(5),
+            None,
         )
     }
 
@@ -2062,9 +2309,9 @@ mod tests {
     }
 
     #[test]
-    fn a_package_keeps_its_service_on_its_suites_and_its_module() {
-        // Two packages of one workspace, each with the service of its package
-        // because the run sets neither DD_SERVICE nor a repository URL.
+    fn suites_and_modules_share_the_session_service() {
+        // Two packages of one workspace must emit the same session service on
+        // every suite, module, and session event so the session fingerprint matches.
         let dir = temp_dir("services");
         let member = |module: &str, service: &str, test: &str| {
             let mut session = session_info(10);
@@ -2086,12 +2333,12 @@ mod tests {
                 source_file: None,
                 codeowners: None,
             };
-            Member::open(&dir, run, None, session)
+            Member::open(&dir, run, None, session, None)
                 .unwrap()
                 .finish(20, vec![suite], true, false)
         };
         let run_dir = {
-            let _first = member("a", "package-a", "one");
+            let _first = member("a", "workspace-service", "one");
             let _second = member("b", "package-b", "two");
             dir.join("0b8a2f6e-4f3e-4f0a-9a1e-9d6c7b3f2a10")
         };
@@ -2099,23 +2346,141 @@ mod tests {
         let context = read_context(&run_dir).unwrap();
         let folded = fold_run(&read_journals(&run_dir));
         let spans = emit("run", &context, &folded);
-        let service_of = |kind: Kind, module: &str| -> String {
-            spans
-                .iter()
-                .find(|span| span.kind == kind && span.meta.get("test.module").map(String::as_str) == Some(module))
-                .unwrap()
-                .service
-                .clone()
-        };
-
-        for (module, package) in [("a", "package-a"), ("b", "package-b")] {
-            assert_eq!(service_of(Kind::Suite, module), package);
-            assert_eq!(service_of(Kind::Module, module), package);
+        for span in &spans {
+            assert_eq!(
+                span.service, "workspace-service",
+                "every container span must match the session service"
+            );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derives_workspace_service_from_workspace_root() {
+        let dir = temp_dir("workspace-svc");
+        let workspace = dir.join("my-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
         assert_eq!(
-            spans.last().unwrap().service,
-            "package-a",
-            "the session keeps the service of the run context"
+            workspace_service_from(workspace.to_str()).as_deref(),
+            Some("my-workspace")
+        );
+        assert_eq!(workspace_service_from(None), None);
+        assert_eq!(workspace_service_from(Some("   ")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_atr_budget_enforces_exact_limit_under_concurrency() {
+        let dir = temp_dir("atr-budget-concurrent");
+        let budget = 7u32;
+        let workers = 32usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
+        let admitted = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let dir = dir.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                let admitted = std::sync::Arc::clone(&admitted);
+                scope.spawn(move || {
+                    barrier.wait();
+                    if admit_atr_budget(&dir, budget) == Some(true) {
+                        admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            admitted.load(std::sync::atomic::Ordering::SeqCst),
+            budget,
+            "exactly `budget` concurrent callers must be admitted"
+        );
+        assert_eq!(admit_atr_budget(&dir, budget), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_atr_budget_handles_zero_and_degrades_on_io_error() {
+        let dir = temp_dir("atr-budget-edge");
+        assert_eq!(admit_atr_budget(&dir, 0), Some(false));
+        // Pointing at a non-existent directory degrades cleanly without panicking.
+        assert_eq!(admit_atr_budget(&dir.join("missing"), 5), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_efd_state_triggers_faulty_session_across_concurrent_processes() {
+        let dir = temp_dir("efd-faulty-concurrent");
+        let workers = 40usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
+        let faulty_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let dir = dir.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                let faulty_seen = std::sync::Arc::clone(&faulty_seen);
+                scope.spawn(move || {
+                    barrier.wait();
+                    if update_efd_state(&dir, 1, 1, 30.0) == Some(true) {
+                        faulty_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        // First 30 new tests are below the >30 guard; the 31st through 40th trigger/observe faulty.
+        assert_eq!(
+            faulty_seen.load(std::sync::atomic::Ordering::SeqCst),
+            workers - EFD_MIN_NEW_TESTS_FOR_FAULTY
+        );
+        // Faulty remains latched even if subsequent tests are known or runner retries (0, 0).
+        assert_eq!(update_efd_state(&dir, 0, 0, 30.0), Some(true));
+        assert_eq!(update_efd_state(&dir, 100, 0, 30.0), Some(true));
+        // Pointing at a non-existent directory degrades cleanly without panicking.
+        assert_eq!(update_efd_state(&dir.join("missing"), 1, 1, 30.0), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalizer_respects_shared_unreachable_marker_in_read_cache() {
+        let dir = temp_dir("finalizer-unreachable");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_CIVISIBILITY_AGENTLESS_URL" => Some(url.clone()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("false".into()),
+            _ => None,
+        });
+        let scope = read_cache::Scope::select(&crate::ci::Tags::new(), Some("run-unreachable"), None).unwrap();
+        let cache = ReadCache::new(dir.join("cache"), &scope, &config, "0.2.0");
+        cache.mark_unreachable(&url);
+
+        let transport = Transport::new(&config, Some(cache.clone())).unwrap();
+        assert!(transport.is_unreachable(crate::transport::Intake::TestCycle));
+
+        // Verify Member preserves the cache into Finalizer.
+        let member = Member::open(
+            &dir.join("nextest"),
+            run_env("0b8a2f6e-4f3e-4f0a-9a1e-9d6c7b3f2a11"),
+            None,
+            session_info(5),
+            Some(cache),
+        )
+        .unwrap();
+        let finalizer = member.finish(10, Vec::new(), true, false);
+        assert!(
+            finalizer.cache.is_some(),
+            "Finalizer must retain the ReadCache from Member"
+        );
+        let transport = Transport::new(&config, finalizer.cache.clone()).unwrap();
+        assert!(
+            transport.is_unreachable(crate::transport::Intake::TestCycle),
+            "Finalizer transport must observe the shared unreachable marker"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "no TCP connection should be attempted while the host is marked unreachable"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
