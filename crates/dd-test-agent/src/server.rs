@@ -37,13 +37,25 @@ pub fn serve(input: impl BufRead, mut output: impl Write) -> i32 {
         reply(&mut output, Message::Error("DD_API_KEY is not set".to_string()));
         return 0;
     }
-    let (mut session, bootstrap) = AgentSession::start(&hello, config);
-    reply(&mut output, Message::Bootstrap(bootstrap));
+    let (mut session, mut bootstrap) = AgentSession::start(&hello, config);
     session.join_run(&hello);
+    bootstrap.shared_session = session.is_shared_run();
+    if let Some(attempt) = bootstrap.runner_attempt.as_mut() {
+        session.resolve_runner_attempt(attempt);
+    }
+    reply(&mut output, Message::Bootstrap(bootstrap));
 
     for line in lines {
         let Ok(line) = line else { break };
         match Message::decode(&line) {
+            Ok(Message::EfdCheck { id, tests, threshold }) => {
+                let faulty = session.efd_check(&tests, threshold);
+                reply(&mut output, Message::EfdChecked { id, faulty });
+            }
+            Ok(Message::AtrAdmit { id, test, budget }) => {
+                let admitted = session.atr_admit(&test, budget);
+                reply(&mut output, Message::AtrAdmitted { id, admitted });
+            }
             Ok(Message::Test(record)) => session.record(record),
             Ok(Message::Finish(finish)) => {
                 session.finish(Some(finish));
