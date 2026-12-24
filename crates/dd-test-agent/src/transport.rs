@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
@@ -71,9 +71,45 @@ impl std::fmt::Display for RequestError {
     }
 }
 
-pub struct Transport {
+/// Shared Tokio runtime and HTTP client connection pool reused across
+/// per-session `Transport` instances in daemon mode while keeping in-memory
+/// unreachable suppression scoped to each session.
+pub struct SharedClient {
     runtime: Runtime,
     client: HttpClient,
+}
+
+impl SharedClient {
+    pub fn new(config: &Config) -> Result<SharedClient, String> {
+        static CRYPTO: Once = Once::new();
+        CRYPTO.call_once(|| {
+            // Keep `ring` as the TLS crypto provider: `libdd-networking/https`
+            // already depends on `ring`, and release binaries cross-compile for
+            // linux-musl using `musl-gcc` without the CMake/bindgen toolchain
+            // that `aws-lc-rs` requires.
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("starting the agent runtime: {e}"))?;
+        let base_url = config
+            .intake_url
+            .clone()
+            .unwrap_or_else(|| format!("https://api.{}", config.site));
+        let client = HttpClient::builder()
+            .base_url(base_url)
+            .timeout(TIMEOUT)
+            .build()
+            .map_err(|e| format!("creating the HTTP client: {e}"))?;
+        Ok(SharedClient { runtime, client })
+    }
+}
+
+pub struct Transport {
+    shared: Arc<SharedClient>,
     api_key: String,
     site: String,
     intake_url: Option<String>,
@@ -203,32 +239,13 @@ fn connects_directly(host: &str) -> bool {
 
 impl Transport {
     pub fn new(config: &Config, cache: Option<ReadCache>) -> Result<Transport, String> {
-        static CRYPTO: Once = Once::new();
-        CRYPTO.call_once(|| {
-            // Keep `ring` as the TLS crypto provider: `libdd-networking/https`
-            // already depends on `ring`, and release binaries cross-compile for
-            // linux-musl using `musl-gcc` without the CMake/bindgen toolchain
-            // that `aws-lc-rs` requires.
-            #[allow(deprecated)]
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|e| format!("starting the agent runtime: {e}"))?;
-        let base_url = config
-            .intake_url
-            .clone()
-            .unwrap_or_else(|| format!("https://api.{}", config.site));
-        let client = HttpClient::builder()
-            .base_url(base_url)
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|e| format!("creating the HTTP client: {e}"))?;
-        Ok(Transport {
-            runtime,
-            client,
+        let shared = Arc::new(SharedClient::new(config)?);
+        Ok(Self::with_client(shared, config, cache))
+    }
+
+    pub fn with_client(shared: Arc<SharedClient>, config: &Config, cache: Option<ReadCache>) -> Transport {
+        Transport {
+            shared,
             api_key: config.api_key.clone(),
             site: config.site.clone(),
             intake_url: config.intake_url.clone(),
@@ -240,7 +257,7 @@ impl Transport {
                 proxied,
                 connects: connects_directly,
             },
-        })
+        }
     }
 
     /// True once a request to the host serving `intake` failed without an
@@ -303,7 +320,7 @@ impl Transport {
                 .with_body(body.clone())
                 .with_timeout(self.timeout);
             let started = Instant::now();
-            let result = self.runtime.block_on(self.client.send(request));
+            let result = self.shared.runtime.block_on(self.shared.client.send(request));
             let elapsed = started.elapsed();
             let retry = match result {
                 Ok(response) => {
@@ -720,5 +737,52 @@ mod tests {
         transport.mark_unreachable(&url, &HttpClientError::TimedOut, "u");
         assert!(post(&transport).unwrap_err().message.contains("skipped"));
         assert_eq!(connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn shared_client_keeps_transient_timeout_scoped_to_one_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        std::thread::spawn(move || {
+            let mut stalled = Vec::new();
+            for mut stream in listener.incoming().flatten() {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Accept TCP but never answer the first session's upload.
+                    stalled.push(stream);
+                } else {
+                    let _ = stream.read(&mut [0; 4096]);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+
+        let dir = cache_dir("shared-client-scope");
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_CIVISIBILITY_AGENTLESS_URL" => Some(url.clone()),
+            _ => None,
+        });
+        let scope = crate::read_cache::Scope::select(&crate::ci::Tags::new(), None, Some(1)).unwrap();
+        let cache = ReadCache::new(dir.clone(), &scope, &config, "0");
+        let shared_client = Arc::new(SharedClient::new(&config).unwrap());
+
+        let mut session1 = Transport::with_client(Arc::clone(&shared_client), &config, Some(cache.clone()));
+        session1.timeout = Duration::from_millis(150);
+        session1.unreachable.proxied = |_| false;
+        session1.unreachable.connects = connects_directly;
+        assert!(post(&session1).is_err());
+        assert!(session1.is_unreachable(Intake::TestCycle));
+
+        let mut session2 = Transport::with_client(shared_client, &config, Some(cache));
+        session2.timeout = Duration::from_secs(2);
+        session2.unreachable.proxied = |_| false;
+        session2.unreachable.connects = connects_directly;
+        assert!(!session2.is_unreachable(Intake::TestCycle));
+        assert!(post(&session2).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

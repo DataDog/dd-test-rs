@@ -2088,9 +2088,9 @@ fn wait_for_suites(run: &Run) {
     });
 }
 
-/// The tags of each telemetry point the intake received for a metric.
-fn metric_tags(recorded: &Recorded, metric: &str) -> Vec<Vec<String>> {
-    let mut tags = Vec::new();
+/// The tags and total count of each telemetry series the intake received for a metric.
+fn metric_series(recorded: &Recorded, metric: &str) -> Vec<(Vec<String>, f64)> {
+    let mut series_out = Vec::new();
     for request in &recorded.telemetry {
         let messages: &[Value] = match request["request_type"].as_str() {
             Some("message-batch") => request["payload"].as_array().map(Vec::as_slice).unwrap_or_default(),
@@ -2107,20 +2107,34 @@ fn metric_tags(recorded: &Recorded, metric: &str) -> Vec<Vec<String>> {
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             for serie in series.iter().filter(|serie| serie["metric"] == metric) {
-                tags.push(
-                    serie["tags"]
-                        .as_array()
-                        .map(Vec::as_slice)
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect(),
-                );
+                let tags = serie["tags"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                let count: f64 = serie["points"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|point| point.as_array()?.get(1)?.as_f64())
+                    .sum();
+                series_out.push((tags, count));
             }
         }
     }
-    tags
+    series_out
+}
+
+/// The tags of each telemetry point the intake received for a metric.
+fn metric_tags(recorded: &Recorded, metric: &str) -> Vec<Vec<String>> {
+    metric_series(recorded, metric)
+        .into_iter()
+        .map(|(tags, _)| tags)
+        .collect()
 }
 
 fn has_tag(tags: &[String], tag: &str) -> bool {
@@ -2139,11 +2153,12 @@ fn points_with_codeowners(points: &[Vec<String>]) -> Vec<&Vec<String>> {
 fn wait_for_telemetry(run: &Run) {
     wait_until(run, "the metrics of every test binary", |recorded| {
         ["event_created", "event_finished"].into_iter().all(|metric| {
-            metric_tags(recorded, metric)
+            metric_series(recorded, metric)
                 .iter()
-                .filter(|tags| has_tag(tags, "event_type:session"))
-                .count()
-                >= 3
+                .filter(|(tags, _)| has_tag(tags, "event_type:session"))
+                .map(|(_, count)| *count)
+                .sum::<f64>()
+                >= 3.0
         })
     });
 }

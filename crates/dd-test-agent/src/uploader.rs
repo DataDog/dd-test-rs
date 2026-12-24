@@ -329,48 +329,51 @@ impl Uploader {
     ) -> Uploader {
         let overhead = encoded_payload_overhead(&metadata);
         let (sender, events) = channel::sync_channel::<Span>(MAX_QUEUED_EVENTS);
+        let warn_sink = dd_test_core::log::current_warn_sink();
         let thread = std::thread::Builder::new()
             .name("dd-test-uploader".into())
             .spawn(move || {
-                let mut batch = Vec::new();
-                let mut event_bytes = 0;
-                let mut deadline: Option<Instant> = None;
-                loop {
-                    let received = match deadline {
-                        Some(deadline) => {
-                            events.recv_timeout(deadline.saturating_duration_since(channel::now(&events)))
-                        }
-                        None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                    };
-                    match received {
-                        Ok(span) => {
-                            let size = encoded_event_size(&span);
-                            if batch_full(overhead, batch.len(), event_bytes, size, max_payload) {
-                                send(std::mem::take(&mut batch));
-                                event_bytes = 0;
-                                deadline = None;
+                dd_test_core::log::with_warn_sink(warn_sink, || {
+                    let mut batch = Vec::new();
+                    let mut event_bytes = 0;
+                    let mut deadline: Option<Instant> = None;
+                    loop {
+                        let received = match deadline {
+                            Some(deadline) => {
+                                events.recv_timeout(deadline.saturating_duration_since(channel::now(&events)))
                             }
-                            deadline.get_or_insert_with(|| channel::now(&events) + flush_interval);
-                            batch.push(span);
-                            event_bytes = event_bytes.saturating_add(size);
-                            if batch.len() < FLUSH_EVENTS
-                                && batch_payload_size(overhead, batch.len(), event_bytes) < max_payload
-                            {
-                                continue;
+                            None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                        };
+                        match received {
+                            Ok(span) => {
+                                let size = encoded_event_size(&span);
+                                if batch_full(overhead, batch.len(), event_bytes, size, max_payload) {
+                                    send(std::mem::take(&mut batch));
+                                    event_bytes = 0;
+                                    deadline = None;
+                                }
+                                deadline.get_or_insert_with(|| channel::now(&events) + flush_interval);
+                                batch.push(span);
+                                event_bytes = event_bytes.saturating_add(size);
+                                if batch.len() < FLUSH_EVENTS
+                                    && batch_payload_size(overhead, batch.len(), event_bytes) < max_payload
+                                {
+                                    continue;
+                                }
+                            }
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => {
+                                if !batch.is_empty() {
+                                    send(batch);
+                                }
+                                return;
                             }
                         }
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => {
-                            if !batch.is_empty() {
-                                send(batch);
-                            }
-                            return;
-                        }
+                        deadline = None;
+                        event_bytes = 0;
+                        send(std::mem::take(&mut batch));
                     }
-                    deadline = None;
-                    event_bytes = 0;
-                    send(std::mem::take(&mut batch));
-                }
+                });
             });
         let thread = match thread {
             Ok(thread) => Some(thread),
