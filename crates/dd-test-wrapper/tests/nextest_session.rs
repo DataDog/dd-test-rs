@@ -540,6 +540,98 @@ fn nextest_attempt_to_fix_prior_failure_tracks_scheduled_test_across_attempts() 
 }
 
 #[test]
+fn nextest_attempt_to_fix_preserves_pass_when_test_management_recovers() {
+    let dir = TempDir::new("nextest-atf-tm-recover");
+    let run_id = format!("0123456789abcdef-{:08x}", new_id() as u32);
+    let recorded = Arc::new(Mutex::new(Recorded {
+        fail_test_management: true,
+        ..Recorded::default()
+    }));
+    let url = serve(&recorded);
+
+    let mut parent = spawn_nextest_parent(dir.path());
+    let parent_pid = parent.id();
+
+    let run_attempt = |test_name: &str, attempt: u32, total: u32, records: Vec<TestRecord>| {
+        let mut child = agent_command(dir.path(), dir.path(), &url, &run_id, "pkg", test_name, true)
+            .env("DD_TEST_MANAGEMENT_ENABLED", "true")
+            .env("NEXTEST_ATTEMPT", attempt.to_string())
+            .env("NEXTEST_TOTAL_ATTEMPTS", total.to_string())
+            .spawn()
+            .expect("agent starts");
+        let mut stdin = child.stdin.take().unwrap();
+        let replies = read_replies(child.stdout.take().unwrap());
+
+        send(&mut stdin, Message::Hello(hello(dir.path(), "pkg", parent_pid)));
+        let bootstrap = match reply(&replies) {
+            Message::Bootstrap(b) => b,
+            other => panic!("expected bootstrap, got {other:?}"),
+        };
+        for rec in records {
+            send(&mut stdin, Message::Test(rec));
+        }
+        send(&mut stdin, Message::Finish(Finish::default()));
+        drop(stdin);
+        assert!(matches!(reply(&replies), Message::Finished));
+        (bootstrap, Process::new(child))
+    };
+
+    // Attempt 1: Test Management is unavailable, so the scheduled test runs in
+    // normal mode (no Attempt to Fix tag) and passes while an extra test fails
+    // and triggers a nextest retry.
+    let mut normal_pass = test_record("atf_tm_recovered");
+    normal_pass.suite = "pkg".into();
+    let mut extra_fail = test_record("extra_test");
+    extra_fail.suite = "pkg".into();
+    extra_fail.tags.insert("test.status".into(), "fail".into());
+    extra_fail.outcome = Some(Status::Fail);
+    let (b1, p1) = run_attempt("atf_tm_recovered", 1, 2, vec![normal_pass, extra_fail]);
+    assert!(
+        b1.test_management.is_none(),
+        "Test Management must be unavailable on attempt 1"
+    );
+    assert!(!b1.runner_attempt.as_ref().unwrap().prior_failure);
+
+    // Also verify a scheduled test that fails while Test Management is
+    // unavailable still reports prior_failure == true once Test Management
+    // recovers.
+    let mut normal_fail = test_record("atf_tm_recovered_failed");
+    normal_fail.suite = "pkg".into();
+    normal_fail.tags.insert("test.status".into(), "fail".into());
+    normal_fail.outcome = Some(Status::Fail);
+    let (b2, p2) = run_attempt("atf_tm_recovered_failed", 1, 2, vec![normal_fail]);
+    assert!(b2.test_management.is_none());
+
+    // Attempt 2: Test Management recovers and marks both tests as Attempt to Fix.
+    recorded.lock().unwrap().fail_test_management = false;
+
+    let (b3, p3) = run_attempt("atf_tm_recovered", 2, 2, Vec::new());
+    assert!(
+        b3.test_management
+            .as_ref()
+            .and_then(|tm| tm.tests.get(&("pkg".into(), "atf_tm_recovered".into())))
+            .is_some_and(|props| props.attempt_to_fix),
+        "Test Management must recover with Attempt to Fix on attempt 2"
+    );
+    assert!(
+        !b3.runner_attempt.as_ref().unwrap().prior_failure,
+        "scheduled test that passed while Test Management was unavailable must not have prior_failure set"
+    );
+
+    let (b4, p4) = run_attempt("atf_tm_recovered_failed", 2, 2, Vec::new());
+    assert!(
+        b4.runner_attempt.as_ref().unwrap().prior_failure,
+        "scheduled test that failed while Test Management was unavailable must have prior_failure set"
+    );
+
+    parent.stop();
+    for mut p in [p1, p2, p3, p4] {
+        let status = wait_for_exit(p.child(), EXIT_TIMEOUT);
+        assert!(status.success(), "agent exited with {status}");
+    }
+}
+
+#[test]
 fn nextest_workspace_without_root_git_preserves_package_git_for_test_management() {
     let dir = TempDir::new("nextest-nested-git-tm");
     let workspace = dir.path().join("workspace-no-git");
@@ -825,6 +917,7 @@ impl Drop for TempDir {
 struct Recorded {
     events: Vec<Value>,
     tm_repo_urls: Vec<String>,
+    fail_test_management: bool,
 }
 
 fn serve(recorded: &Arc<Mutex<Recorded>>) -> String {
@@ -864,12 +957,19 @@ fn handle(mut stream: TcpStream, recorded: &Arc<Mutex<Recorded>>) {
             r#"{"data":{"attributes":{"tests":{"pkg":{"integration":["known"]}}}}}"#.to_string()
         }
         "/api/v2/test/libraries/test-management/tests" => {
+            if recorded.lock().unwrap().fail_test_management {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                return;
+            }
             if let Ok(req) = serde_json::from_slice::<Value>(&body) {
                 if let Some(repo_url) = req["data"]["attributes"]["repository_url"].as_str() {
                     recorded.lock().unwrap().tm_repo_urls.push(repo_url.to_string());
                 }
             }
-            r#"{"data":{"attributes":{"modules":{"pkg":{"suites":{"pkg":{"tests":{"atf_passed":{"properties":{"attempt_to_fix":true}},"atf_failed":{"properties":{"attempt_to_fix":true}},"atf_killed":{"properties":{"attempt_to_fix":true}},"atf_passed_then_aborted":{"properties":{"attempt_to_fix":true}}}}}},"pkg-nested-git":{"suites":{"integration":{"tests":{"nested_test":{"properties":{"quarantined":true}}}}}}}}}}"#
+            r#"{"data":{"attributes":{"modules":{"pkg":{"suites":{"pkg":{"tests":{"atf_passed":{"properties":{"attempt_to_fix":true}},"atf_failed":{"properties":{"attempt_to_fix":true}},"atf_killed":{"properties":{"attempt_to_fix":true}},"atf_passed_then_aborted":{"properties":{"attempt_to_fix":true}},"atf_tm_recovered":{"properties":{"attempt_to_fix":true}},"atf_tm_recovered_failed":{"properties":{"attempt_to_fix":true}}}}}},"pkg-nested-git":{"suites":{"integration":{"tests":{"nested_test":{"properties":{"quarantined":true}}}}}}}}}}"#
                 .to_string()
         }
         "/api/v2/citestcycle" => {

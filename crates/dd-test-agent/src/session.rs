@@ -267,8 +267,16 @@ pub struct AgentSession {
     test_management: bool,
     suites: BTreeMap<String, SuiteState>,
     counts: Counts,
-    scheduled_attempt_to_fix: Option<TestId>,
-    scheduled_atf_passed: bool,
+    /// The test scheduled by `cargo nextest` when runner retries are enabled
+    /// and another attempt can still run (`attempt.number < attempt.total`).
+    /// Its outcome is persisted independently of whether Attempt to Fix was
+    /// active on this attempt so a passing attempt 1 is preserved if Test
+    /// Management was temporarily unavailable and recovers on attempt 2.
+    scheduled_retryable_test: Option<TestId>,
+    scheduled_test_passed: bool,
+    /// Whether the scheduled test is running under Attempt to Fix on this
+    /// attempt, scoping prior-attempt lookups on retries to ATF tests.
+    scheduled_attempt_to_fix: bool,
     run: Option<nextest::Member>,
     finalizer: Cell<Option<nextest::Finalizer>>,
 }
@@ -438,15 +446,26 @@ impl AgentSession {
                 upload(transport.as_deref(), telemetry.as_deref(), &metadata, &spans);
             }
         });
-        let scheduled_attempt_to_fix = bootstrap
+        let scheduled_attempt_to_fix = bootstrap.runner_attempt.as_ref().is_some_and(|attempt| {
+            bootstrap
+                .test_management
+                .as_ref()
+                .and_then(|tm| tm.tests.get(&attempt.test))
+                .is_some_and(|props| props.attempt_to_fix)
+        });
+        // Persist scheduled test outcomes only when another nextest attempt can
+        // still run and either Attempt to Fix is active for this test or Test
+        // Management is enabled in config but failed to load on this attempt
+        // (so a passing attempt 1 is preserved if Test Management recovers on a
+        // retry). Normal non-ATF tests when Test Management loaded incur zero
+        // extra disk I/O.
+        let scheduled_retryable_test = bootstrap
             .runner_attempt
             .as_ref()
             .filter(|attempt| {
-                bootstrap
-                    .test_management
-                    .as_ref()
-                    .and_then(|tm| tm.tests.get(&attempt.test))
-                    .is_some_and(|props| props.attempt_to_fix)
+                attempt.number < attempt.total
+                    && (scheduled_attempt_to_fix
+                        || (config.test_management_enabled && bootstrap.test_management.is_none()))
             })
             .map(|attempt| attempt.test.clone());
         let session = AgentSession {
@@ -474,8 +493,9 @@ impl AgentSession {
             test_management: bootstrap.test_management.is_some(),
             suites: BTreeMap::new(),
             counts: Counts::default(),
+            scheduled_retryable_test,
+            scheduled_test_passed: false,
             scheduled_attempt_to_fix,
-            scheduled_atf_passed: false,
             run: None,
             finalizer: Cell::new(None),
         };
@@ -523,7 +543,7 @@ impl AgentSession {
     }
 
     pub fn resolve_runner_attempt(&self, attempt: &mut RunnerAttempt) {
-        if attempt.number <= 1 || self.scheduled_attempt_to_fix.is_none() {
+        if attempt.number <= 1 || !self.scheduled_attempt_to_fix {
             attempt.prior_failure = false;
             return;
         }
@@ -579,22 +599,18 @@ impl AgentSession {
             let tags = event_finished_tags(&record.tags);
             t.count("event_finished", &tags.iter().map(String::as_str).collect::<Vec<_>>());
         }
-        let is_atf = record
-            .tags
-            .get("test.test_management.is_attempt_to_fix")
-            .is_some_and(|v| v == "true");
         let exec_failed = record.tags.get("test.status").is_some_and(|v| v == "fail");
-        let is_scheduled_atf = self
-            .scheduled_attempt_to_fix
+        let is_scheduled_retryable = self
+            .scheduled_retryable_test
             .as_ref()
             .is_some_and(|(s, n)| s == &record.suite && n == &record.name);
-        if is_atf && is_scheduled_atf {
+        if is_scheduled_retryable {
             if exec_failed || record.outcome == Some(Status::Fail) {
                 if let Some(run) = &self.run {
                     run.record_atf_failure(&record.suite, &record.name);
                 }
             } else if record.outcome == Some(Status::Pass) {
-                self.scheduled_atf_passed = true;
+                self.scheduled_test_passed = true;
                 if let Some(run) = &self.run {
                     run.record_atf_pass(&record.suite, &record.name);
                 }
@@ -645,8 +661,8 @@ impl AgentSession {
         let end = now_nanos();
         let has_codeowner = self.codeowners.is_some();
         if let Some(run) = self.run.take() {
-            if finish.is_none() && !self.scheduled_atf_passed {
-                if let Some((suite, name)) = &self.scheduled_attempt_to_fix {
+            if finish.is_none() && !self.scheduled_test_passed {
+                if let Some((suite, name)) = &self.scheduled_retryable_test {
                     run.record_atf_failure(suite, name);
                 }
             }

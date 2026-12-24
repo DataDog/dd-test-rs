@@ -1263,6 +1263,12 @@ struct AtfKeyEntry {
     failed_attempts: BTreeSet<u32>,
 }
 
+/// Evaluates the EFD faulty-session threshold against the tests registered so
+/// far. Under `cargo nextest`, each test runs in its own child process without
+/// receiving the full selected test set or total selected count ahead of time,
+/// so incremental shared-session tracking plus finalization recalculation in
+/// `read_efd_faulty` is the best achievable approximation within nextest's
+/// process-per-test protocol.
 fn is_efd_faulty(total: usize, new_count: usize, threshold: f64) -> bool {
     new_count > EFD_MIN_NEW_TESTS_FOR_FAULTY && (new_count as f64 * 100.0 / total.max(1) as f64) > threshold
 }
@@ -1538,10 +1544,11 @@ fn admit_atr_budget_with_timeout(
     Some(true)
 }
 
-/// Records the outcome of a scheduled Attempt to Fix test for `attempt` in a
-/// per-test bucket file so subsequent nextest runner retries can determine
-/// whether any earlier attempt failed or aborted before passing without
-/// scanning the run's journals.
+/// Records the outcome of a scheduled retryable test for `attempt` in a
+/// per-test bucket file (independently of whether Attempt to Fix was active on
+/// that attempt) so subsequent nextest runner retries can determine whether any
+/// earlier attempt failed or aborted before passing without scanning the run's
+/// journals.
 #[allow(clippy::too_many_arguments)]
 fn record_atf_outcome(
     dir: &Path,
