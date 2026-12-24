@@ -632,6 +632,166 @@ fn nextest_attempt_to_fix_preserves_pass_when_test_management_recovers() {
 }
 
 #[test]
+fn nextest_atr_recovered_pass_preserved_when_test_management_recovers() {
+    let dir = TempDir::new("nextest-atr-tm-recover");
+    let run_id = format!("1122334455667788-{:08x}", new_id() as u32);
+    let recorded = Arc::new(Mutex::new(Recorded {
+        fail_test_management: true,
+        ..Recorded::default()
+    }));
+    let url = serve(&recorded);
+
+    let mut parent = spawn_nextest_parent(dir.path());
+    let parent_pid = parent.id();
+
+    let run_attempt = |test_name: &str, attempt: u32, total: u32, records: Vec<TestRecord>| {
+        let mut child = agent_command(dir.path(), dir.path(), &url, &run_id, "pkg", test_name, true)
+            .env("DD_TEST_MANAGEMENT_ENABLED", "true")
+            .env("NEXTEST_ATTEMPT", attempt.to_string())
+            .env("NEXTEST_TOTAL_ATTEMPTS", total.to_string())
+            .spawn()
+            .expect("agent starts");
+        let mut stdin = child.stdin.take().unwrap();
+        let replies = read_replies(child.stdout.take().unwrap());
+
+        send(&mut stdin, Message::Hello(hello(dir.path(), "pkg", parent_pid)));
+        let bootstrap = match reply(&replies) {
+            Message::Bootstrap(b) => b,
+            other => panic!("expected bootstrap, got {other:?}"),
+        };
+        for rec in records {
+            send(&mut stdin, Message::Test(rec));
+        }
+        send(&mut stdin, Message::Finish(Finish::default()));
+        drop(stdin);
+        assert!(matches!(reply(&replies), Message::Finished));
+        (bootstrap, Process::new(child))
+    };
+
+    // Attempt 1: Test Management is unavailable. The scheduled test fails its
+    // first execution (intermediate ATR record with outcome == None), then
+    // recovers on its ATR retry (outcome == Some(Status::Pass)). An extra test
+    // fails and causes nextest to schedule attempt 2.
+    let mut atr_initial_fail = test_record("atf_tm_recovered");
+    atr_initial_fail.suite = "pkg".into();
+    atr_initial_fail.tags.insert("test.status".into(), "fail".into());
+    atr_initial_fail
+        .tags
+        .insert("test.failure_suppression_reason".into(), "auto_test_retry".into());
+    atr_initial_fail.outcome = None;
+
+    let mut atr_retry_pass = test_record("atf_tm_recovered");
+    atr_retry_pass.suite = "pkg".into();
+    atr_retry_pass.tags.insert("test.status".into(), "pass".into());
+    atr_retry_pass.tags.insert("test.is_retry".into(), "true".into());
+    atr_retry_pass
+        .tags
+        .insert("test.retry_reason".into(), "auto_test_retry".into());
+    atr_retry_pass.outcome = Some(Status::Pass);
+
+    let mut extra_fail = test_record("extra_test");
+    extra_fail.suite = "pkg".into();
+    extra_fail.tags.insert("test.status".into(), "fail".into());
+    extra_fail.outcome = Some(Status::Fail);
+
+    let (b1, p1) = run_attempt(
+        "atf_tm_recovered",
+        1,
+        2,
+        vec![atr_initial_fail, atr_retry_pass, extra_fail],
+    );
+    assert!(
+        b1.test_management.is_none(),
+        "Test Management must be unavailable on attempt 1"
+    );
+
+    // Attempt 2: Test Management recovers and marks the test as Attempt to Fix.
+    recorded.lock().unwrap().fail_test_management = false;
+
+    let (b2, p2) = run_attempt("atf_tm_recovered", 2, 2, Vec::new());
+    assert!(
+        b2.test_management
+            .as_ref()
+            .and_then(|tm| tm.tests.get(&("pkg".into(), "atf_tm_recovered".into())))
+            .is_some_and(|props| props.attempt_to_fix),
+        "Test Management must recover with Attempt to Fix on attempt 2"
+    );
+    assert!(
+        !b2.runner_attempt.as_ref().unwrap().prior_failure,
+        "scheduled test recovered by Auto Test Retries while Test Management was unavailable must not have prior_failure set"
+    );
+
+    parent.stop();
+    for mut p in [p1, p2] {
+        let status = wait_for_exit(p.child(), EXIT_TIMEOUT);
+        assert!(status.success(), "agent exited with {status}");
+    }
+}
+
+#[test]
+fn nextest_skips_atf_outcome_writes_when_test_management_ineligible() {
+    let dir = TempDir::new("nextest-tm-ineligible");
+    let workspace = dir.path().join("workspace-no-git");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let run_id = format!("1122334455667788-{:08x}", new_id() as u32);
+    let recorded = Arc::new(Mutex::new(Recorded::default()));
+    let url = serve(&recorded);
+
+    let mut parent = spawn_nextest_parent(dir.path());
+    let parent_pid = parent.id();
+
+    let mut child = agent_command(dir.path(), &workspace, &url, &run_id, "pkg", "plain_pass", false)
+        .env("DD_TEST_MANAGEMENT_ENABLED", "true")
+        .env("NEXTEST_ATTEMPT", "1")
+        .env("NEXTEST_TOTAL_ATTEMPTS", "2")
+        .spawn()
+        .expect("agent starts");
+    let mut stdin = child.stdin.take().unwrap();
+    let replies = read_replies(child.stdout.take().unwrap());
+
+    send(&mut stdin, Message::Hello(hello(&workspace, "pkg", parent_pid)));
+    let bootstrap = match reply(&replies) {
+        Message::Bootstrap(b) => b,
+        other => panic!("expected bootstrap, got {other:?}"),
+    };
+    assert!(bootstrap.shared_session, "agent must join the shared nextest run");
+    assert!(
+        bootstrap.test_management.is_none(),
+        "Test Management must be ineligible without a repository URL"
+    );
+
+    let mut pass = test_record("plain_pass");
+    pass.suite = "pkg".into();
+    send(&mut stdin, Message::Test(pass));
+    send(&mut stdin, Message::Finish(Finish::default()));
+    drop(stdin);
+    assert!(matches!(reply(&replies), Message::Finished));
+
+    // While the parent is still alive, the shared run directory exists; verify
+    // no ATF lock or outcome directory was created for an ineligible workspace.
+    let nextest_root = dir.path().join("nextest");
+    let run_dirs: Vec<PathBuf> = std::fs::read_dir(&nextest_root)
+        .expect("nextest run root exists")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(run_dirs.len(), 1, "expected one shared nextest run directory");
+    assert!(
+        !run_dirs[0].join("atf").exists(),
+        "atf/ outcome directory must not be created when Test Management is ineligible"
+    );
+    assert!(
+        !run_dirs[0].join("atf.lock").exists(),
+        "atf.lock must not be acquired when Test Management is ineligible"
+    );
+
+    parent.stop();
+    let mut p = Process::new(child);
+    let status = wait_for_exit(p.child(), EXIT_TIMEOUT);
+    assert!(status.success(), "agent exited with {status}");
+}
+
+#[test]
 fn nextest_workspace_without_root_git_preserves_package_git_for_test_management() {
     let dir = TempDir::new("nextest-nested-git-tm");
     let workspace = dir.path().join("workspace-no-git");
