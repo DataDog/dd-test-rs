@@ -25,7 +25,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable ${{ matrix.toolchain }} --profile minimal --no-self-update
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-nextest@0.9.143
       # The wrapper and agent build on stable (MSRV 1.91.1). The end-to-end test
@@ -83,7 +83,7 @@ jobs:
           fi
       - run: cargo install dd-rust-license-tool --version 1.0.6 --locked
       - run: dd-rust-license-tool check
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-deny@0.20.2
       - run: cargo deny --locked check
