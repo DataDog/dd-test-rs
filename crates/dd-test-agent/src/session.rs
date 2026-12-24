@@ -213,6 +213,37 @@ fn find_git_root(working_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Resolves the shared run `service` for a `cargo nextest run` from the
+/// workspace root separately from the package's own Git metadata. That keeps
+/// every package in the workspace on one `service` (even across submodules or
+/// workspaces without a root Git remote) while preserving a nested package's
+/// `git.repository_url` for Test Management and other feature requests.
+fn resolve_nextest_service(
+    hello: &Hello,
+    config: &Config,
+    working_dir: &Path,
+    package_tags: &Tags,
+    workspace_repo_service: impl FnOnce(&Path) -> Option<String>,
+) -> Option<String> {
+    if config.service.is_some() {
+        return None;
+    }
+    let ws_root = nextest::workspace_root(hello)?;
+    let same_repo = ws_root == working_dir
+        || (!ci::Env::is_set(&ProcessEnv, "GIT_CEILING_DIRECTORIES")
+            && !ci::Env::is_set(&ProcessEnv, "GIT_DIR")
+            && !ci::Env::is_set(&ProcessEnv, "GIT_WORK_TREE")
+            && find_git_root(working_dir) == find_git_root(&ws_root));
+    let git_service = if same_repo {
+        package_tags
+            .get("git.repository_url")
+            .and_then(|url| repository_name(url))
+    } else {
+        workspace_repo_service(&ws_root)
+    };
+    git_service.or_else(|| nextest::workspace_service(hello))
+}
+
 /// One test session: one test binary, or the run of a `cargo nextest run`.
 pub struct AgentSession {
     cache: Option<ReadCache>,
@@ -245,13 +276,17 @@ pub struct AgentSession {
 impl AgentSession {
     pub fn start(hello: &Hello, config: Config) -> (AgentSession, Bootstrap) {
         let working_dir = canonical(Path::new(&hello.working_dir));
-        let git_dir = nextest::workspace_root(hello).unwrap_or_else(|| working_dir.clone());
         let provider_tags = ci::provider_tags(&ProcessEnv);
         let nextest_run_id = std::env::var("NEXTEST_RUN_ID").ok();
         let cache = Scope::select(&provider_tags, nextest_run_id.as_deref(), hello.parent_pid)
             .map(|scope| ReadCache::new(read_cache::default_dir(), &scope, &config, &hello.library_version));
-        let tags = ci::collect(&ProcessEnv, provider_tags, &git_dir, cache.as_ref());
-        let repo_root = repo_root(tags.get("ci.workspace_path").map(String::as_str), &git_dir);
+        let tags = ci::collect(&ProcessEnv, provider_tags.clone(), &working_dir, cache.as_ref());
+        let workspace_service = resolve_nextest_service(hello, &config, &working_dir, &tags, |ws_root| {
+            ci::collect(&ProcessEnv, provider_tags.clone(), ws_root, cache.as_ref())
+                .get("git.repository_url")
+                .and_then(|url| repository_name(url))
+        });
+        let repo_root = repo_root(tags.get("ci.workspace_path").map(String::as_str), &working_dir);
         let codeowners = Codeowners::discover(&repo_root).map(Arc::new);
         let transport = match Transport::new(&config, cache.clone()) {
             Ok(transport) => Some(Arc::new(transport)),
@@ -266,6 +301,7 @@ impl AgentSession {
             &working_dir,
             cache.as_ref(),
             &tags,
+            workspace_service,
             repo_root,
             codeowners,
             transport,
@@ -282,6 +318,13 @@ impl AgentSession {
         let working_dir = canonical(Path::new(&hello.working_dir));
         let cache = shared.cache(&hello.library_version);
         let repo = shared.repo_for(&working_dir, cache.as_ref());
+        let workspace_service = resolve_nextest_service(hello, &shared.config, &working_dir, &repo.tags, |ws_root| {
+            shared
+                .repo_for(ws_root, cache.as_ref())
+                .tags
+                .get("git.repository_url")
+                .and_then(|url| repository_name(url))
+        });
         let transport = shared.transport(&hello.library_version);
         Self::build(
             hello,
@@ -289,6 +332,7 @@ impl AgentSession {
             &working_dir,
             cache.as_ref(),
             &repo.tags,
+            workspace_service,
             repo.repo_root.clone(),
             repo.codeowners.clone(),
             transport,
@@ -304,6 +348,7 @@ impl AgentSession {
         working_dir: &Path,
         cache: Option<&ReadCache>,
         tags: &Tags,
+        workspace_service: Option<String>,
         repo_root: PathBuf,
         codeowners: Option<Arc<Codeowners>>,
         transport: Option<Arc<Transport>>,
@@ -313,8 +358,8 @@ impl AgentSession {
         let user_service = config.service.clone();
         let service = user_service
             .clone()
+            .or(workspace_service)
             .or_else(|| tags.get("git.repository_url").and_then(|url| repository_name(url)))
-            .or_else(|| nextest::workspace_service(hello))
             .unwrap_or_else(|| hello.module.clone());
         let env = config.env.clone().unwrap_or_else(|| "none".to_string());
 

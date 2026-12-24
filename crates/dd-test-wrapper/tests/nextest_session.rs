@@ -119,11 +119,7 @@ fn nextest_shares_atr_budget_and_efd_faulty_across_processes() {
     let recorded = Arc::new(Mutex::new(Recorded::default()));
     let url = serve(&recorded);
 
-    let mut parent = Process::new(
-        nextest_parent_command(dir.path())
-            .spawn()
-            .expect("the fake nextest starts"),
-    );
+    let mut parent = spawn_nextest_parent(dir.path());
     let parent_pid = parent.id();
 
     let total_processes = 35usize;
@@ -265,11 +261,7 @@ fn nextest_workspace_packages_share_session_service_without_git_or_dd_service() 
     let recorded = Arc::new(Mutex::new(Recorded::default()));
     let url = serve(&recorded);
 
-    let mut parent = Process::new(
-        nextest_parent_command(dir.path())
-            .spawn()
-            .expect("the fake nextest starts"),
-    );
+    let mut parent = spawn_nextest_parent(dir.path());
     let parent_pid = parent.id();
 
     let mut agents = Vec::new();
@@ -348,11 +340,7 @@ fn nextest_workspace_with_submodule_shares_single_service_for_tests_and_containe
     let recorded = Arc::new(Mutex::new(Recorded::default()));
     let url = serve(&recorded);
 
-    let mut parent = Process::new(
-        nextest_parent_command(dir.path())
-            .spawn()
-            .expect("the fake nextest starts"),
-    );
+    let mut parent = spawn_nextest_parent(dir.path());
     let parent_pid = parent.id();
 
     let mut agents = Vec::new();
@@ -410,11 +398,7 @@ fn nextest_attempt_to_fix_prior_failure_tracks_scheduled_test_across_attempts() 
     let recorded = Arc::new(Mutex::new(Recorded::default()));
     let url = serve(&recorded);
 
-    let mut parent = Process::new(
-        nextest_parent_command(dir.path())
-            .spawn()
-            .expect("the fake nextest starts"),
-    );
+    let mut parent = spawn_nextest_parent(dir.path());
     let parent_pid = parent.id();
 
     let run_attempt = |test_name: &str, attempt: u32, total: u32, record: Option<TestRecord>| {
@@ -472,10 +456,131 @@ fn nextest_attempt_to_fix_prior_failure_tracks_scheduled_test_across_attempts() 
         "scheduled ATF test that failed on attempt 1 must have prior_failure set"
     );
 
+    // Case 3: scheduled ATF test times out and nextest kills its agent before
+    // recording a failure in atf.json (leaving an unfinished Running journal).
+    // Attempt 2 must still observe prior_failure == true.
+    let mut killed_child = agent_command(dir.path(), dir.path(), &url, &run_id, "pkg", "atf_killed", true)
+        .env("NEXTEST_ATTEMPT", "1")
+        .env("NEXTEST_TOTAL_ATTEMPTS", "2")
+        .spawn()
+        .expect("agent starts");
+    let mut killed_stdin = killed_child.stdin.take().unwrap();
+    let killed_replies = read_replies(killed_child.stdout.take().unwrap());
+    send(&mut killed_stdin, Message::Hello(hello(dir.path(), "pkg", parent_pid)));
+    let b_killed = match reply(&killed_replies) {
+        Message::Bootstrap(b) => b,
+        other => panic!("expected bootstrap, got {other:?}"),
+    };
+    assert!(!b_killed.runner_attempt.as_ref().unwrap().prior_failure);
+    let _ = killed_child.kill();
+    let _ = killed_child.wait();
+    drop(killed_stdin);
+
+    let (b5, p5) = run_attempt("atf_killed", 2, 2, None);
+    assert!(
+        b5.runner_attempt.as_ref().unwrap().prior_failure,
+        "scheduled ATF test whose attempt 1 agent was killed must have prior_failure set"
+    );
+
     parent.stop();
-    for mut p in [p1, p2, p3, p4] {
+    for mut p in [p1, p2, p3, p4, p5] {
         let status = wait_for_exit(p.child(), EXIT_TIMEOUT);
         assert!(status.success(), "agent exited with {status}");
+    }
+}
+
+#[test]
+fn nextest_workspace_without_root_git_preserves_package_git_for_test_management() {
+    let dir = TempDir::new("nextest-nested-git-tm");
+    let workspace = dir.path().join("workspace-no-git");
+    let plain_pkg = workspace.join("pkg-plain");
+    let nested_pkg = workspace.join("pkg-nested-git");
+    std::fs::create_dir_all(&plain_pkg).unwrap();
+    std::fs::create_dir_all(&nested_pkg).unwrap();
+
+    // Only the nested package has a Git repo and remote; the workspace root does not.
+    let run_git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&nested_pkg)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["remote", "add", "origin", "https://github.com/example/nested-pkg.git"]);
+    std::fs::write(nested_pkg.join("README.md"), "nested").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-q", "--no-gpg-sign", "-m", "init"]);
+
+    let run_id = format!("1122334455667788-{:08x}", new_id() as u32);
+    let recorded = Arc::new(Mutex::new(Recorded::default()));
+    let url = serve(&recorded);
+
+    let mut parent = spawn_nextest_parent(dir.path());
+    let parent_pid = parent.id();
+
+    let mut agents = Vec::new();
+    let mut nested_bootstrap = None;
+    for (module, pkg_dir, test_name) in [
+        ("pkg-nested-git", &nested_pkg, "nested_test"),
+        ("pkg-plain", &plain_pkg, "plain_test"),
+    ] {
+        let mut child = agent_command(dir.path(), &workspace, &url, &run_id, module, test_name, false)
+            .current_dir(pkg_dir)
+            .env("DD_TEST_MANAGEMENT_ENABLED", "true")
+            .spawn()
+            .expect("agent starts");
+        let mut stdin = child.stdin.take().unwrap();
+        let replies = read_replies(child.stdout.take().unwrap());
+
+        send(&mut stdin, Message::Hello(hello(pkg_dir, module, parent_pid)));
+        let bootstrap = match reply(&replies) {
+            Message::Bootstrap(b) => b,
+            other => panic!("expected bootstrap, got {other:?}"),
+        };
+        if module == "pkg-nested-git" {
+            nested_bootstrap = Some(bootstrap);
+        }
+        send(&mut stdin, Message::Test(test_record(test_name)));
+        send(&mut stdin, Message::Finish(Finish::default()));
+        drop(stdin);
+        assert!(matches!(reply(&replies), Message::Finished));
+        agents.push(Process::new(child));
+    }
+
+    parent.stop();
+    for agent in &mut agents {
+        let status = wait_for_exit(agent.child(), EXIT_TIMEOUT);
+        assert!(status.success(), "agent exited with {status}");
+    }
+
+    let bootstrap = nested_bootstrap.expect("nested package bootstrap");
+    assert!(
+        bootstrap.test_management.is_some(),
+        "nested package with a Git remote must still fetch Test Management properties"
+    );
+
+    let recorded = recorded.lock().unwrap();
+    assert!(
+        recorded
+            .tm_repo_urls
+            .iter()
+            .any(|u| u == "https://github.com/example/nested-pkg.git"),
+        "Test Management request must carry the nested package's repository_url: {:?}",
+        recorded.tm_repo_urls
+    );
+    assert!(!recorded.events.is_empty());
+    for event in &recorded.events {
+        assert_eq!(
+            event["content"]["service"].as_str(),
+            Some("workspace-no-git"),
+            "every event must still share the single workspace service: {event}"
+        );
     }
 }
 
@@ -537,17 +642,32 @@ fn reply(replies: &Receiver<Message>) -> Message {
     }
 }
 
-fn nextest_parent_command(dir: &Path) -> Command {
+fn spawn_nextest_parent(dir: &Path) -> Process {
+    let exe = std::env::current_exe().unwrap();
     let program = dir.join("cargo-nextest");
-    std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
-    let mut command = Command::new(program);
-    command
-        .args(["--exact", "nextest_parent_child", "--ignored", "--test-threads=1"])
-        .env(FAKE_NEXTEST_ENV, "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
+    // Hard-link avoids opening an O_WRONLY fd on the target binary, which
+    // otherwise races with concurrent `fork()` calls in parallel tests on Linux
+    // and fails `execve` with ETXTBSY (`ExecutableFileBusy`).
+    if std::fs::hard_link(&exe, &program).is_err() {
+        std::fs::copy(&exe, &program).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut command = Command::new(&program);
+        command
+            .args(["--exact", "nextest_parent_child", "--ignored", "--test-threads=1"])
+            .env(FAKE_NEXTEST_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match command.spawn() {
+            Ok(child) => return Process::new(child),
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("the fake nextest starts: {error:?}"),
+        }
+    }
 }
 
 fn agent_command(
@@ -654,6 +774,7 @@ impl Drop for TempDir {
 #[derive(Default)]
 struct Recorded {
     events: Vec<Value>,
+    tm_repo_urls: Vec<String>,
 }
 
 fn serve(recorded: &Arc<Mutex<Recorded>>) -> String {
@@ -686,11 +807,20 @@ fn handle(mut stream: TcpStream, recorded: &Arc<Mutex<Recorded>>) {
     };
     let response = match path.as_str() {
         "/api/v2/libraries/tests/services/setting" => {
-            r#"{"data":{"attributes":{"flaky_test_retries_enabled":true,"known_tests_enabled":true,"early_flake_detection":{"enabled":true,"faulty_session_threshold":30,"slow_test_retries":{"5s":3}}}}}"#
+            r#"{"data":{"attributes":{"flaky_test_retries_enabled":true,"known_tests_enabled":true,"early_flake_detection":{"enabled":true,"faulty_session_threshold":30,"slow_test_retries":{"5s":3}},"test_management":{"enabled":true,"attempt_to_fix_retries":5}}}}"#
                 .to_string()
         }
         "/api/v2/ci/libraries/tests" => {
             r#"{"data":{"attributes":{"tests":{"pkg":{"integration":["known"]}}}}}"#.to_string()
+        }
+        "/api/v2/test/libraries/test-management/tests" => {
+            if let Ok(req) = serde_json::from_slice::<Value>(&body) {
+                if let Some(repo_url) = req["data"]["attributes"]["repository_url"].as_str() {
+                    recorded.lock().unwrap().tm_repo_urls.push(repo_url.to_string());
+                }
+            }
+            r#"{"data":{"attributes":{"modules":{"pkg-nested-git":{"suites":{"integration":{"tests":{"nested_test":{"properties":{"quarantined":true}}}}}}}}}}"#
+                .to_string()
         }
         "/api/v2/citestcycle" => {
             let payload: Value = rmp_serde::from_slice(&body).unwrap();
