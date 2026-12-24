@@ -149,6 +149,7 @@ pub enum Message {
     Finish(Finish),
     Finished,
     Cancel,
+    Warn(String),
     Error(String),
 }
 
@@ -275,6 +276,7 @@ impl Message {
             Message::Finish(f) => ("finish", vec![("efd_faulty", Value::Bool(f.efd_faulty))]),
             Message::Finished => ("finished", vec![]),
             Message::Cancel => ("cancel", vec![]),
+            Message::Warn(message) => ("warn", vec![("message", s(message))]),
             Message::Error(message) => ("error", vec![("message", s(message))]),
         };
         let mut entries: Vec<(&str, Value)> = vec![("type", s(kind))];
@@ -395,6 +397,7 @@ impl Message {
             }),
             "finished" => Message::Finished,
             "cancel" => Message::Cancel,
+            "warn" => Message::Warn(str_field("message").unwrap_or_default()),
             "error" => Message::Error(str_field("message").unwrap_or_default()),
             other => return Err(format!("unknown message type {other:?}")),
         })
@@ -503,6 +506,7 @@ mod tests {
         round_trip(Message::Finish(Finish { efd_faulty: true }));
         round_trip(Message::Finished);
         round_trip(Message::Cancel);
+        round_trip(Message::Warn("upload failed".into()));
         round_trip(Message::Error("bad".into()));
     }
 

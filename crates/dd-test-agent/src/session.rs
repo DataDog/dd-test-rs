@@ -10,7 +10,7 @@ use crate::ids::{new_id, now_nanos};
 use crate::nextest;
 use crate::read_cache::{self, ReadCache, Scope};
 use crate::telemetry::{self, Telemetry};
-use crate::transport::{Intake, Transport};
+use crate::transport::{Intake, SharedClient, Transport};
 use crate::uploader::Uploader;
 use dd_test_core::protocol::{
     AutoTestRetries, Bootstrap, EarlyFlakeDetection, Finish, Hello, Status, TestManagement, TestRecord,
@@ -19,7 +19,7 @@ use dd_test_core::{debug, warn};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub const FRAMEWORK: &str = "libtest";
@@ -62,17 +62,168 @@ struct SuiteState {
     counts: Counts,
 }
 
+struct CachedRepo {
+    repo_root: PathBuf,
+    tags: Tags,
+    codeowners: Option<Arc<Codeowners>>,
+}
+
+type RepoKey = (Option<PathBuf>, PathBuf);
+type TelemetryKey = (String, String, String, String);
+
+/// State shared across test binaries served by one per-invocation agent daemon.
+pub struct SharedState {
+    config: Config,
+    parent_pid: Option<u32>,
+    provider_tags: Tags,
+    cache: OnceLock<Option<ReadCache>>,
+    client: OnceLock<Result<Arc<SharedClient>, String>>,
+    repos: Mutex<HashMap<RepoKey, Arc<CachedRepo>>>,
+    telemetry: Mutex<HashMap<TelemetryKey, Option<Arc<Telemetry>>>>,
+}
+
+impl SharedState {
+    pub fn new(config: Config, parent_pid: Option<u32>) -> SharedState {
+        Self::new_with_env(config, parent_pid, &ProcessEnv)
+    }
+
+    fn new_with_env(config: Config, parent_pid: Option<u32>, env: &dyn ci::Env) -> SharedState {
+        SharedState {
+            config,
+            parent_pid,
+            provider_tags: ci::provider_tags(env),
+            cache: OnceLock::new(),
+            client: OnceLock::new(),
+            repos: Mutex::new(HashMap::new()),
+            telemetry: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn cache(&self, library_version: &str) -> Option<ReadCache> {
+        self.cache
+            .get_or_init(|| {
+                let nextest_run_id = std::env::var("NEXTEST_RUN_ID").ok();
+                Scope::select(&self.provider_tags, nextest_run_id.as_deref(), self.parent_pid)
+                    .map(|scope| ReadCache::new(read_cache::default_dir(), &scope, &self.config, library_version))
+            })
+            .clone()
+    }
+
+    fn transport(&self, library_version: &str) -> Option<Arc<Transport>> {
+        match self
+            .client
+            .get_or_init(|| SharedClient::new(&self.config).map(Arc::new))
+        {
+            Ok(client) => Some(Arc::new(Transport::with_client(
+                Arc::clone(client),
+                &self.config,
+                self.cache(library_version),
+            ))),
+            Err(error) => {
+                warn!("test results will not be sent to Datadog: {error}");
+                None
+            }
+        }
+    }
+
+    fn repo_key(&self, env: &dyn ci::Env, working_dir: &Path) -> RepoKey {
+        if env.is_set("GIT_CEILING_DIRECTORIES") || env.is_set("GIT_DIR") || env.is_set("GIT_WORK_TREE") {
+            return (None, working_dir.to_path_buf());
+        }
+        let checkout_root = find_git_root(working_dir);
+        let provider_workspace = self.provider_tags.get("ci.workspace_path").map(String::as_str);
+        let root_key = match (provider_workspace, &checkout_root) {
+            (Some(workspace), _) => repo_root(Some(workspace), working_dir),
+            (None, Some(git_root)) => git_root.clone(),
+            (None, None) => working_dir.to_path_buf(),
+        };
+        (checkout_root, root_key)
+    }
+
+    fn repo_for(&self, working_dir: &Path, cache: Option<&ReadCache>) -> Arc<CachedRepo> {
+        self.repo_for_with_env(&ProcessEnv, working_dir, cache)
+    }
+
+    fn repo_for_with_env(&self, env: &dyn ci::Env, working_dir: &Path, cache: Option<&ReadCache>) -> Arc<CachedRepo> {
+        let key = self.repo_key(env, working_dir);
+        {
+            let repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(found) = repos.get(&key) {
+                return Arc::clone(found);
+            }
+        }
+        let tags = ci::collect(env, self.provider_tags.clone(), working_dir, cache);
+        let root = repo_root(tags.get("ci.workspace_path").map(String::as_str), working_dir);
+        let codeowners = Codeowners::discover(&root).map(Arc::new);
+        let entry = Arc::new(CachedRepo {
+            repo_root: root,
+            tags,
+            codeowners,
+        });
+        let mut repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(repos.entry(key).or_insert(entry))
+    }
+
+    fn telemetry(
+        &self,
+        service: &str,
+        env: &str,
+        rustc_version: &str,
+        library_version: &str,
+    ) -> Option<Arc<Telemetry>> {
+        let key = (
+            service.to_string(),
+            env.to_string(),
+            rustc_version.to_string(),
+            library_version.to_string(),
+        );
+        let mut map = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            return existing.clone();
+        }
+        let started = Telemetry::start(&self.config, service, env, rustc_version, library_version).map(Arc::new);
+        map.insert(key, started.clone());
+        started
+    }
+
+    /// Flushes and stops every telemetry worker started by this daemon.
+    pub fn shutdown(&self) {
+        let entries: Vec<Arc<Telemetry>> = {
+            let mut map = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().filter_map(|(_, t)| t).collect()
+        };
+        for telemetry in entries {
+            telemetry.stop();
+        }
+    }
+}
+
+fn find_git_root(working_dir: &Path) -> Option<PathBuf> {
+    let mut current = working_dir;
+    loop {
+        if current.join(".git").exists() {
+            return Some(current.to_path_buf());
+        }
+        current = current.parent()?;
+    }
+}
+
 /// One test session: one test binary, or the run of a `cargo nextest run`.
 pub struct AgentSession {
     uploader: Uploader,
     telemetry: Option<Arc<Telemetry>>,
+    owns_telemetry: bool,
     provider: String,
     service: String,
     module: String,
     command: String,
     working_directory: String,
     repo_root: PathBuf,
-    codeowners: Option<Codeowners>,
+    codeowners: Option<Arc<Codeowners>>,
     codeowners_cache: HashMap<String, Option<String>>,
     metadata: Metadata,
     common: Tags,
@@ -96,7 +247,64 @@ impl AgentSession {
             .map(|scope| ReadCache::new(read_cache::default_dir(), &scope, &config, &hello.library_version));
         let tags = ci::collect(&ProcessEnv, provider_tags, &working_dir, cache.as_ref());
         let repo_root = repo_root(tags.get("ci.workspace_path").map(String::as_str), &working_dir);
-        let codeowners = Codeowners::discover(&repo_root);
+        let codeowners = Codeowners::discover(&repo_root).map(Arc::new);
+        let transport = match Transport::new(&config, cache.clone()) {
+            Ok(transport) => Some(Arc::new(transport)),
+            Err(error) => {
+                warn!("test results will not be sent to Datadog: {error}");
+                None
+            }
+        };
+        Self::build(
+            hello,
+            &config,
+            &working_dir,
+            cache.as_ref(),
+            &tags,
+            repo_root,
+            codeowners,
+            transport,
+            |service, env| {
+                Telemetry::start(&config, service, env, &hello.rustc_version, &hello.library_version).map(Arc::new)
+            },
+            true,
+        )
+    }
+
+    /// Starts a session reusing the daemon's shared transport, telemetry, and
+    /// cached git/CODEOWNERS discovery.
+    pub fn start_shared(hello: &Hello, shared: &SharedState) -> (AgentSession, Bootstrap) {
+        let working_dir = canonical(Path::new(&hello.working_dir));
+        let cache = shared.cache(&hello.library_version);
+        let repo = shared.repo_for(&working_dir, cache.as_ref());
+        let transport = shared.transport(&hello.library_version);
+        Self::build(
+            hello,
+            &shared.config,
+            &working_dir,
+            cache.as_ref(),
+            &repo.tags,
+            repo.repo_root.clone(),
+            repo.codeowners.clone(),
+            transport,
+            |service, env| shared.telemetry(service, env, &hello.rustc_version, &hello.library_version),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        hello: &Hello,
+        config: &Config,
+        working_dir: &Path,
+        cache: Option<&ReadCache>,
+        tags: &Tags,
+        repo_root: PathBuf,
+        codeowners: Option<Arc<Codeowners>>,
+        transport: Option<Arc<Transport>>,
+        telemetry_fn: impl FnOnce(&str, &str) -> Option<Arc<Telemetry>>,
+        owns_telemetry: bool,
+    ) -> (AgentSession, Bootstrap) {
         let user_service = config.service.clone();
         let service = user_service
             .clone()
@@ -157,46 +365,32 @@ impl AgentSession {
                 .filter_map(|(key, value)| Some((key.strip_prefix("test.configuration.")?.to_string(), value.clone())))
                 .collect(),
         };
-        let transport = match Transport::new(&config, cache.clone()) {
-            Ok(transport) => Some(transport),
-            Err(error) => {
-                warn!("test results will not be sent to Datadog: {error}");
-                None
-            }
-        };
-        let telemetry =
-            Telemetry::start(&config, &service, &env, &hello.rustc_version, &hello.library_version).map(Arc::new);
+        let telemetry = telemetry_fn(&service, &env);
         let mut bootstrap = match &transport {
-            Some(transport) => load_features(
-                transport,
-                cache.as_ref(),
-                telemetry.as_deref(),
-                &context,
-                &config,
-                &hello.module,
-            ),
+            Some(transport) => load_features(transport, cache, telemetry.as_deref(), &context, config, &hello.module),
             None => Bootstrap::default(),
         };
         bootstrap.repo_root = Some(repo_root.to_string_lossy().to_string());
         bootstrap.runner_attempt = nextest::runner_attempt(hello);
 
-        let working_directory = relative_directory(&repo_root, &working_dir);
+        let working_directory = relative_directory(&repo_root, working_dir);
         let metadata = Metadata {
             runtime_id: format!("{:016x}{:016x}", new_id(), new_id()),
             library_version: hello.library_version.clone(),
             env,
-            session_name: session_name(config.session_name.as_deref(), &tags, &hello.command),
+            session_name: session_name(config.session_name.as_deref(), tags, &hello.command),
         };
         let uploader = Uploader::start(metadata.clone(), {
             let telemetry = telemetry.clone();
             let metadata = metadata.clone();
             move |spans| {
-                upload(transport.as_ref(), telemetry.as_deref(), &metadata, &spans);
+                upload(transport.as_deref(), telemetry.as_deref(), &metadata, &spans);
             }
         });
         let session = AgentSession {
             uploader,
             telemetry,
+            owns_telemetry,
             provider: tags
                 .get("ci.provider.name")
                 .cloned()
@@ -262,7 +456,7 @@ impl AgentSession {
         if let Some(tag) = self.codeowners_cache.get(source_file) {
             return tag.clone();
         }
-        let tag = codeowners_tag(self.codeowners.as_ref(), source_file);
+        let tag = codeowners_tag(self.codeowners.as_deref(), source_file);
         self.codeowners_cache.insert(source_file.to_string(), tag.clone());
         tag
     }
@@ -427,7 +621,11 @@ impl AgentSession {
     /// telemetry endpoint or upload does not hold it up.
     pub fn close(&self) {
         if let Some(t) = &self.telemetry {
-            t.stop();
+            if self.owns_telemetry {
+                t.stop();
+            } else {
+                t.flush();
+            }
         }
         if let Some(finalizer) = self.finalizer.take() {
             finalizer.run();
@@ -618,10 +816,22 @@ fn load_features(
     let want_tm =
         settings.test_management.enabled && config.test_management_enabled && !context.repository_url.is_empty();
 
+    let warn_sink = dd_test_core::log::current_warn_sink();
     let (known, properties) = std::thread::scope(|scope| {
-        let known = want_efd.then(|| scope.spawn(|| api::fetch_known_tests(transport, cache, context, telemetry)));
-        let properties =
-            want_tm.then(|| scope.spawn(|| api::fetch_test_management(transport, cache, context, telemetry)));
+        let known = want_efd.then(|| {
+            let sink = warn_sink.clone();
+            scope.spawn(move || {
+                dd_test_core::log::with_warn_sink(sink, || api::fetch_known_tests(transport, cache, context, telemetry))
+            })
+        });
+        let properties = want_tm.then(|| {
+            let sink = warn_sink.clone();
+            scope.spawn(move || {
+                dd_test_core::log::with_warn_sink(sink, || {
+                    api::fetch_test_management(transport, cache, context, telemetry)
+                })
+            })
+        });
         (known.map(join), properties.map(join))
     });
 
@@ -1073,5 +1283,232 @@ mod tests {
         assert_eq!(requests.poisoned.load(Ordering::SeqCst), 0);
         assert_eq!(requests.answered.load(Ordering::SeqCst), 2);
         assert_eq!(requests.unexpected.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn shared_state_distinguishes_git_checkouts_in_same_ci_workspace() {
+        use std::process::Command;
+
+        struct MapEnv(BTreeMap<String, String>);
+        impl ci::Env for MapEnv {
+            fn get(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn vars(&self) -> Vec<(String, String)> {
+                self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dd-test-multi-git-{:x}", new_id()));
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let init_repo = |path: &Path, remote: &str, msg: &str| {
+            let run = |args: &[&str]| {
+                let status = Command::new("git")
+                    .args(args)
+                    .current_dir(path)
+                    .env("GIT_AUTHOR_NAME", "Test")
+                    .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                    .env("GIT_COMMITTER_NAME", "Test")
+                    .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?} failed");
+            };
+            run(&["init", "-q"]);
+            run(&["remote", "add", "origin", remote]);
+            std::fs::write(path.join("file.txt"), msg).unwrap();
+            run(&["add", "file.txt"]);
+            run(&["commit", "-q", "--no-gpg-sign", "-m", msg]);
+        };
+
+        init_repo(&repo_a, "https://github.com/example/repo-a.git", "commit-a");
+        init_repo(&repo_b, "https://github.com/example/repo-b.git", "commit-b");
+
+        let workspace = canonical(&dir);
+        let env = MapEnv(BTreeMap::from([
+            ("JENKINS_URL".to_string(), "https://jenkins.example.com".to_string()),
+            ("WORKSPACE".to_string(), workspace.to_string_lossy().to_string()),
+        ]));
+        let config = Config::from_lookup(|_| None);
+        let shared = SharedState::new_with_env(config, Some(std::process::id()), &env);
+
+        let cached_a = shared.repo_for_with_env(&env, &canonical(&repo_a), None);
+        let cached_b = shared.repo_for_with_env(&env, &canonical(&repo_b), None);
+
+        assert_eq!(cached_a.repo_root, workspace);
+        assert_eq!(cached_b.repo_root, workspace);
+        assert_eq!(
+            cached_a.tags.get("git.repository_url").map(String::as_str),
+            Some("https://github.com/example/repo-a.git")
+        );
+        assert_eq!(
+            cached_b.tags.get("git.repository_url").map(String::as_str),
+            Some("https://github.com/example/repo-b.git")
+        );
+        assert_ne!(cached_a.tags.get("git.commit.sha"), cached_b.tags.get("git.commit.sha"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_state_keys_by_working_dir_when_git_ceiling_is_set() {
+        struct MapEnv(BTreeMap<String, String>);
+        impl ci::Env for MapEnv {
+            fn get(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn vars(&self) -> Vec<(String, String)> {
+                self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dd-test-git-ceiling-{:x}", new_id()));
+        let pkg_a = dir.join("pkg-a");
+        let pkg_b = dir.join("pkg-b");
+        std::fs::create_dir_all(&dir).unwrap();
+        // An invalid gitfile preserves the cache-key marker while stopping Git
+        // from walking past the fixture into an enclosing checkout.
+        std::fs::write(dir.join(".git"), "gitdir: missing\n").unwrap();
+        std::fs::create_dir_all(&pkg_a).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        std::fs::write(pkg_a.join("CODEOWNERS"), "* @team-a\n").unwrap();
+        std::fs::write(pkg_b.join("CODEOWNERS"), "* @team-b\n").unwrap();
+
+        let pkg_a = canonical(&pkg_a);
+        let pkg_b = canonical(&pkg_b);
+        let empty_env = MapEnv(BTreeMap::new());
+        let ceiling_env = MapEnv(BTreeMap::from([(
+            "GIT_CEILING_DIRECTORIES".to_string(),
+            canonical(&dir).to_string_lossy().to_string(),
+        )]));
+
+        let config = Config::from_lookup(|_| None);
+        let shared = SharedState::new_with_env(config, Some(std::process::id()), &ceiling_env);
+
+        assert_eq!(shared.repo_key(&empty_env, &pkg_a), shared.repo_key(&empty_env, &pkg_b));
+        assert_eq!(shared.repo_key(&ceiling_env, &pkg_a), (None, pkg_a.clone()));
+        assert_eq!(shared.repo_key(&ceiling_env, &pkg_b), (None, pkg_b.clone()));
+
+        let cached_a = shared.repo_for_with_env(&ceiling_env, &pkg_a, None);
+        let cached_b = shared.repo_for_with_env(&ceiling_env, &pkg_b, None);
+
+        assert_eq!(cached_a.repo_root, pkg_a);
+        assert_eq!(cached_b.repo_root, pkg_b);
+        assert_eq!(
+            cached_a.codeowners.as_deref().map(|c| c.owners("src/lib.rs")),
+            Some(vec!["@team-a"])
+        );
+        assert_eq!(
+            cached_b.codeowners.as_deref().map(|c| c.owners("src/lib.rs")),
+            Some(vec!["@team-b"])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_state_keys_by_working_dir_when_git_work_tree_is_set() {
+        struct MapEnv(BTreeMap<String, String>);
+        impl ci::Env for MapEnv {
+            fn get(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn vars(&self) -> Vec<(String, String)> {
+                self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dd-test-git-work-tree-{:x}", new_id()));
+        let pkg_a = dir.join("pkg-a");
+        let pkg_b = dir.join("pkg-b");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".git"), "gitdir: missing\n").unwrap();
+        std::fs::create_dir_all(&pkg_a).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        std::fs::write(pkg_a.join("CODEOWNERS"), "* @team-a\n").unwrap();
+        std::fs::write(pkg_b.join("CODEOWNERS"), "* @team-b\n").unwrap();
+
+        let pkg_a = canonical(&pkg_a);
+        let pkg_b = canonical(&pkg_b);
+        let empty_env = MapEnv(BTreeMap::new());
+        let work_tree_env = MapEnv(BTreeMap::from([("GIT_WORK_TREE".to_string(), ".".to_string())]));
+
+        let config = Config::from_lookup(|_| None);
+        let shared = SharedState::new_with_env(config, Some(std::process::id()), &work_tree_env);
+
+        assert_eq!(shared.repo_key(&empty_env, &pkg_a), shared.repo_key(&empty_env, &pkg_b));
+        assert_eq!(shared.repo_key(&work_tree_env, &pkg_a), (None, pkg_a.clone()));
+        assert_eq!(shared.repo_key(&work_tree_env, &pkg_b), (None, pkg_b.clone()));
+
+        let cached_a = shared.repo_for_with_env(&work_tree_env, &pkg_a, None);
+        let cached_b = shared.repo_for_with_env(&work_tree_env, &pkg_b, None);
+
+        assert_eq!(cached_a.repo_root, pkg_a);
+        assert_eq!(cached_b.repo_root, pkg_b);
+        assert_eq!(
+            cached_a.codeowners.as_deref().map(|c| c.owners("src/lib.rs")),
+            Some(vec!["@team-a"])
+        );
+        assert_eq!(
+            cached_b.codeowners.as_deref().map(|c| c.owners("src/lib.rs")),
+            Some(vec!["@team-b"])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_state_keys_by_working_dir_when_git_dir_is_set() {
+        struct MapEnv(BTreeMap<String, String>);
+        impl ci::Env for MapEnv {
+            fn get(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn vars(&self) -> Vec<(String, String)> {
+                self.0.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dd-test-git-dir-{:x}", new_id()));
+        let pkg_a = dir.join("pkg-a");
+        let pkg_b = dir.join("pkg-b");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".git"), "gitdir: missing\n").unwrap();
+        std::fs::create_dir_all(&pkg_a).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        std::fs::write(pkg_a.join("CODEOWNERS"), "* @team-a\n").unwrap();
+        std::fs::write(pkg_b.join("CODEOWNERS"), "* @team-b\n").unwrap();
+
+        let pkg_a = canonical(&pkg_a);
+        let pkg_b = canonical(&pkg_b);
+        let empty_env = MapEnv(BTreeMap::new());
+        let git_dir_env = MapEnv(BTreeMap::from([("GIT_DIR".to_string(), "../.git".to_string())]));
+
+        let config = Config::from_lookup(|_| None);
+        let shared = SharedState::new_with_env(config, Some(std::process::id()), &git_dir_env);
+
+        assert_eq!(shared.repo_key(&empty_env, &pkg_a), shared.repo_key(&empty_env, &pkg_b));
+        assert_eq!(shared.repo_key(&git_dir_env, &pkg_a), (None, pkg_a.clone()));
+        assert_eq!(shared.repo_key(&git_dir_env, &pkg_b), (None, pkg_b.clone()));
+
+        let cached_a = shared.repo_for_with_env(&git_dir_env, &pkg_a, None);
+        let cached_b = shared.repo_for_with_env(&git_dir_env, &pkg_b, None);
+
+        assert_eq!(cached_a.repo_root, pkg_a);
+        assert_eq!(cached_b.repo_root, pkg_b);
+        assert_eq!(
+            cached_a.codeowners.as_deref().map(|c| c.owners("src/lib.rs")),
+            Some(vec!["@team-a"])
+        );
+        assert_eq!(
+            cached_b.codeowners.as_deref().map(|c| c.owners("src/lib.rs")),
+            Some(vec!["@team-b"])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

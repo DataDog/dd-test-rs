@@ -10,7 +10,9 @@ use libdd_capabilities_impl::NativeCapabilities;
 use libdd_telemetry::config::TelemetryEndpoint;
 use libdd_telemetry::data::metrics::{MetricNamespace, MetricType};
 use libdd_telemetry::metrics::ContextKey;
-use libdd_telemetry::worker::{TelemetryWorkerBuilder, TelemetryWorkerFlavor, TelemetryWorkerHandle};
+use libdd_telemetry::worker::{
+    LifecycleAction, TelemetryActions, TelemetryWorkerBuilder, TelemetryWorkerFlavor, TelemetryWorkerHandle,
+};
 use libdd_types::tag::Tag;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -309,6 +311,20 @@ impl Telemetry {
         if let Some(flusher) = self.flusher.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = flusher.join();
         }
+    }
+
+    /// Enqueues buffered metrics and schedules a non-blocking worker flush
+    /// without stopping the telemetry worker.
+    pub fn flush(&self) {
+        let _ = self.inner.flush_once();
+        let _ = self
+            .inner
+            .handle
+            .try_send_msg(TelemetryActions::Lifecycle(LifecycleAction::FlushMetricAggr));
+        let _ = self
+            .inner
+            .handle
+            .try_send_msg(TelemetryActions::Lifecycle(LifecycleAction::FlushData));
     }
 
     /// Sends what is buffered. Waits at most one second, since every test
@@ -1051,5 +1067,83 @@ mod tests {
 
         telemetry.stop();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn flush_delivers_counts_promptly_while_worker_stays_alive() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_metrics_tx, first_metrics_rx) = mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            let mut first_metrics_tx = Some(first_metrics_tx);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut stream = accept_with_deadline(&listener, deadline)
+                    .unwrap_or_else(|err| panic!("timed out waiting for telemetry payload: {err}"));
+                let body = read_http_body(&mut stream);
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let is_closing = is_closing_payload(&json);
+                let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+                let mut batch = HashMap::new();
+                collect_series(&json, &mut batch);
+                if !batch.is_empty() {
+                    if let Some(tx) = first_metrics_tx.take() {
+                        let _ = tx.send(batch);
+                    }
+                }
+                bodies.push(json);
+                if is_closing {
+                    break;
+                }
+            }
+            bodies
+        });
+
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("1".into()),
+            "DD_INSTRUMENTATION_TELEMETRY_URL" => Some(format!("http://{addr}")),
+            _ => None,
+        });
+        let mut wconfig = worker_config(&config).unwrap();
+        wconfig.set_heartbeat_interval(Duration::from_secs(60));
+        let telemetry =
+            Telemetry::start_with_worker_config(wconfig, Duration::from_secs(60), "svc", "test", "1.91.1", "0.3.0")
+                .unwrap();
+
+        for _ in 0..10 {
+            telemetry.count("event_created", &["test_framework:libtest", "event_type:test"]);
+        }
+
+        let started = Instant::now();
+        telemetry.flush();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "flush should be non-blocking"
+        );
+
+        let before_stop = first_metrics_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        for _ in 0..5 {
+            telemetry.count("event_created", &["test_framework:libtest", "event_type:test"]);
+        }
+
+        telemetry.stop();
+        let bodies = server.join().unwrap();
+
+        let mut totals = HashMap::new();
+        for body in &bodies {
+            collect_series(body, &mut totals);
+        }
+
+        let created_key = (
+            "event_created".to_string(),
+            vec!["event_type:test".to_string(), "test_framework:libtest".to_string()],
+        );
+        assert_eq!(before_stop.get(&created_key).copied(), Some(10.0));
+        assert_eq!(totals.get(&created_key).copied(), Some(15.0));
     }
 }

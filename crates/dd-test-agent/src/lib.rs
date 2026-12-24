@@ -11,6 +11,8 @@ pub mod api;
 pub mod ci;
 mod codeowners;
 pub mod config;
+#[cfg(unix)]
+pub mod daemon;
 pub use dd_test_core::env;
 pub mod event;
 mod nextest;
@@ -26,4 +28,10 @@ pub mod uploader;
 pub fn run() -> i32 {
     let stdin = std::io::stdin();
     server::serve(stdin.lock(), std::io::stdout())
+}
+
+/// Runs the shared per-invocation agent daemon on a Unix domain socket.
+#[cfg(unix)]
+pub fn run_daemon(socket_path: &std::path::Path, parent_pid: u32) -> i32 {
+    daemon::run(socket_path, parent_pid)
 }
