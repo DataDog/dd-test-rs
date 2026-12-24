@@ -42,12 +42,25 @@ impl Intake {
 #[derive(Debug)]
 pub struct RequestError {
     pub status: Option<u16>,
+    pub timed_out: bool,
     pub message: String,
 }
 
 impl RequestError {
     fn other(message: String) -> RequestError {
-        RequestError { status: None, message }
+        RequestError {
+            status: None,
+            timed_out: false,
+            message,
+        }
+    }
+
+    fn timeout(message: String) -> RequestError {
+        RequestError {
+            status: None,
+            timed_out: true,
+            message,
+        }
     }
 }
 
@@ -332,14 +345,19 @@ impl Transport {
                     self.unreachable.answered(&host);
                     last_error = RequestError {
                         status: Some(status),
+                        timed_out: false,
                         message: format!("{url} returned {status}: {}", printable_body(&body)),
                     };
                     status >= 500 || status == 429
                 }
                 Err(error) => {
-                    last_error = RequestError::other(format!("{url}: {error}"));
-                    let unreachable = is_network_error(&error)
-                        && (attempt + 1 == ATTEMPTS || matches!(error, HttpClientError::TimedOut));
+                    let is_timeout = matches!(error, HttpClientError::TimedOut);
+                    last_error = if is_timeout {
+                        RequestError::timeout(format!("{url}: {error}"))
+                    } else {
+                        RequestError::other(format!("{url}: {error}"))
+                    };
+                    let unreachable = is_network_error(&error) && (attempt + 1 == ATTEMPTS || is_timeout);
                     if unreachable {
                         self.mark_unreachable(&host, &error, &url);
                     }
@@ -360,11 +378,25 @@ impl Transport {
         path: &str,
         body: &B,
     ) -> Result<(R, usize), RequestError> {
+        let (decoded, bytes, _) = self.post_json_timed(path, body)?;
+        Ok((decoded, bytes))
+    }
+
+    /// POSTs JSON and returns the decoded response, its byte length, and the
+    /// HTTP request duration (all attempts and retry backoffs, excluding JSON
+    /// decoding).
+    pub(crate) fn post_json_timed<B: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<(R, usize, Duration), RequestError> {
         let body = serde_json::to_vec(body).map_err(|e| RequestError::other(e.to_string()))?;
+        let started = Instant::now();
         let response = self.post(Intake::Api, path, "application/json", &body, false)?;
+        let request_duration = started.elapsed();
         let decoded = serde_json::from_slice(&response)
             .map_err(|e| RequestError::other(format!("invalid response from {path}: {e}")))?;
-        Ok((decoded, response.len()))
+        Ok((decoded, response.len(), request_duration))
     }
 }
 
@@ -435,7 +467,9 @@ mod tests {
     fn a_timeout_is_not_retried_and_marks_the_endpoint_unreachable() {
         let (url, connections) = server(None);
         let transport = agentless(url);
-        assert!(post(&transport).is_err());
+        let error = post(&transport).unwrap_err();
+        assert!(error.timed_out);
+        assert_eq!(error.status, None);
         assert_eq!(connections.load(Ordering::SeqCst), 1);
         assert!(transport.is_unreachable(Intake::TestCycle));
     }
@@ -447,7 +481,9 @@ mod tests {
             format!("http://{}", listener.local_addr().unwrap())
         };
         let transport = agentless(url);
-        assert!(post(&transport).is_err());
+        let error = post(&transport).unwrap_err();
+        assert!(!error.timed_out);
+        assert_eq!(error.status, None);
         assert!(transport.is_unreachable(Intake::TestCycle));
     }
 

@@ -732,7 +732,7 @@ pub(crate) fn upload(
         t.distribution("endpoint_payload.bytes", payload.len() as f64, &[endpoint]);
         t.distribution("endpoint_payload.events_count", spans.len() as f64, &[endpoint]);
         if let Err(error) = &result {
-            let mut tags = telemetry::error_tags(error.status);
+            let mut tags = telemetry::error_tags(error);
             tags.insert(0, endpoint.to_string());
             t.count(
                 "endpoint_payload.requests_errors",
