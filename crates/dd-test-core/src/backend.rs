@@ -1,15 +1,17 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::protocol::{Bootstrap, Finish, Hello, Message, TestRecord};
+use crate::protocol::{Bootstrap, Finish, Hello, Message, TestId, TestRecord};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(180);
+const COORDINATION_TIMEOUT: Duration = Duration::from_secs(10);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(120);
 const WARN_CHANNEL_CAPACITY: usize = 64;
 const WARN_FLUSH_TIMEOUT: Duration = Duration::from_millis(50);
@@ -22,6 +24,20 @@ pub trait Backend: Send + Sync {
     fn send(&self, record: TestRecord);
     /// Blocks until every record sent so far is handled.
     fn finish(&self, finish: Finish);
+    /// Coordinates Early Flake Detection faulty-session detection across
+    /// processes of a shared run. Returns `None` when the run is not shared or
+    /// coordination is unavailable, so the caller falls back to in-process
+    /// evaluation.
+    fn efd_check(&self, _tests: &[(TestId, bool)], _threshold: f64) -> Option<bool> {
+        None
+    }
+    /// Reserves one unit of the session-wide Auto Test Retries budget across
+    /// processes of a shared run for `test`. Returns `None` when the run is not
+    /// shared or coordination is unavailable, so the caller falls back to its
+    /// local counter.
+    fn atr_admit(&self, _test: &TestId, _budget: u32) -> Option<bool> {
+        None
+    }
 }
 
 enum Writer {
@@ -55,10 +71,13 @@ impl Writer {
 /// `send` returns, so they reach the agent even if the test binary exits right
 /// after.
 pub struct AgentClient {
+    rpc: Mutex<()>,
+    next_request_id: AtomicU64,
     writer: Mutex<Option<Writer>>,
     replies: Mutex<Receiver<Message>>,
     warn_flush: Mutex<Arc<WarnFlush>>,
     bootstrap_timeout: Duration,
+    coordination_timeout: Duration,
     /// Not waited for: after `finished`, the per-binary agent only flushes telemetry.
     child: Mutex<Option<Child>>,
     /// When connected to a daemon socket, kept so `bootstrap` can fall back to
@@ -154,10 +173,13 @@ impl AgentClient {
         let (replies, warn_flush) = spawn_reader(stdout)?;
 
         Ok(AgentClient {
+            rpc: Mutex::new(()),
+            next_request_id: AtomicU64::new(1),
             writer: Mutex::new(Some(Writer::Pipe(stdin))),
             replies: Mutex::new(replies),
             warn_flush: Mutex::new(warn_flush),
             bootstrap_timeout: BOOTSTRAP_TIMEOUT,
+            coordination_timeout: COORDINATION_TIMEOUT,
             child: Mutex::new(Some(child)),
             fallback_program: None,
         })
@@ -171,10 +193,13 @@ impl AgentClient {
         let reader_stream = stream.try_clone().map_err(|e| e.to_string())?;
         let (replies, warn_flush) = spawn_reader(reader_stream)?;
         Ok(AgentClient {
+            rpc: Mutex::new(()),
+            next_request_id: AtomicU64::new(1),
             writer: Mutex::new(Some(Writer::Socket(stream))),
             replies: Mutex::new(replies),
             warn_flush: Mutex::new(warn_flush),
             bootstrap_timeout: BOOTSTRAP_TIMEOUT,
+            coordination_timeout: COORDINATION_TIMEOUT,
             child: Mutex::new(None),
             fallback_program,
         })
@@ -206,6 +231,27 @@ impl AgentClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .recv_timeout(timeout)
+    }
+
+    /// Waits for a reply that satisfies `matches`, discarding stale coordination
+    /// replies left behind by earlier timed-out requests.
+    fn reply_matching(
+        &self,
+        timeout: Duration,
+        mut matches: impl FnMut(&Message) -> bool,
+    ) -> Result<Message, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let replies = self.replies.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(RecvTimeoutError::Timeout);
+            };
+            let message = replies.recv_timeout(remaining)?;
+            if matches(&message) {
+                return Ok(message);
+            }
+            debug!("discarding stale agent reply: {message:?}");
+        }
     }
 
     fn bootstrap_once(&self, hello: &Hello, warn_on_write_error: bool) -> Result<Bootstrap, BootstrapError> {
@@ -304,6 +350,7 @@ where
 
 impl Backend for AgentClient {
     fn bootstrap(&self, hello: &Hello) -> Result<Bootstrap, String> {
+        let _rpc = self.rpc.lock().unwrap_or_else(|e| e.into_inner());
         let has_fallback = self.fallback_program.is_some();
         match self.bootstrap_once(hello, !has_fallback) {
             Ok(bootstrap) => Ok(bootstrap),
@@ -330,17 +377,66 @@ impl Backend for AgentClient {
     }
 
     fn finish(&self, finish: Finish) {
+        let _rpc = self.rpc.lock().unwrap_or_else(|e| e.into_inner());
         self.write(&Message::Finish(finish));
         if let Some(writer) = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take() {
             writer.close();
         }
-        match self.reply(FINISH_TIMEOUT) {
+        match self.reply_matching(FINISH_TIMEOUT, |message| {
+            !matches!(message, Message::EfdChecked { .. } | Message::AtrAdmitted { .. })
+        }) {
             Ok(Message::Finished) => {
                 let flush = Arc::clone(&self.warn_flush.lock().unwrap_or_else(|e| e.into_inner()));
                 flush.wait(WARN_FLUSH_TIMEOUT);
             }
             Ok(other) => warn!("unexpected agent reply {other:?}"),
             Err(error) => warn!("test results may be incomplete: {}", reply_error(error, FINISH_TIMEOUT)),
+        }
+    }
+
+    fn efd_check(&self, tests: &[(TestId, bool)], threshold: f64) -> Option<bool> {
+        let _rpc = self.rpc.lock().unwrap_or_else(|e| e.into_inner());
+        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        if !self.try_write(
+            &Message::EfdCheck {
+                id,
+                tests: tests.to_vec(),
+                threshold,
+            },
+            false,
+        ) {
+            return None;
+        }
+        match self.reply_matching(self.coordination_timeout, |message| match message {
+            Message::EfdChecked { id: reply_id, .. } => *reply_id == id,
+            Message::AtrAdmitted { .. } => false,
+            _ => true,
+        }) {
+            Ok(Message::EfdChecked { faulty, .. }) => faulty,
+            _ => None,
+        }
+    }
+
+    fn atr_admit(&self, test: &TestId, budget: u32) -> Option<bool> {
+        let _rpc = self.rpc.lock().unwrap_or_else(|e| e.into_inner());
+        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        if !self.try_write(
+            &Message::AtrAdmit {
+                id,
+                test: test.clone(),
+                budget,
+            },
+            false,
+        ) {
+            return None;
+        }
+        match self.reply_matching(self.coordination_timeout, |message| match message {
+            Message::AtrAdmitted { id: reply_id, .. } => *reply_id == id,
+            Message::EfdChecked { .. } => false,
+            _ => true,
+        }) {
+            Ok(Message::AtrAdmitted { admitted, .. }) => admitted,
+            _ => None,
         }
     }
 }
@@ -841,5 +937,53 @@ mod tests {
         assert!(!ensure_private_daemon_dir(&link_path, uid));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn late_coordination_reply_is_not_consumed_by_later_requests() {
+        let dir = std::env::temp_dir().join(format!("dd-test-late-reply-{:x}", crate::ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent = dir.join("agent");
+        let finished_marker = dir.join("finished");
+        let efd_late = Message::EfdChecked {
+            id: 1,
+            faulty: Some(true),
+        }
+        .encode();
+        let atr_denied = Message::AtrAdmitted {
+            id: 2,
+            admitted: Some(false),
+        }
+        .encode();
+        let finished = Message::Finished.encode();
+        // Reply to EfdCheck (id=1) after the client times out, then reply to
+        // AtrAdmit (id=2) with admitted=false, then wait briefly before Finished
+        // and write a marker so we verify finish() waited for Finished.
+        let script = format!(
+            "#!/bin/sh\nread line\nsleep 0.25\nprintf '%s\\n' '{efd_late}'\nread line\nprintf '%s\\n' '{atr_denied}'\nread line\nsleep 0.1\ntouch '{}'\nprintf '%s\\n' '{finished}'\n",
+            finished_marker.display()
+        );
+        write_executable_script(&agent, &script);
+
+        let mut client = AgentClient::spawn(&agent).unwrap();
+        client.coordination_timeout = Duration::from_millis(80);
+        // EFD check times out -> falls back to None.
+        assert_eq!(
+            client.efd_check(&[(("s".to_string(), "t".to_string()), true)], 30.0),
+            None
+        );
+        // Give the late EfdChecked(id=1) time to arrive in the reply channel.
+        std::thread::sleep(Duration::from_millis(300));
+        // Subsequent ATR check must discard the late EfdChecked(id=1) and read
+        // its own AtrAdmitted(id=2, admitted=false).
+        client.coordination_timeout = Duration::from_secs(5);
+        assert_eq!(client.atr_admit(&("s".to_string(), "t".to_string()), 1), Some(false));
+        // finish() must wait for Finished rather than returning early on any stale reply.
+        client.finish(Finish::default());
+        assert!(
+            finished_marker.exists(),
+            "finish() must wait until the agent sends Finished"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

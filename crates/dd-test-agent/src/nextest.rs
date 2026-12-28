@@ -17,16 +17,16 @@
 use crate::config::Config;
 use crate::event::{Kind, Metadata, Span};
 use crate::ids::{new_id, now_nanos};
-use crate::read_cache;
+use crate::read_cache::{self, ReadCache};
 use crate::session::{self, Counts, INCOMPLETE_MESSAGE};
 use crate::telemetry::Telemetry;
 use crate::transport::Transport;
 use crate::uploader;
 use dd_test_core::engine::split_test_name;
-use dd_test_core::protocol::{Hello, RunnerAttempt, Status};
+use dd_test_core::protocol::{Hello, RunnerAttempt, Status, TestId};
 use dd_test_core::{debug, warn};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,20 @@ const JOURNAL_VERSION: u32 = 2;
 const NEXTEST: &str = "nextest";
 const LOCK: &str = "finalizer.lock";
 const CONTEXT: &str = "context.json";
+const EFD_STATE: &str = "efd.json";
+const EFD_DIRTY: &str = "efd.dirty";
+const EFD_KEYS_DIR: &str = "efd-keys";
+const EFD_LOCK: &str = "efd.lock";
+const ATR_STATE: &str = "atr.json";
+const ATR_LOCK: &str = "atr.lock";
+const ATF_DIR: &str = "atf";
+const ATF_LOCK: &str = "atf.lock";
+const EFD_MIN_NEW_TESTS_FOR_FAULTY: usize = 30;
+const COUNTER_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const COUNTER_LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const COUNTER_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(10);
+#[cfg(not(unix))]
+const COUNTER_LOCK_STALE_AFTER: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// The longest CI job, so the finalizer never outlives the run by much more.
 const RUNNER_WAIT_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
@@ -53,6 +67,7 @@ pub(crate) fn join(
     repo_root: &Path,
     runtime_id: &str,
     start: i64,
+    cache: Option<ReadCache>,
     context: impl FnOnce() -> Context,
 ) -> Option<Member> {
     let run = RunEnv::from_env()?;
@@ -77,12 +92,46 @@ pub(crate) fn join(
         start,
         context: context(),
     };
-    let member = Member::open(&root, run, Some(runner), session)?;
+    let member = Member::open(&root, run, Some(runner), session, cache)?;
     if member.lock.is_some() {
         // The finalizer outlives nextest, which kills the process group of a test when it times out.
         detach();
     }
     Some(member)
+}
+
+/// The canonical workspace root of a `cargo nextest run`, used so every package
+/// of the run resolves the same git repository and service even when a package
+/// lives inside a Git submodule with a different remote.
+pub(crate) fn workspace_root(hello: &Hello) -> Option<PathBuf> {
+    if !runner_command(&hello.command) || nextest_parent(hello.parent_pid).is_none() || RunEnv::from_env().is_none() {
+        return None;
+    }
+    let root = std::env::var("NEXTEST_WORKSPACE_ROOT").ok()?;
+    let root = root.trim();
+    (!root.is_empty()).then(|| canonical(Path::new(root)))
+}
+
+/// Consistent fallback `service` name for a `cargo nextest run` when neither
+/// `DD_SERVICE` nor `git.repository_url` is available, derived from the
+/// workspace root directory so every package in the workspace agrees with the
+/// session.
+pub(crate) fn workspace_service(hello: &Hello) -> Option<String> {
+    if !runner_command(&hello.command) || nextest_parent(hello.parent_pid).is_none() || RunEnv::from_env().is_none() {
+        return None;
+    }
+    let workspace_root = std::env::var("NEXTEST_WORKSPACE_ROOT").ok();
+    workspace_service_from(workspace_root.as_deref())
+}
+
+fn workspace_service_from(workspace_root: Option<&str>) -> Option<String> {
+    let root = workspace_root.map(str::trim).filter(|root| !root.is_empty())?;
+    let name = canonical(Path::new(root))
+        .file_name()?
+        .to_string_lossy()
+        .trim()
+        .to_string();
+    (!name.is_empty()).then_some(name)
 }
 
 /// The attempt of the `cargo nextest run` this test process runs, read before
@@ -263,6 +312,7 @@ pub(crate) struct Member {
     /// Held from the moment this process is the finalizer.
     lock: Option<File>,
     runner: Option<ProcessId>,
+    cache: Option<ReadCache>,
     context: Context,
     runtime_id: String,
     binary_id: String,
@@ -281,7 +331,13 @@ pub(crate) struct Member {
 }
 
 impl Member {
-    fn open(root: &Path, run: RunEnv, runner: Option<ProcessId>, session: SessionInfo) -> Option<Member> {
+    fn open(
+        root: &Path,
+        run: RunEnv,
+        runner: Option<ProcessId>,
+        session: SessionInfo,
+        cache: Option<ReadCache>,
+    ) -> Option<Member> {
         let started = Instant::now();
         let dir = root.join(&run.run_id);
         if let Err(error) = read_cache::create_dir(&dir) {
@@ -302,7 +358,7 @@ impl Member {
             }
         };
         let suite = split_test_name(&session.crate_name, &run.test_name).0;
-        let member = Member {
+        let mut member = Member {
             session_id: derived_id(&[&run.run_id, "session"]),
             module_id: derived_id(&[&run.run_id, "module", &session.module]),
             marker: dir.join(format!("j-{}-{:x}.json", std::process::id(), new_id())),
@@ -310,6 +366,7 @@ impl Member {
             run_id: run.run_id,
             lock,
             runner,
+            cache,
             context: session.context,
             runtime_id: session.runtime_id,
             binary_id: run.binary_id,
@@ -323,6 +380,12 @@ impl Member {
             start: session.start,
             tests: Vec::new(),
         };
+        // Publish the run context on join (first writer wins) and adopt its
+        // service so every test span and container span in the run agrees.
+        write_context(&member.dir, &member.context);
+        if let Some(published) = read_context(&member.dir) {
+            member.context.service = published.service;
+        }
         if let Err(error) = write_json(&member.marker, &member.journal()) {
             debug!(
                 "nextest: reporting one session per test [run:{} error:{error}]",
@@ -351,8 +414,58 @@ impl Member {
         self.module_id
     }
 
+    pub(crate) fn service(&self) -> &str {
+        &self.context.service
+    }
+
     pub(crate) fn suite_id(&self, suite: &str) -> u64 {
         derived_id(&[&self.run_id, "suite", &self.module, suite])
+    }
+
+    pub(crate) fn efd_check(&self, tests: &[(TestId, bool)], threshold: f64) -> Option<bool> {
+        update_efd_state(&self.dir, &self.binary_id, &self.module, tests, threshold)
+    }
+
+    pub(crate) fn atr_admit(&self, test: &TestId, budget: u32) -> Option<bool> {
+        admit_atr_budget(&self.dir, &self.binary_id, &self.module, test, self.stress, budget)
+    }
+
+    pub(crate) fn record_atf_pass(&self, suite: &str, name: &str) {
+        record_atf_outcome(
+            &self.dir,
+            &self.binary_id,
+            &self.module,
+            suite,
+            name,
+            self.stress,
+            self.attempt,
+            true,
+        );
+    }
+
+    pub(crate) fn record_atf_failure(&self, suite: &str, name: &str) {
+        record_atf_outcome(
+            &self.dir,
+            &self.binary_id,
+            &self.module,
+            suite,
+            name,
+            self.stress,
+            self.attempt,
+            false,
+        );
+    }
+
+    pub(crate) fn has_atf_failure(&self, suite: &str, name: &str) -> Option<bool> {
+        has_atf_failure(
+            &self.dir,
+            &self.binary_id,
+            &self.module,
+            suite,
+            name,
+            self.stress,
+            self.attempt,
+        )
     }
 
     pub(crate) fn observe(&mut self, suite: &str, status: Status) {
@@ -416,6 +529,7 @@ impl Member {
             dir: self.dir,
             runner: self.runner,
             lock: self.lock,
+            cache: self.cache,
             runtime_id: self.runtime_id,
             context: self.context,
             start: self.start,
@@ -467,6 +581,7 @@ pub(crate) struct Finalizer {
     runner: Option<ProcessId>,
     /// The lock when this process took it at the start of the run.
     lock: Option<File>,
+    cache: Option<ReadCache>,
     /// The runtime id of this process, so its container events match its tests.
     runtime_id: String,
     /// The context of this process, used when `context.json` is missing.
@@ -497,7 +612,13 @@ impl Finalizer {
             debug!("nextest: no journals, nothing to report");
         } else {
             let context = read_context(&self.dir).unwrap_or_else(|| self.context.clone());
-            let folded = fold(&journals, self.own());
+            let mut folded = fold(&journals, self.own());
+            if let Some(faulty) = read_efd_faulty(&self.dir) {
+                folded.session.faulty = faulty && folded.session.early_flake_detection;
+                for module in &mut folded.modules {
+                    module.faulty = faulty && module.early_flake_detection;
+                }
+            }
             self.send(&context, &folded);
         }
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -567,7 +688,7 @@ impl Finalizer {
             let provider = format!("provider:{}", context.provider);
             telemetry.count("test_session", &[provider.as_str()]);
         }
-        let transport = match Transport::new(&config, None) {
+        let transport = match Transport::new(&config, self.cache.clone()) {
             Ok(transport) => Some(transport),
             Err(error) => {
                 warn!("nextest: test results will not be sent to Datadog: {error}");
@@ -1103,6 +1224,585 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     })
 }
 
+/// Coordination key for a test inside a `cargo nextest run`: includes
+/// `NEXTEST_BINARY_ID` so library and binary targets with the same crate name
+/// and test name never collide in ATR, EFD, or Attempt to Fix state.
+type SharedTestKey = (String, String, String, String);
+type AtrKey = (String, String, String, String, Option<u64>);
+
+#[derive(Default, Serialize, Deserialize)]
+struct EfdState {
+    total: usize,
+    new_tests: usize,
+    #[serde(default)]
+    threshold: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EfdDirty {
+    threshold: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EfdKeyEntry {
+    key: SharedTestKey,
+    is_new: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct AtrState {
+    admitted: BTreeSet<AtrKey>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AtfKeyEntry {
+    key: SharedTestKey,
+    stress: Option<u64>,
+    #[serde(default)]
+    passed_attempts: BTreeSet<u32>,
+    #[serde(default)]
+    failed_attempts: BTreeSet<u32>,
+}
+
+/// Combines EFD faulty-session thresholds across registrations using the
+/// strictest (minimum) threshold so the final verdict is independent of
+/// registration order and unaffected by retries.
+fn merge_efd_threshold(existing: Option<f64>, incoming: f64) -> f64 {
+    match existing {
+        Some(current) => current.min(incoming),
+        None => incoming,
+    }
+}
+
+/// Evaluates the EFD faulty-session threshold against the tests registered so
+/// far. Under `cargo nextest`, each test runs in its own child process without
+/// receiving the full selected test set or total selected count ahead of time,
+/// so incremental shared-session tracking plus finalization recalculation in
+/// `read_efd_faulty` is the best achievable approximation within nextest's
+/// process-per-test protocol.
+fn is_efd_faulty(total: usize, new_count: usize, threshold: f64) -> bool {
+    new_count > EFD_MIN_NEW_TESTS_FOR_FAULTY && (new_count as f64 * 100.0 / total.max(1) as f64) > threshold
+}
+
+fn efd_key_bucket_path(dir: &Path, key: &SharedTestKey) -> PathBuf {
+    let hi = derived_id(&["efd-key-hi", &key.0, &key.1, &key.2, &key.3]);
+    let lo = derived_id(&["efd-key-lo", &key.0, &key.1, &key.2, &key.3]);
+    let hex = format!("{hi:016x}{lo:016x}");
+    dir.join(EFD_KEYS_DIR)
+        .join(&hex[..2])
+        .join(format!("{}.json", &hex[2..]))
+}
+
+fn atf_key_bucket_path(dir: &Path, key: &SharedTestKey, stress: Option<u64>) -> PathBuf {
+    let stress_part = stress.map_or_else(String::new, |s| s.to_string());
+    let hi = derived_id(&["atf-key-hi", &key.0, &key.1, &key.2, &key.3, &stress_part]);
+    let lo = derived_id(&["atf-key-lo", &key.0, &key.1, &key.2, &key.3, &stress_part]);
+    let hex = format!("{hi:016x}{lo:016x}");
+    dir.join(ATF_DIR).join(&hex[..2]).join(format!("{}.json", &hex[2..]))
+}
+
+/// Rebuilds `efd.json` from the per-key deduplication buckets after an
+/// interrupted update left `efd.dirty` behind. Caller must hold `EFD_LOCK`.
+fn recover_efd_state(dir: &Path, state_path: &Path, dirty_path: &Path) -> std::io::Result<EfdState> {
+    let existing_threshold = read_state_file::<EfdState>(state_path)
+        .ok()
+        .and_then(|state| state.threshold);
+    let dirty_threshold = std::fs::read(dirty_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<EfdDirty>(&bytes).ok())
+        .map(|dirty| dirty.threshold);
+    let mut total = 0usize;
+    let mut new_tests = 0usize;
+    let keys_dir = dir.join(EFD_KEYS_DIR);
+    match std::fs::read_dir(&keys_dir) {
+        Ok(shards) => {
+            for shard in shards {
+                let shard = shard?;
+                if !shard.file_type()?.is_dir() {
+                    continue;
+                }
+                for entry in std::fs::read_dir(shard.path())? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with('.') || !name.ends_with(".json") {
+                        continue;
+                    }
+                    let bucket: Vec<EfdKeyEntry> = read_state_file(&entry.path())?;
+                    total += bucket.len();
+                    new_tests += bucket.iter().filter(|item| item.is_new).count();
+                }
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let threshold = match (existing_threshold, dirty_threshold) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let state = EfdState {
+        total,
+        new_tests,
+        threshold,
+    };
+    write_json(state_path, &state)?;
+    let _ = std::fs::remove_file(dirty_path);
+    Ok(state)
+}
+
+/// Evaluates the final session-wide EFD faulty-session state from the
+/// deduplicated counts recorded across the run. Returns `None` when no EFD
+/// state was recorded so callers fall back to journal flags.
+fn read_efd_faulty(dir: &Path) -> Option<bool> {
+    let path = dir.join(EFD_STATE);
+    let dirty_path = dir.join(EFD_DIRTY);
+    let state: EfdState = if dirty_path.exists() {
+        let _lock = CounterLock::acquire(&dir.join(EFD_LOCK), COUNTER_LOCK_TIMEOUT).ok()?;
+        if dirty_path.exists() {
+            recover_efd_state(dir, &path, &dirty_path).ok()?
+        } else {
+            let bytes = std::fs::read(&path).ok()?;
+            serde_json::from_slice(&bytes).ok()?
+        }
+    } else {
+        let bytes = std::fs::read(&path).ok()?;
+        serde_json::from_slice(&bytes).ok()?
+    };
+    let threshold = state.threshold?;
+    Some(is_efd_faulty(state.total, state.new_tests, threshold))
+}
+
+/// Coordinates EFD faulty-session detection across all test processes of one
+/// nextest run, deduplicating tests by `(binary_id, module, suite, name)` in
+/// O(1) incremental state per test (fixed-size counter file plus per-key hash
+/// bucket files, avoiding quadratic history rewrites).
+///
+/// `cargo nextest` runs each selected test in its own process and does not
+/// expose the full selected test set or total test count to child processes
+/// (and spawning a nested `cargo nextest list` from a test process is unsafe
+/// under Cargo locks and arbitrary CLI/archive/partition flags). Each process
+/// therefore evaluates the ratio online against tests registered so far without
+/// permanent latching, so EFD recovers once known tests register, and
+/// `Finalizer::run` computes the final session/module `faulty` state from the
+/// complete deduplicated counts.
+///
+/// Returns `None` on I/O or lock errors so callers degrade cleanly.
+fn update_efd_state(
+    dir: &Path,
+    binary_id: &str,
+    module: &str,
+    tests: &[(TestId, bool)],
+    threshold: f64,
+) -> Option<bool> {
+    update_efd_state_with_timeout(dir, binary_id, module, tests, threshold, COUNTER_LOCK_TIMEOUT)
+}
+
+fn update_efd_state_with_timeout(
+    dir: &Path,
+    binary_id: &str,
+    module: &str,
+    tests: &[(TestId, bool)],
+    threshold: f64,
+    timeout: Duration,
+) -> Option<bool> {
+    let _lock = match CounterLock::acquire(&dir.join(EFD_LOCK), timeout) {
+        Ok(lock) => lock,
+        Err(error) => {
+            debug!("nextest: could not lock EFD state: {error}");
+            return None;
+        }
+    };
+    let path = dir.join(EFD_STATE);
+    let dirty_path = dir.join(EFD_DIRTY);
+    let mut state: EfdState = if dirty_path.exists() {
+        match recover_efd_state(dir, &path, &dirty_path) {
+            Ok(state) => state,
+            Err(error) => {
+                debug!("nextest: could not recover EFD state: {error}");
+                return None;
+            }
+        }
+    } else {
+        match read_state_file(&path) {
+            Ok(state) => state,
+            Err(error) => {
+                debug!("nextest: could not read EFD state: {error}");
+                return None;
+            }
+        }
+    };
+    let effective_threshold = merge_efd_threshold(state.threshold, threshold);
+    let mut changed = state.threshold != Some(effective_threshold);
+    state.threshold = Some(effective_threshold);
+    let mut buckets: BTreeMap<PathBuf, Vec<EfdKeyEntry>> = BTreeMap::new();
+    let mut dirty_buckets: BTreeSet<PathBuf> = BTreeSet::new();
+    for ((suite, name), is_new) in tests {
+        let key = (binary_id.to_string(), module.to_string(), suite.clone(), name.clone());
+        let bucket_path = efd_key_bucket_path(dir, &key);
+        let bucket = match buckets.entry(bucket_path.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let loaded: Vec<EfdKeyEntry> = match read_state_file(&bucket_path) {
+                    Ok(bucket) => bucket,
+                    Err(error) => {
+                        debug!("nextest: could not read EFD key bucket: {error}");
+                        return None;
+                    }
+                };
+                entry.insert(loaded)
+            }
+        };
+        if let Some(existing) = bucket.iter_mut().find(|entry| entry.key == key) {
+            if *is_new && !existing.is_new {
+                existing.is_new = true;
+                state.new_tests += 1;
+                changed = true;
+                dirty_buckets.insert(bucket_path);
+            }
+        } else {
+            bucket.push(EfdKeyEntry { key, is_new: *is_new });
+            state.total += 1;
+            if *is_new {
+                state.new_tests += 1;
+            }
+            changed = true;
+            dirty_buckets.insert(bucket_path);
+        }
+    }
+    if !dirty_buckets.is_empty() {
+        // Mark the counters dirty before mutating any bucket so an exit or I/O
+        // failure between bucket writes and `efd.json` is detected and
+        // recovered on the next registration or at finalization.
+        if let Err(error) = write_json(
+            &dirty_path,
+            &EfdDirty {
+                threshold: effective_threshold,
+            },
+        ) {
+            debug!("nextest: could not write EFD dirty marker: {error}");
+            return None;
+        }
+        for bucket_path in &dirty_buckets {
+            if let Some(parent) = bucket_path.parent() {
+                if let Err(error) =
+                    read_cache::create_dir(&dir.join(EFD_KEYS_DIR)).and_then(|()| read_cache::create_dir(parent))
+                {
+                    debug!("nextest: could not create EFD key directory: {error}");
+                    return None;
+                }
+            }
+            if let Err(error) = write_json(bucket_path, &buckets[bucket_path]) {
+                debug!("nextest: could not write EFD key bucket: {error}");
+                return None;
+            }
+        }
+        if let Err(error) = write_json(&path, &state) {
+            debug!("nextest: could not write EFD state: {error}");
+            return None;
+        }
+        let _ = std::fs::remove_file(&dirty_path);
+    } else if changed || !path.exists() {
+        if let Err(error) = write_json(&path, &state) {
+            debug!("nextest: could not write EFD state: {error}");
+            return None;
+        }
+    }
+    Some(is_efd_faulty(state.total, state.new_tests, effective_threshold))
+}
+
+/// Reserves one unit of the session-wide ATR total retry budget across all
+/// test processes of one nextest run, charging each distinct `(binary_id,
+/// module, suite, name, stress)` at most once across runner attempts within
+/// the same stress iteration while charging separate stress iterations
+/// independently. Returns `None` on I/O or lock errors so callers degrade
+/// cleanly.
+fn admit_atr_budget(
+    dir: &Path,
+    binary_id: &str,
+    module: &str,
+    test: &TestId,
+    stress: Option<u64>,
+    budget: u32,
+) -> Option<bool> {
+    admit_atr_budget_with_timeout(dir, binary_id, module, test, stress, budget, COUNTER_LOCK_TIMEOUT)
+}
+
+fn admit_atr_budget_with_timeout(
+    dir: &Path,
+    binary_id: &str,
+    module: &str,
+    test: &TestId,
+    stress: Option<u64>,
+    budget: u32,
+    timeout: Duration,
+) -> Option<bool> {
+    if budget == 0 {
+        return Some(false);
+    }
+    let _lock = match CounterLock::acquire(&dir.join(ATR_LOCK), timeout) {
+        Ok(lock) => lock,
+        Err(error) => {
+            debug!("nextest: could not lock ATR budget: {error}");
+            return None;
+        }
+    };
+    let path = dir.join(ATR_STATE);
+    let mut state: AtrState = match read_state_file(&path) {
+        Ok(state) => state,
+        Err(error) => {
+            debug!("nextest: could not read ATR budget: {error}");
+            return None;
+        }
+    };
+    let key = (
+        binary_id.to_string(),
+        module.to_string(),
+        test.0.clone(),
+        test.1.clone(),
+        stress,
+    );
+    if state.admitted.contains(&key) {
+        return Some(true);
+    }
+    if state.admitted.len() >= budget as usize {
+        return Some(false);
+    }
+    state.admitted.insert(key);
+    if let Err(error) = write_json(&path, &state) {
+        debug!("nextest: could not write ATR budget: {error}");
+        return None;
+    }
+    Some(true)
+}
+
+/// Records the outcome of a scheduled retryable test for `attempt` in a
+/// per-test bucket file (independently of whether Attempt to Fix was active on
+/// that attempt) so subsequent nextest runner retries can determine whether any
+/// earlier attempt failed or aborted before passing without scanning the run's
+/// journals.
+#[allow(clippy::too_many_arguments)]
+fn record_atf_outcome(
+    dir: &Path,
+    binary_id: &str,
+    module: &str,
+    suite: &str,
+    name: &str,
+    stress: Option<u64>,
+    attempt: u32,
+    passed: bool,
+) {
+    if attempt == 0 {
+        return;
+    }
+    let _lock = match CounterLock::acquire(&dir.join(ATF_LOCK), COUNTER_LOCK_TIMEOUT) {
+        Ok(lock) => lock,
+        Err(error) => {
+            debug!("nextest: could not lock ATF outcome state: {error}");
+            return;
+        }
+    };
+    let key = (
+        binary_id.to_string(),
+        module.to_string(),
+        suite.to_string(),
+        name.to_string(),
+    );
+    let bucket_path = atf_key_bucket_path(dir, &key, stress);
+    let mut bucket: Vec<AtfKeyEntry> = match read_state_file(&bucket_path) {
+        Ok(bucket) => bucket,
+        Err(error) => {
+            debug!("nextest: could not read ATF outcome bucket: {error}");
+            return;
+        }
+    };
+    let entry = match bucket.iter_mut().find(|e| e.key == key && e.stress == stress) {
+        Some(entry) => entry,
+        None => {
+            bucket.push(AtfKeyEntry {
+                key,
+                stress,
+                passed_attempts: BTreeSet::new(),
+                failed_attempts: BTreeSet::new(),
+            });
+            bucket.last_mut().expect("just pushed")
+        }
+    };
+    let changed = if passed {
+        !entry.failed_attempts.contains(&attempt) && entry.passed_attempts.insert(attempt)
+    } else {
+        entry.passed_attempts.remove(&attempt) | entry.failed_attempts.insert(attempt)
+    };
+    if changed {
+        if let Some(parent) = bucket_path.parent() {
+            if let Err(error) = read_cache::create_dir(&dir.join(ATF_DIR)).and_then(|()| read_cache::create_dir(parent))
+            {
+                debug!("nextest: could not create ATF outcome directory: {error}");
+                return;
+            }
+        }
+        if let Err(error) = write_json(&bucket_path, &bucket) {
+            debug!("nextest: could not write ATF outcome bucket: {error}");
+        }
+    }
+}
+
+/// Returns whether `(binary_id, module, suite, name, stress)` had a failure or
+/// did not record a passing outcome on any earlier attempt (`1..attempt`).
+/// Reads only this test's per-key bucket file in O(1) disk I/O.
+fn has_atf_failure(
+    dir: &Path,
+    binary_id: &str,
+    module: &str,
+    suite: &str,
+    name: &str,
+    stress: Option<u64>,
+    attempt: u32,
+) -> Option<bool> {
+    if attempt <= 1 {
+        return Some(false);
+    }
+    let _lock = match CounterLock::acquire(&dir.join(ATF_LOCK), COUNTER_LOCK_TIMEOUT) {
+        Ok(lock) => lock,
+        Err(error) => {
+            debug!("nextest: could not lock ATF outcome state: {error}");
+            return None;
+        }
+    };
+    let key = (
+        binary_id.to_string(),
+        module.to_string(),
+        suite.to_string(),
+        name.to_string(),
+    );
+    let bucket_path = atf_key_bucket_path(dir, &key, stress);
+    let bucket: Vec<AtfKeyEntry> = match read_state_file(&bucket_path) {
+        Ok(bucket) => bucket,
+        Err(error) => {
+            debug!("nextest: could not read ATF outcome bucket: {error}");
+            return None;
+        }
+    };
+    let Some(entry) = bucket.iter().find(|e| e.key == key && e.stress == stress) else {
+        // No earlier attempt recorded a pass (e.g. attempt 1 timed out or was
+        // killed before the scheduled test finished).
+        return Some(true);
+    };
+    let had_failure = (1..attempt)
+        .any(|earlier| entry.failed_attempts.contains(&earlier) || !entry.passed_attempts.contains(&earlier));
+    Some(had_failure)
+}
+
+fn read_state_file<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> std::io::Result<T> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Short-lived exclusive file lock for cross-process counter updates in the
+/// nextest run directory. Uses kernel `flock` on Unix (automatically released
+/// if a process dies) and an exclusive lock file with stale recovery elsewhere.
+struct CounterLock {
+    #[cfg(unix)]
+    _file: File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl CounterLock {
+    #[cfg(unix)]
+    fn acquire(path: &Path, timeout: Duration) -> std::io::Result<CounterLock> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        let started = Instant::now();
+        let mut backoff = COUNTER_LOCK_INITIAL_BACKOFF;
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(CounterLock { _file: file });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() != ErrorKind::WouldBlock {
+                return Err(error);
+            }
+            let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "timed out waiting for counter lock",
+                ));
+            };
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "timed out waiting for counter lock",
+                ));
+            }
+            std::thread::sleep(backoff.min(remaining));
+            backoff = (backoff * 2).min(COUNTER_LOCK_MAX_BACKOFF);
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn acquire(path: &Path, timeout: Duration) -> std::io::Result<CounterLock> {
+        let started = Instant::now();
+        let mut backoff = COUNTER_LOCK_INITIAL_BACKOFF;
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(_file) => {
+                    return Ok(CounterLock {
+                        path: path.to_path_buf(),
+                    });
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(path)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age > COUNTER_LOCK_STALE_AFTER);
+                    if stale {
+                        let _ = std::fs::remove_file(path);
+                        continue;
+                    }
+                    let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                        return Err(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            "timed out waiting for counter lock",
+                        ));
+                    };
+                    if remaining.is_zero() {
+                        return Err(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            "timed out waiting for counter lock",
+                        ));
+                    }
+                    std::thread::sleep(backoff.min(remaining));
+                    backoff = (backoff * 2).min(COUNTER_LOCK_MAX_BACKOFF);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for CounterLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 fn cleanup_stale(root: &Path) {
     cleanup_stale_within(root, CLEANUP_MAX_DURATION);
 }
@@ -1160,7 +1860,6 @@ struct Folded {
 struct FoldedSuite {
     module: String,
     name: String,
-    service: String,
     working_directory: String,
     start: i64,
     end: i64,
@@ -1171,8 +1870,6 @@ struct FoldedSuite {
 
 struct FoldedContainer {
     module: Option<String>,
-    /// The service of the package, `None` on the session, which keeps the service of the run.
-    service: Option<String>,
     working_directory: String,
     start: i64,
     end: i64,
@@ -1208,7 +1905,6 @@ fn fold(journals: &[Journal], own: OwnSession<'_>) -> Folded {
 
     let mut session = FoldedContainer {
         module: None,
-        service: None,
         working_directory: String::new(),
         start: 0,
         end: 0,
@@ -1251,7 +1947,6 @@ fn fold(journals: &[Journal], own: OwnSession<'_>) -> Folded {
             .entry(journal.module.clone())
             .or_insert_with(|| FoldedContainer {
                 module: Some(journal.module.clone()),
-                service: Some(journal.service.clone()),
                 working_directory: journal.working_directory.clone(),
                 start: journal.start,
                 end,
@@ -1270,7 +1965,6 @@ fn fold(journals: &[Journal], own: OwnSession<'_>) -> Folded {
                 .or_insert_with(|| FoldedSuite {
                     module: journal.module.clone(),
                     name: suite.name.clone(),
-                    service: journal.service.clone(),
                     working_directory: journal.working_directory.clone(),
                     start: suite.start,
                     end: suite_end,
@@ -1375,7 +2069,7 @@ fn emit(run_id: &str, context: &Context, folded: &Folded) -> Vec<Span> {
             Kind::Suite,
             "libtest.test_suite",
             &resource,
-            &suite.service,
+            &context.service,
             suite.start,
         );
         span.session_id = session_id;
@@ -1405,7 +2099,7 @@ fn emit(run_id: &str, context: &Context, folded: &Folded) -> Vec<Span> {
             Kind::Module,
             "libtest.test_module",
             &resource,
-            module.service.as_deref().unwrap_or(&context.service),
+            &context.service,
             module.start,
         );
         span.session_id = session_id;
@@ -1665,6 +2359,7 @@ mod tests {
             run_env("0b8a2f6e-4f3e-4f0a-9a1e-9d6c7b3f2a10"),
             None,
             session_info(5),
+            None,
         )
     }
 
@@ -2062,9 +2757,9 @@ mod tests {
     }
 
     #[test]
-    fn a_package_keeps_its_service_on_its_suites_and_its_module() {
-        // Two packages of one workspace, each with the service of its package
-        // because the run sets neither DD_SERVICE nor a repository URL.
+    fn suites_and_modules_share_the_session_service() {
+        // Two packages of one workspace must emit the same session service on
+        // every suite, module, and session event so the session fingerprint matches.
         let dir = temp_dir("services");
         let member = |module: &str, service: &str, test: &str| {
             let mut session = session_info(10);
@@ -2086,12 +2781,16 @@ mod tests {
                 source_file: None,
                 codeowners: None,
             };
-            Member::open(&dir, run, None, session)
-                .unwrap()
-                .finish(20, vec![suite], true, false)
+            let member = Member::open(&dir, run, None, session, None).unwrap();
+            assert_eq!(
+                member.service(),
+                "workspace-service",
+                "member must adopt the published run service before emitting test spans"
+            );
+            member.finish(20, vec![suite], true, false)
         };
         let run_dir = {
-            let _first = member("a", "package-a", "one");
+            let _first = member("a", "workspace-service", "one");
             let _second = member("b", "package-b", "two");
             dir.join("0b8a2f6e-4f3e-4f0a-9a1e-9d6c7b3f2a10")
         };
@@ -2099,23 +2798,534 @@ mod tests {
         let context = read_context(&run_dir).unwrap();
         let folded = fold_run(&read_journals(&run_dir));
         let spans = emit("run", &context, &folded);
-        let service_of = |kind: Kind, module: &str| -> String {
-            spans
-                .iter()
-                .find(|span| span.kind == kind && span.meta.get("test.module").map(String::as_str) == Some(module))
-                .unwrap()
-                .service
-                .clone()
-        };
+        for span in &spans {
+            assert_eq!(
+                span.service, "workspace-service",
+                "every container span must match the session service"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        for (module, package) in [("a", "package-a"), ("b", "package-b")] {
-            assert_eq!(service_of(Kind::Suite, module), package);
-            assert_eq!(service_of(Kind::Module, module), package);
+    #[test]
+    fn derives_workspace_service_from_workspace_root() {
+        let dir = temp_dir("workspace-svc");
+        let workspace = dir.join("my-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        assert_eq!(
+            workspace_service_from(workspace.to_str()).as_deref(),
+            Some("my-workspace")
+        );
+        assert_eq!(workspace_service_from(None), None);
+        assert_eq!(workspace_service_from(Some("   ")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_atr_budget_enforces_exact_limit_under_concurrency() {
+        let dir = temp_dir("atr-budget-concurrent");
+        let budget = 7u32;
+        let workers = 32usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
+        let admitted = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        std::thread::scope(|scope| {
+            for idx in 0..workers {
+                let dir = dir.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                let admitted = std::sync::Arc::clone(&admitted);
+                scope.spawn(move || {
+                    let test = ("suite".to_string(), format!("test_{idx}"));
+                    barrier.wait();
+                    if admit_atr_budget(&dir, "pkg::lib", "pkg", &test, None, budget) == Some(true) {
+                        admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            admitted.load(std::sync::atomic::Ordering::SeqCst),
+            budget,
+            "exactly `budget` concurrent callers must be admitted"
+        );
+        assert_eq!(
+            admit_atr_budget(
+                &dir,
+                "pkg::lib",
+                "pkg",
+                &("suite".to_string(), "extra".to_string()),
+                None,
+                budget
+            ),
+            Some(false)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_atr_budget_charges_each_test_once_across_attempts() {
+        let dir = temp_dir("atr-budget-dedup");
+        let first = ("suite".to_string(), "flaky_a".to_string());
+        let second = ("suite".to_string(), "flaky_b".to_string());
+        let third = ("suite".to_string(), "flaky_c".to_string());
+        // Budget of 2: first test admitted on attempt 1 and again on attempt 2
+        // must still only consume 1 slot, leaving room for the second test.
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &first, None, 2), Some(true));
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &first, None, 2), Some(true));
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &second, None, 2), Some(true));
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &third, None, 2), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_atr_budget_charges_each_stress_iteration_separately() {
+        let dir = temp_dir("atr-budget-stress");
+        let test = ("suite".to_string(), "flaky_stress".to_string());
+        // Budget of 1: iteration 1 is admitted and shares its admission across
+        // nextest retries within iteration 1, while iteration 2 must not reuse
+        // iteration 1's slot.
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &test, Some(1), 1), Some(true));
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &test, Some(1), 1), Some(true));
+        assert_eq!(
+            admit_atr_budget(&dir, "pkg::lib", "pkg", &test, Some(2), 1),
+            Some(false)
+        );
+
+        // Budget of 2: iterations 1 and 2 each consume one slot, exhausting
+        // the budget before iteration 3.
+        let dir2 = temp_dir("atr-budget-stress-2");
+        assert_eq!(
+            admit_atr_budget(&dir2, "pkg::lib", "pkg", &test, Some(1), 2),
+            Some(true)
+        );
+        assert_eq!(
+            admit_atr_budget(&dir2, "pkg::lib", "pkg", &test, Some(2), 2),
+            Some(true)
+        );
+        assert_eq!(
+            admit_atr_budget(&dir2, "pkg::lib", "pkg", &test, Some(3), 2),
+            Some(false)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn shared_atr_budget_handles_zero_and_degrades_on_io_error() {
+        let dir = temp_dir("atr-budget-edge");
+        let test = ("suite".to_string(), "t".to_string());
+        assert_eq!(admit_atr_budget(&dir, "pkg::lib", "pkg", &test, None, 0), Some(false));
+        // Pointing at a non-existent directory degrades cleanly without panicking.
+        assert_eq!(
+            admit_atr_budget(&dir.join("missing"), "pkg::lib", "pkg", &test, None, 5),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_efd_state_triggers_faulty_session_across_concurrent_processes() {
+        let dir = temp_dir("efd-faulty-concurrent");
+        let workers = 40usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
+        let faulty_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for idx in 0..workers {
+                let dir = dir.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                let faulty_seen = std::sync::Arc::clone(&faulty_seen);
+                scope.spawn(move || {
+                    let test = (("suite".to_string(), format!("new_{idx}")), true);
+                    barrier.wait();
+                    if update_efd_state(&dir, "pkg::lib", "pkg", &[test], 30.0) == Some(true) {
+                        faulty_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        // First 30 new tests are below the >30 guard; the 31st through 40th trigger/observe faulty.
+        assert_eq!(
+            faulty_seen.load(std::sync::atomic::Ordering::SeqCst),
+            workers - EFD_MIN_NEW_TESTS_FOR_FAULTY
+        );
+        assert_eq!(read_efd_faulty(&dir), Some(true));
+        // efd.json stays O(1) fixed-size counters instead of serializing the full history.
+        let efd_bytes = std::fs::read(dir.join(EFD_STATE)).unwrap();
+        assert!(
+            efd_bytes.len() < 128,
+            "efd.json must store incremental counters only, got {} bytes",
+            efd_bytes.len()
+        );
+        // Pointing at a non-existent directory degrades cleanly without panicking.
+        assert_eq!(
+            update_efd_state(
+                &dir.join("missing"),
+                "pkg::lib",
+                "pkg",
+                &[(("suite".to_string(), "x".to_string()), true)],
+                30.0
+            ),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_efd_state_deduplicates_extra_tests_and_does_not_permanently_latch() {
+        let dir = temp_dir("efd-dedup-and-unlatch");
+        let extra = (("suite".to_string(), "shared_extra_new".to_string()), true);
+        // 31 known scheduled tests each also running the same new extra test
+        // must only count 1 distinct new test out of 32 total (never faulty).
+        for idx in 0..31 {
+            let known = (("suite".to_string(), format!("known_{idx}")), false);
+            assert_eq!(
+                update_efd_state(&dir, "pkg::lib", "pkg", &[known, extra.clone()], 30.0),
+                Some(false)
+            );
+        }
+        assert_eq!(read_efd_faulty(&dir), Some(false));
+
+        // In a fresh run, 31 new tests starting before 100 known tests trigger
+        // faulty transiently, yet once the 100 known tests register (31/131 =
+        // 23.7% <= 30%), subsequent checks and the final session state recover.
+        let dir2 = temp_dir("efd-unlatch");
+        for idx in 0..31 {
+            let t = (("suite".to_string(), format!("new_{idx}")), true);
+            let faulty = update_efd_state(&dir2, "pkg::lib", "pkg", &[t], 30.0).unwrap();
+            assert_eq!(faulty, idx == 30);
+        }
+        for idx in 0..100 {
+            let t = (("suite".to_string(), format!("known_{idx}")), false);
+            let _ = update_efd_state(&dir2, "pkg::lib", "pkg", &[t], 30.0).unwrap();
         }
         assert_eq!(
-            spans.last().unwrap().service,
-            "package-a",
-            "the session keeps the service of the run context"
+            update_efd_state(
+                &dir2,
+                "pkg::lib",
+                "pkg",
+                &[(("suite".to_string(), "new_31".to_string()), true)],
+                30.0
+            ),
+            Some(false),
+            "32 / 132 = 24.2% <= 30% must not stay permanently disabled"
+        );
+        assert_eq!(read_efd_faulty(&dir2), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn shared_efd_state_recovers_after_interrupted_write_between_bucket_and_state() {
+        let dir = temp_dir("efd-recovery");
+        // Register 30 new tests cleanly (just below the >30 faulty-session guard).
+        for idx in 0..30 {
+            let t = (("suite".to_string(), format!("new_{idx}")), true);
+            assert_eq!(update_efd_state(&dir, "pkg::lib", "pkg", &[t], 30.0), Some(false));
+        }
+        assert_eq!(read_efd_faulty(&dir), Some(false));
+
+        // Simulate an agent exiting after writing `efd.dirty` and the 31st new
+        // test's bucket, before updating `efd.json`.
+        let key31 = (
+            "pkg::lib".to_string(),
+            "pkg".to_string(),
+            "suite".to_string(),
+            "new_30".to_string(),
+        );
+        let bucket_path = efd_key_bucket_path(&dir, &key31);
+        read_cache::create_dir(&dir.join(EFD_KEYS_DIR)).unwrap();
+        read_cache::create_dir(bucket_path.parent().unwrap()).unwrap();
+        write_json(&dir.join(EFD_DIRTY), &EfdDirty { threshold: 30.0 }).unwrap();
+        write_json(
+            &bucket_path,
+            &vec![EfdKeyEntry {
+                key: key31,
+                is_new: true,
+            }],
+        )
+        .unwrap();
+
+        // Retrying the exact same 31st new test must recover the lost count
+        // (31/31 -> faulty) without double-counting and remove the dirty marker.
+        assert_eq!(
+            update_efd_state(
+                &dir,
+                "pkg::lib",
+                "pkg",
+                &[(("suite".to_string(), "new_30".to_string()), true)],
+                30.0
+            ),
+            Some(true)
+        );
+        assert!(!dir.join(EFD_DIRTY).exists(), "recovery must clear the dirty marker");
+        let recovered: EfdState = read_state_file(&dir.join(EFD_STATE)).unwrap();
+        assert_eq!(recovered.total, 31);
+        assert_eq!(recovered.new_tests, 31);
+
+        // Finalization must also recover if the very last process in the run
+        // crashed after writing a bucket and before writing `efd.json`.
+        let dir2 = temp_dir("efd-recovery-finalizer");
+        for idx in 0..30 {
+            let t = (("suite".to_string(), format!("new_{idx}")), true);
+            assert_eq!(update_efd_state(&dir2, "pkg::lib", "pkg", &[t], 30.0), Some(false));
+        }
+        let key_last = (
+            "pkg::lib".to_string(),
+            "pkg".to_string(),
+            "suite".to_string(),
+            "new_last".to_string(),
+        );
+        let last_bucket = efd_key_bucket_path(&dir2, &key_last);
+        read_cache::create_dir(last_bucket.parent().unwrap()).unwrap();
+        write_json(&dir2.join(EFD_DIRTY), &EfdDirty { threshold: 30.0 }).unwrap();
+        write_json(
+            &last_bucket,
+            &vec![EfdKeyEntry {
+                key: key_last,
+                is_new: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(read_efd_faulty(&dir2), Some(true));
+        assert!(!dir2.join(EFD_DIRTY).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn shared_efd_threshold_is_independent_of_registration_order() {
+        let dir_strict_first = temp_dir("efd-threshold-strict-first");
+        let dir_loose_first = temp_dir("efd-threshold-loose-first");
+
+        let register_group = |dir: &Path, binary_id: &str, new_count: usize, known_count: usize, threshold: f64| {
+            let mut batch = Vec::with_capacity(new_count + known_count);
+            for i in 0..new_count {
+                batch.push((("suite".to_string(), format!("{binary_id}_new_{i}")), true));
+            }
+            for i in 0..known_count {
+                batch.push((("suite".to_string(), format!("{binary_id}_known_{i}")), false));
+            }
+            update_efd_state(dir, binary_id, "pkg", &batch, threshold)
+        };
+
+        // 40 new tests out of 100 total (40%) with thresholds 30% and 60%.
+        // Both registration orders must settle on the strictest threshold (30%)
+        // and produce faulty == true.
+        register_group(&dir_strict_first, "repo_a", 20, 30, 30.0);
+        register_group(&dir_strict_first, "repo_b", 20, 30, 60.0);
+        // A retry from the looser threshold that adds no new tests must not flip it.
+        let retry_test = (("suite".to_string(), "repo_b_known_0".to_string()), false);
+        assert_eq!(
+            update_efd_state(
+                &dir_strict_first,
+                "repo_b",
+                "pkg",
+                std::slice::from_ref(&retry_test),
+                60.0
+            ),
+            Some(true)
+        );
+        assert_eq!(read_efd_faulty(&dir_strict_first), Some(true));
+
+        register_group(&dir_loose_first, "repo_b", 20, 30, 60.0);
+        register_group(&dir_loose_first, "repo_a", 20, 30, 30.0);
+        assert_eq!(
+            update_efd_state(
+                &dir_loose_first,
+                "repo_b",
+                "pkg",
+                std::slice::from_ref(&retry_test),
+                60.0
+            ),
+            Some(true)
+        );
+        assert_eq!(read_efd_faulty(&dir_loose_first), Some(true));
+
+        let state_a: EfdState = read_state_file(&dir_strict_first.join(EFD_STATE)).unwrap();
+        let state_b: EfdState = read_state_file(&dir_loose_first.join(EFD_STATE)).unwrap();
+        assert_eq!(state_a.threshold, Some(30.0));
+        assert_eq!(state_b.threshold, Some(30.0));
+
+        // Crash recovery must also keep the minimum across efd.json and efd.dirty.
+        write_json(
+            &dir_loose_first.join(EFD_STATE),
+            &EfdState {
+                total: 100,
+                new_tests: 40,
+                threshold: Some(60.0),
+            },
+        )
+        .unwrap();
+        write_json(&dir_loose_first.join(EFD_DIRTY), &EfdDirty { threshold: 30.0 }).unwrap();
+        assert_eq!(read_efd_faulty(&dir_loose_first), Some(true));
+        let recovered: EfdState = read_state_file(&dir_loose_first.join(EFD_STATE)).unwrap();
+        assert_eq!(recovered.threshold, Some(30.0));
+
+        let _ = std::fs::remove_dir_all(&dir_strict_first);
+        let _ = std::fs::remove_dir_all(&dir_loose_first);
+    }
+
+    #[test]
+    fn shared_atf_outcomes_track_per_test_and_per_attempt_identity() {
+        let dir = temp_dir("atf-outcomes");
+        // Attempt 1 never has a prior failure.
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "scheduled", None, 1),
+            Some(false)
+        );
+        // If attempt 1 recorded a pass, attempt 2 sees no prior failure even if
+        // an unrelated test failed or an incomplete journal exists in the dir.
+        record_atf_outcome(&dir, "pkg::lib", "pkg", "suite", "scheduled", None, 1, true);
+        record_atf_outcome(&dir, "pkg::lib", "pkg", "suite", "extra", None, 1, false);
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "scheduled", None, 2),
+            Some(false)
+        );
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "extra", None, 2),
+            Some(true)
+        );
+        // If attempt 1 never recorded a pass (e.g. timed out / killed), attempt 2
+        // infers a prior failure.
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "timed_out", None, 2),
+            Some(true)
+        );
+        // A failure on attempt 1 cannot be cleared by a pass on attempt 2.
+        record_atf_outcome(&dir, "pkg::lib", "pkg", "suite", "flaky", None, 1, false);
+        record_atf_outcome(&dir, "pkg::lib", "pkg", "suite", "flaky", None, 2, true);
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "flaky", None, 3),
+            Some(true)
+        );
+        // Stress iterations are isolated.
+        record_atf_outcome(&dir, "pkg::lib", "pkg", "suite", "stressed", Some(1), 1, false);
+        record_atf_outcome(&dir, "pkg::lib", "pkg", "suite", "stressed", Some(2), 1, true);
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "stressed", Some(1), 2),
+            Some(true)
+        );
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::lib", "pkg", "suite", "stressed", Some(2), 2),
+            Some(false)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_keys_distinguish_tests_by_nextest_binary_id() {
+        let dir = temp_dir("binary-id-isolation");
+        let same_test = ("pkg::tests".to_string(), "smoke".to_string());
+
+        // ATR: with budget 1, lib and bin targets with identical (module, suite, name)
+        // must not share the same admission slot.
+        assert_eq!(admit_atr_budget(&dir, "pkg", "pkg", &same_test, None, 1), Some(true));
+        assert_eq!(
+            admit_atr_budget(&dir, "pkg::bin/pkg", "pkg", &same_test, None, 1),
+            Some(false)
+        );
+
+        // ATF: failure in lib target must not mark bin target as failed when bin passed.
+        record_atf_outcome(&dir, "pkg", "pkg", &same_test.0, &same_test.1, None, 1, false);
+        record_atf_outcome(&dir, "pkg::bin/pkg", "pkg", &same_test.0, &same_test.1, None, 1, true);
+        assert_eq!(
+            has_atf_failure(&dir, "pkg", "pkg", &same_test.0, &same_test.1, None, 2),
+            Some(true)
+        );
+        assert_eq!(
+            has_atf_failure(&dir, "pkg::bin/pkg", "pkg", &same_test.0, &same_test.1, None, 2),
+            Some(false)
+        );
+
+        // EFD: identical (module, suite, name) in different binaries counts as two distinct tests.
+        assert_eq!(
+            update_efd_state(&dir, "pkg", "pkg", &[(same_test.clone(), true)], 30.0),
+            Some(false)
+        );
+        assert_eq!(
+            update_efd_state(&dir, "pkg::bin/pkg", "pkg", &[(same_test, true)], 30.0),
+            Some(false)
+        );
+        let state: EfdState = read_state_file(&dir.join(EFD_STATE)).unwrap();
+        assert_eq!(state.total, 2);
+        assert_eq!(state.new_tests, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atf_retry_lookup_preserves_passing_outcome_despite_incomplete_journals() {
+        let dir = temp_dir("atf-pass-ignores-journals");
+        // Write an incomplete Running journal for attempt 1 (as happens when an
+        // extra test aborts or times out after the scheduled ATF test passed)
+        // plus an unrelated unreadable journal directory.
+        let mut running = journal("pkg", "pkg", "t_pass_then_abort", None);
+        running.binary_id = "pkg".to_string();
+        running.state = State::Running;
+        running.complete = false;
+        write_json(&dir.join("j-1-running.json"), &running).unwrap();
+        std::fs::create_dir(dir.join("j-unreadable.json")).unwrap();
+
+        // Persisting the passing outcome for attempt 1 preserves `prior_failure = false`
+        // on attempt 2 without reading any journals.
+        record_atf_outcome(&dir, "pkg", "pkg", "pkg", "t_pass_then_abort", None, 1, true);
+        assert_eq!(
+            has_atf_failure(&dir, "pkg", "pkg", "pkg", "t_pass_then_abort", None, 2),
+            Some(false)
+        );
+
+        // Without a persisted passing outcome (scheduled test itself timed out),
+        // attempt 2 still reports `prior_failure = true`.
+        assert_eq!(
+            has_atf_failure(&dir, "pkg", "pkg", "pkg", "t_timed_out", None, 2),
+            Some(true)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalizer_respects_shared_unreachable_marker_in_read_cache() {
+        let dir = temp_dir("finalizer-unreachable");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_CIVISIBILITY_AGENTLESS_URL" => Some(url.clone()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("false".into()),
+            _ => None,
+        });
+        let scope = read_cache::Scope::select(&crate::ci::Tags::new(), Some("run-unreachable"), None).unwrap();
+        let cache = ReadCache::new(dir.join("cache"), &scope, &config, "0.2.0");
+        cache.mark_unreachable(&url);
+
+        let transport = Transport::new(&config, Some(cache.clone())).unwrap();
+        assert!(transport.is_unreachable(crate::transport::Intake::TestCycle));
+
+        // Verify Member preserves the cache into Finalizer.
+        let member = Member::open(
+            &dir.join("nextest"),
+            run_env("0b8a2f6e-4f3e-4f0a-9a1e-9d6c7b3f2a11"),
+            None,
+            session_info(5),
+            Some(cache),
+        )
+        .unwrap();
+        let finalizer = member.finish(10, Vec::new(), true, false);
+        assert!(
+            finalizer.cache.is_some(),
+            "Finalizer must retain the ReadCache from Member"
+        );
+        let transport = Transport::new(&config, finalizer.cache.clone()).unwrap();
+        assert!(
+            transport.is_unreachable(crate::transport::Intake::TestCycle),
+            "Finalizer transport must observe the shared unreachable marker"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "no TCP connection should be attempted while the host is marked unreachable"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2823,6 +4033,7 @@ mod tests {
                 number,
                 total,
                 test: scheduled_test(),
+                prior_failure: false,
             })
         };
         assert_eq!(attempt("2", "3"), expected(2, 3));

@@ -13,7 +13,8 @@ use crate::telemetry::{self, Telemetry};
 use crate::transport::{Intake, SharedClient, Transport};
 use crate::uploader::Uploader;
 use dd_test_core::protocol::{
-    AutoTestRetries, Bootstrap, EarlyFlakeDetection, Finish, Hello, Status, TestManagement, TestRecord,
+    AutoTestRetries, Bootstrap, EarlyFlakeDetection, Finish, Hello, RunnerAttempt, Status, TestId, TestManagement,
+    TestRecord,
 };
 use dd_test_core::{debug, warn};
 use std::cell::Cell;
@@ -212,8 +213,40 @@ fn find_git_root(working_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Resolves the shared run `service` for a `cargo nextest run` from the
+/// workspace root separately from the package's own Git metadata. That keeps
+/// every package in the workspace on one `service` (even across submodules or
+/// workspaces without a root Git remote) while preserving a nested package's
+/// `git.repository_url` for Test Management and other feature requests.
+fn resolve_nextest_service(
+    hello: &Hello,
+    config: &Config,
+    working_dir: &Path,
+    package_tags: &Tags,
+    workspace_repo_service: impl FnOnce(&Path) -> Option<String>,
+) -> Option<String> {
+    if config.service.is_some() {
+        return None;
+    }
+    let ws_root = nextest::workspace_root(hello)?;
+    let same_repo = ws_root == working_dir
+        || (!ci::Env::is_set(&ProcessEnv, "GIT_CEILING_DIRECTORIES")
+            && !ci::Env::is_set(&ProcessEnv, "GIT_DIR")
+            && !ci::Env::is_set(&ProcessEnv, "GIT_WORK_TREE")
+            && find_git_root(working_dir) == find_git_root(&ws_root));
+    let git_service = if same_repo {
+        package_tags
+            .get("git.repository_url")
+            .and_then(|url| repository_name(url))
+    } else {
+        workspace_repo_service(&ws_root)
+    };
+    git_service.or_else(|| nextest::workspace_service(hello))
+}
+
 /// One test session: one test binary, or the run of a `cargo nextest run`.
 pub struct AgentSession {
+    cache: Option<ReadCache>,
     uploader: Uploader,
     telemetry: Option<Arc<Telemetry>>,
     owns_telemetry: bool,
@@ -234,6 +267,16 @@ pub struct AgentSession {
     test_management: bool,
     suites: BTreeMap<String, SuiteState>,
     counts: Counts,
+    /// The test scheduled by `cargo nextest` when runner retries are enabled
+    /// and another attempt can still run (`attempt.number < attempt.total`).
+    /// Its outcome is persisted independently of whether Attempt to Fix was
+    /// active on this attempt so a passing attempt 1 is preserved if Test
+    /// Management was temporarily unavailable and recovers on attempt 2.
+    scheduled_retryable_test: Option<TestId>,
+    scheduled_test_passed: bool,
+    /// Whether the scheduled test is running under Attempt to Fix on this
+    /// attempt, scoping prior-attempt lookups on retries to ATF tests.
+    scheduled_attempt_to_fix: bool,
     run: Option<nextest::Member>,
     finalizer: Cell<Option<nextest::Finalizer>>,
 }
@@ -245,7 +288,12 @@ impl AgentSession {
         let nextest_run_id = std::env::var("NEXTEST_RUN_ID").ok();
         let cache = Scope::select(&provider_tags, nextest_run_id.as_deref(), hello.parent_pid)
             .map(|scope| ReadCache::new(read_cache::default_dir(), &scope, &config, &hello.library_version));
-        let tags = ci::collect(&ProcessEnv, provider_tags, &working_dir, cache.as_ref());
+        let tags = ci::collect(&ProcessEnv, provider_tags.clone(), &working_dir, cache.as_ref());
+        let workspace_service = resolve_nextest_service(hello, &config, &working_dir, &tags, |ws_root| {
+            ci::collect(&ProcessEnv, provider_tags.clone(), ws_root, cache.as_ref())
+                .get("git.repository_url")
+                .and_then(|url| repository_name(url))
+        });
         let repo_root = repo_root(tags.get("ci.workspace_path").map(String::as_str), &working_dir);
         let codeowners = Codeowners::discover(&repo_root).map(Arc::new);
         let transport = match Transport::new(&config, cache.clone()) {
@@ -261,6 +309,7 @@ impl AgentSession {
             &working_dir,
             cache.as_ref(),
             &tags,
+            workspace_service,
             repo_root,
             codeowners,
             transport,
@@ -277,6 +326,13 @@ impl AgentSession {
         let working_dir = canonical(Path::new(&hello.working_dir));
         let cache = shared.cache(&hello.library_version);
         let repo = shared.repo_for(&working_dir, cache.as_ref());
+        let workspace_service = resolve_nextest_service(hello, &shared.config, &working_dir, &repo.tags, |ws_root| {
+            shared
+                .repo_for(ws_root, cache.as_ref())
+                .tags
+                .get("git.repository_url")
+                .and_then(|url| repository_name(url))
+        });
         let transport = shared.transport(&hello.library_version);
         Self::build(
             hello,
@@ -284,6 +340,7 @@ impl AgentSession {
             &working_dir,
             cache.as_ref(),
             &repo.tags,
+            workspace_service,
             repo.repo_root.clone(),
             repo.codeowners.clone(),
             transport,
@@ -299,6 +356,7 @@ impl AgentSession {
         working_dir: &Path,
         cache: Option<&ReadCache>,
         tags: &Tags,
+        workspace_service: Option<String>,
         repo_root: PathBuf,
         codeowners: Option<Arc<Codeowners>>,
         transport: Option<Arc<Transport>>,
@@ -308,6 +366,7 @@ impl AgentSession {
         let user_service = config.service.clone();
         let service = user_service
             .clone()
+            .or(workspace_service)
             .or_else(|| tags.get("git.repository_url").and_then(|url| repository_name(url)))
             .unwrap_or_else(|| hello.module.clone());
         let env = config.env.clone().unwrap_or_else(|| "none".to_string());
@@ -366,10 +425,17 @@ impl AgentSession {
                 .collect(),
         };
         let telemetry = telemetry_fn(&service, &env);
-        let mut bootstrap = match &transport {
-            Some(transport) => load_features(transport, cache, telemetry.as_deref(), &context, config, &hello.module),
-            None => Bootstrap::default(),
-        };
+        let LoadedFeatures {
+            mut bootstrap,
+            test_management_failed,
+        } = load_features(
+            transport.as_deref(),
+            cache,
+            telemetry.as_deref(),
+            &context,
+            config,
+            &hello.module,
+        );
         bootstrap.repo_root = Some(repo_root.to_string_lossy().to_string());
         bootstrap.runner_attempt = nextest::runner_attempt(hello);
 
@@ -387,7 +453,26 @@ impl AgentSession {
                 upload(transport.as_deref(), telemetry.as_deref(), &metadata, &spans);
             }
         });
+        let scheduled_attempt_to_fix = bootstrap.runner_attempt.as_ref().is_some_and(|attempt| {
+            bootstrap
+                .test_management
+                .as_ref()
+                .and_then(|tm| tm.tests.get(&attempt.test))
+                .is_some_and(|props| props.attempt_to_fix)
+        });
+        // Persist scheduled test outcomes only when another nextest attempt can
+        // still run and either Attempt to Fix is active for this test or Test
+        // Management was eligible (enabled with a repository URL) and failed to
+        // load on this attempt (so a passing attempt 1 is preserved if Test
+        // Management recovers on a retry). Ineligible, disabled, or normal
+        // non-ATF tests incur zero extra disk I/O.
+        let scheduled_retryable_test = bootstrap
+            .runner_attempt
+            .as_ref()
+            .filter(|attempt| attempt.number < attempt.total && (scheduled_attempt_to_fix || test_management_failed))
+            .map(|attempt| attempt.test.clone());
         let session = AgentSession {
+            cache: cache.cloned(),
             uploader,
             telemetry,
             owns_telemetry,
@@ -411,6 +496,9 @@ impl AgentSession {
             test_management: bootstrap.test_management.is_some(),
             suites: BTreeMap::new(),
             counts: Counts::default(),
+            scheduled_retryable_test,
+            scheduled_test_passed: false,
+            scheduled_attempt_to_fix,
             run: None,
             finalizer: Cell::new(None),
         };
@@ -441,14 +529,39 @@ impl AgentSession {
             &self.repo_root,
             &self.metadata.runtime_id,
             self.start,
+            self.cache.clone(),
             context,
         ) else {
             return;
         };
+        self.service = run.service().to_string();
         self.working_directory = run.working_directory().to_string();
         self.session_id = run.session_id();
         self.module_id = run.module_id();
         self.run = Some(run);
+    }
+
+    pub fn is_shared_run(&self) -> bool {
+        self.run.is_some()
+    }
+
+    pub fn resolve_runner_attempt(&self, attempt: &mut RunnerAttempt) {
+        if attempt.number <= 1 || !self.scheduled_attempt_to_fix {
+            attempt.prior_failure = false;
+            return;
+        }
+        attempt.prior_failure = match &self.run {
+            Some(run) => run.has_atf_failure(&attempt.test.0, &attempt.test.1).unwrap_or(false),
+            None => false,
+        };
+    }
+
+    pub fn efd_check(&self, tests: &[(TestId, bool)], threshold: f64) -> Option<bool> {
+        self.run.as_ref()?.efd_check(tests, threshold)
+    }
+
+    pub fn atr_admit(&self, test: &TestId, budget: u32) -> Option<bool> {
+        self.run.as_ref()?.atr_admit(test, budget)
     }
 
     /// The `test.codeowners` tag of the file a test lives in, looked up once per file.
@@ -488,6 +601,22 @@ impl AgentSession {
             t.count("event_created", &EVENT_TAGS);
             let tags = event_finished_tags(&record.tags);
             t.count("event_finished", &tags.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        let is_scheduled_retryable = self
+            .scheduled_retryable_test
+            .as_ref()
+            .is_some_and(|(s, n)| s == &record.suite && n == &record.name);
+        if is_scheduled_retryable {
+            if record.outcome == Some(Status::Fail) {
+                if let Some(run) = &self.run {
+                    run.record_atf_failure(&record.suite, &record.name);
+                }
+            } else if record.outcome == Some(Status::Pass) {
+                self.scheduled_test_passed = true;
+                if let Some(run) = &self.run {
+                    run.record_atf_pass(&record.suite, &record.name);
+                }
+            }
         }
         span.meta.extend(record.tags);
         if let Some(error) = record.error {
@@ -534,6 +663,11 @@ impl AgentSession {
         let end = now_nanos();
         let has_codeowner = self.codeowners.is_some();
         if let Some(run) = self.run.take() {
+            if finish.is_none() && !self.scheduled_test_passed {
+                if let Some((suite, name)) = &self.scheduled_retryable_test {
+                    run.record_atf_failure(suite, name);
+                }
+            }
             self.uploader.close();
             let suites = std::mem::take(&mut self.suites)
                 .into_iter()
@@ -790,19 +924,31 @@ pub(crate) fn set_status(span: &mut Span, status: Status) {
     span.error = status == Status::Fail;
 }
 
+struct LoadedFeatures {
+    bootstrap: Bootstrap,
+    test_management_failed: bool,
+}
+
 fn load_features(
-    transport: &Transport,
+    transport: Option<&Transport>,
     cache: Option<&ReadCache>,
     telemetry: Option<&Telemetry>,
     context: &RequestContext,
     config: &Config,
     module: &str,
-) -> Bootstrap {
-    let settings = match api::fetch_settings(transport, cache, context, telemetry) {
-        Ok(settings) => settings,
+) -> LoadedFeatures {
+    let tm_eligible = config.test_management_enabled && !context.repository_url.is_empty();
+    let Some(transport) = transport else {
+        return LoadedFeatures {
+            bootstrap: Bootstrap::default(),
+            test_management_failed: tm_eligible,
+        };
+    };
+    let (settings, settings_failed) = match api::fetch_settings(transport, cache, context, telemetry) {
+        Ok(settings) => (settings, false),
         Err(error) => {
             warn!("could not fetch Test Optimization settings, features are disabled: {error}");
-            Settings::default()
+            (Settings::default(), true)
         }
     };
     debug!("settings: {settings:?}");
@@ -813,8 +959,7 @@ fn load_features(
         });
     let want_efd =
         settings.early_flake_detection.enabled && settings.known_tests_enabled && config.early_flake_detection_enabled;
-    let want_tm =
-        settings.test_management.enabled && config.test_management_enabled && !context.repository_url.is_empty();
+    let want_tm = settings.test_management.enabled && tm_eligible;
 
     let warn_sink = dd_test_core::log::current_warn_sink();
     let (known, properties) = std::thread::scope(|scope| {
@@ -855,6 +1000,7 @@ fn load_features(
         }
         None => None,
     };
+    let mut test_management_failed = tm_eligible && settings_failed;
     let test_management = match properties {
         Some(Ok(response)) if response.total_tests > 0 => Some(TestManagement {
             attempt_to_fix_retries: config
@@ -874,16 +1020,21 @@ fn load_features(
         }
         Some(Err(error)) => {
             warn!("could not fetch Test Management properties, Test Management is disabled: {error}");
+            test_management_failed = true;
             None
         }
         None => None,
     };
-    Bootstrap {
-        repo_root: None,
-        runner_attempt: None,
-        auto_test_retries,
-        early_flake_detection,
-        test_management,
+    LoadedFeatures {
+        bootstrap: Bootstrap {
+            repo_root: None,
+            runner_attempt: None,
+            shared_session: false,
+            auto_test_retries,
+            early_flake_detection,
+            test_management,
+        },
+        test_management_failed,
     }
 }
 
@@ -1122,7 +1273,9 @@ mod tests {
         let scope = Scope::select(&Tags::new(), None, Some(1)).unwrap();
         let cache = ReadCache::new(dir.clone(), &scope, &config, "0");
         let context = RequestContext::default();
-        let load = |transport: &Transport| load_features(transport, Some(&cache), None, &context, &config, "m");
+        let load = |transport: &Transport| {
+            load_features(Some(transport), Some(&cache), None, &context, &config, "m").bootstrap
+        };
 
         let first = Transport::new(&config, Some(cache.clone())).unwrap();
         assert!(load(&first).auto_test_retries.is_some());
@@ -1510,5 +1663,152 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_features_distinguishes_test_management_failure_from_ineligible_or_disabled() {
+        let serve_once = |settings_resp: &'static str, tm_resp: &'static str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let mut length = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; length];
+                    let _ = reader.read_exact(&mut body);
+                    let mut stream = reader.into_inner();
+                    let reply = if path == SETTINGS_PATH { settings_resp } else { tm_resp };
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            url
+        };
+
+        let ok_json = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let bad_req = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+        let make_config = |url: &str, tm_enabled: bool| {
+            let url = url.to_string();
+            let tm_flag = if tm_enabled { "true" } else { "false" }.to_string();
+            Config::from_lookup(|key| match key {
+                "DD_API_KEY" => Some("k".into()),
+                "DD_CIVISIBILITY_AGENTLESS_URL" => Some(url.clone()),
+                "DD_TEST_MANAGEMENT_ENABLED" => Some(tm_flag.clone()),
+                _ => None,
+            })
+        };
+
+        let with_repo = RequestContext {
+            repository_url: "https://example.com/repo.git".into(),
+            ..RequestContext::default()
+        };
+        let no_repo = RequestContext::default();
+
+        // 1. Ineligible (no repository URL): even if settings fail, TM is not eligible.
+        let url_err = serve_once(bad_req, bad_req);
+        let cfg = make_config(&url_err, true);
+        let t = Transport::new(&cfg, None).unwrap();
+        assert!(!load_features(Some(&t), None, None, &no_repo, &cfg, "m").test_management_failed);
+
+        // 2. Eligible + settings failure -> test_management_failed == true.
+        assert!(load_features(Some(&t), None, None, &with_repo, &cfg, "m").test_management_failed);
+
+        // 3. Disabled in local config -> test_management_failed == false.
+        let cfg_off = make_config(&url_err, false);
+        let t_off = Transport::new(&cfg_off, None).unwrap();
+        assert!(!load_features(Some(&t_off), None, None, &with_repo, &cfg_off, "m").test_management_failed);
+
+        // 4. Disabled in backend settings -> test_management_failed == false.
+        let settings_off =
+            Box::leak(ok_json(r#"{"data":{"attributes":{"test_management":{"enabled":false}}}}"#).into_boxed_str());
+        let url_disabled = serve_once(settings_off, bad_req);
+        let cfg_dis = make_config(&url_disabled, true);
+        let t_dis = Transport::new(&cfg_dis, None).unwrap();
+        assert!(!load_features(Some(&t_dis), None, None, &with_repo, &cfg_dis, "m").test_management_failed);
+
+        // 5. Eligible + enabled in settings + TM endpoint fails -> test_management_failed == true.
+        let settings_on =
+            Box::leak(ok_json(r#"{"data":{"attributes":{"test_management":{"enabled":true}}}}"#).into_boxed_str());
+        let url_tm_err = serve_once(settings_on, bad_req);
+        let cfg_tm_err = make_config(&url_tm_err, true);
+        let t_tm_err = Transport::new(&cfg_tm_err, None).unwrap();
+        assert!(load_features(Some(&t_tm_err), None, None, &with_repo, &cfg_tm_err, "m").test_management_failed);
+
+        // 6. Eligible + enabled in settings + TM endpoint succeeds empty -> test_management_failed == false.
+        let tm_empty = Box::leak(ok_json(r#"{"data":{"attributes":{"modules":{}}}}"#).into_boxed_str());
+        let url_tm_empty = serve_once(settings_on, tm_empty);
+        let cfg_tm_empty = make_config(&url_tm_empty, true);
+        let t_tm_empty = Transport::new(&cfg_tm_empty, None).unwrap();
+        let loaded = load_features(Some(&t_tm_empty), None, None, &with_repo, &cfg_tm_empty, "m");
+        assert!(loaded.bootstrap.test_management.is_none());
+        assert!(!loaded.test_management_failed);
+
+        // 7. Transport startup failure (transport = None): eligible -> true, ineligible/disabled -> false.
+        let loaded_none_eligible = load_features(None, None, None, &with_repo, &cfg, "m");
+        assert!(loaded_none_eligible.bootstrap.test_management.is_none());
+        assert!(loaded_none_eligible.test_management_failed);
+        assert!(!load_features(None, None, None, &no_repo, &cfg, "m").test_management_failed);
+        assert!(!load_features(None, None, None, &with_repo, &cfg_off, "m").test_management_failed);
+    }
+
+    #[test]
+    fn resolve_runner_attempt_uses_current_attempt_when_shared_run_unavailable() {
+        let hello = Hello {
+            module: "m".into(),
+            crate_name: "c".into(),
+            binary: "b".into(),
+            rustc_version: "1.88.0".into(),
+            library_version: "0.0.0".into(),
+            command: "cargo test".into(),
+            working_dir: std::env::temp_dir()
+                .join(format!("dd-test-session-atf-{:x}", new_id()))
+                .to_string_lossy()
+                .to_string(),
+            parent_pid: None,
+        };
+        let (url, _) = poisoning_server();
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_CIVISIBILITY_AGENTLESS_URL" => Some(url.clone()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("false".into()),
+            _ => None,
+        });
+        let (mut session, _) = AgentSession::start(&hello, config);
+        session.scheduled_attempt_to_fix = true;
+        assert!(session.run.is_none());
+
+        let mut attempt = RunnerAttempt {
+            number: 2,
+            total: 2,
+            test: ("s".into(), "t".into()),
+            prior_failure: true,
+        };
+        session.resolve_runner_attempt(&mut attempt);
+        assert!(
+            !attempt.prior_failure,
+            "missing shared run coordination must fall back to the current attempt result"
+        );
+        session.finish(Some(Finish::default()));
     }
 }
