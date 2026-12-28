@@ -47,6 +47,7 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "DD_SERVICE",
     "DD_ENV",
     "DD_TAGS",
+    "DD_TEST_OPTIMIZATION_RUNTIME_TAGS",
     "DD_TEST_SESSION_NAME",
     "DD_GIT_REPOSITORY_URL",
     "DD_GIT_COMMIT_SHA",
@@ -973,6 +974,93 @@ fn nextest_workspace_without_root_git_preserves_package_git_for_test_management(
     }
 }
 
+#[test]
+fn nextest_session_applies_runtime_tags_to_events_containers_and_requests() {
+    let dir = TempDir::new("nextest-runtime-tags");
+    let workspace = dir.path().join("ws-rt");
+    let pkg = workspace.join("pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    let cache = dir.path().join("cache");
+    let run_id = format!("{:016x}", new_id());
+    let recorded = Arc::new(Mutex::new(Recorded::default()));
+    let intake = serve(&recorded);
+    let mut parent = spawn_nextest_parent(dir.path());
+
+    let runtime_tags = r#"{"os.platform":"nx-os","os.architecture":"nx-arch","os.version":"7.7.7","runtime.name":"nx-rustc","runtime.version":"88.0.0","runtime.vendor":"ignored"}"#;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dd-test-wrapper"));
+    for var in SCRUBBED_ENV_VARS {
+        command.env_remove(var);
+    }
+    let mut child = command
+        .arg("agent")
+        .env("DD_API_KEY", "test-key")
+        .env("DD_CIVISIBILITY_AGENTLESS_URL", &intake)
+        .env("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "false")
+        .env("DD_TEST_READ_CACHE_DIR", &cache)
+        .env("DD_TAGS", "os.version:from-dd-tags,runtime.version:from-dd-tags")
+        .env("DD_TEST_OPTIMIZATION_RUNTIME_TAGS", runtime_tags)
+        .env("NEXTEST_EXECUTION_MODE", "process-per-test")
+        .env("NEXTEST_RUN_ID", &run_id)
+        .env("NEXTEST_BINARY_ID", "pkg::integration")
+        .env("NEXTEST_TEST_NAME", "test_one")
+        .env("NEXTEST_WORKSPACE_ROOT", &workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let replies = read_replies(child.stdout.take().unwrap());
+    send(&mut stdin, Message::Hello(hello(&pkg, "pkg", parent.id())));
+    assert!(matches!(reply(&replies), Message::Bootstrap(_)));
+    send(&mut stdin, Message::Test(test_record("test_one")));
+    send(&mut stdin, Message::Finish(Finish::default()));
+    drop(stdin);
+    assert!(matches!(reply(&replies), Message::Finished));
+
+    let mut agent = Process::new(child);
+    parent.stop();
+    let status = wait_for_exit(agent.child(), EXIT_TIMEOUT);
+    assert!(status.success(), "agent exited with {status}");
+
+    let recorded = recorded.lock().unwrap();
+    let expected = [
+        ("os.platform", "nx-os"),
+        ("os.architecture", "nx-arch"),
+        ("os.version", "7.7.7"),
+        ("runtime.name", "nx-rustc"),
+        ("runtime.version", "88.0.0"),
+    ];
+
+    assert!(!recorded.settings_requests.is_empty());
+    assert!(!recorded.known_tests_requests.is_empty());
+    for req in [&recorded.settings_requests[0], &recorded.known_tests_requests[0]] {
+        let configurations = &req["data"]["attributes"]["configurations"];
+        for (key, value) in expected {
+            assert_eq!(configurations[key], value, "configurations[{key}]");
+        }
+        assert!(configurations.get("runtime.vendor").is_none());
+    }
+
+    for kind in ["test", "test_suite_end", "test_module_end", "test_session_end"] {
+        let events: Vec<&Value> = recorded
+            .events
+            .iter()
+            .filter(|e| e["type"].as_str() == Some(kind))
+            .collect();
+        assert!(!events.is_empty(), "expected {kind} event");
+        for event in events {
+            let meta = event["content"]["meta"].as_object().unwrap();
+            for (key, value) in expected {
+                assert_eq!(meta.get(key).and_then(Value::as_str), Some(value), "{kind} meta[{key}]");
+            }
+            assert!(!meta.contains_key("runtime.vendor"), "{kind}");
+        }
+    }
+}
+
 fn hello(dir: &Path, module: &str, parent_pid: u32) -> Hello {
     Hello {
         module: module.to_string(),
@@ -1163,6 +1251,8 @@ impl Drop for TempDir {
 #[derive(Default)]
 struct Recorded {
     events: Vec<Value>,
+    settings_requests: Vec<Value>,
+    known_tests_requests: Vec<Value>,
     tm_repo_urls: Vec<String>,
     fail_test_management: bool,
 }
@@ -1197,10 +1287,16 @@ fn handle(mut stream: TcpStream, recorded: &Arc<Mutex<Recorded>>) {
     };
     let response = match path.as_str() {
         "/api/v2/libraries/tests/services/setting" => {
+            if let Ok(req) = serde_json::from_slice::<Value>(&body) {
+                recorded.lock().unwrap().settings_requests.push(req);
+            }
             r#"{"data":{"attributes":{"flaky_test_retries_enabled":true,"known_tests_enabled":true,"early_flake_detection":{"enabled":true,"faulty_session_threshold":30,"slow_test_retries":{"5s":3}},"test_management":{"enabled":true,"attempt_to_fix_retries":5}}}}"#
                 .to_string()
         }
         "/api/v2/ci/libraries/tests" => {
+            if let Ok(req) = serde_json::from_slice::<Value>(&body) {
+                recorded.lock().unwrap().known_tests_requests.push(req);
+            }
             r#"{"data":{"attributes":{"tests":{"pkg":{"integration":["known"]}}}}}"#.to_string()
         }
         "/api/v2/test/libraries/test-management/tests" => {

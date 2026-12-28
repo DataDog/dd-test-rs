@@ -97,6 +97,7 @@ All settings are environment variables. Boolean values accept `true`, `false`, `
 | `DD_ENV` | `none` | The environment, such as `ci` or `local`. |
 | `DD_TEST_SESSION_NAME` | CI job name and test command, or the test command | A name that groups test sessions in Datadog. |
 | `DD_TAGS` | none | Custom tags for every test event, as `key:value` pairs separated by commas or by spaces (do not mix delimiters). Tags named `test.configuration.<name>` also add test configuration. |
+| `DD_TEST_OPTIMIZATION_RUNTIME_TAGS` | none | JSON object overriding detected `os.platform`, `os.architecture`, `os.version`, `runtime.name`, and `runtime.version` tags on test events and backend requests. |
 | `DD_CIVISIBILITY_ENABLED` | `true` | Set to `false` to run tests without reporting to Datadog. |
 | `DD_TRACE_DEBUG` | `false` | Print debug logs. |
 
