@@ -14,7 +14,7 @@
 //! Anything unexpected, such as a lock or a directory that cannot be created,
 //! leaves the agent on the per-process path, so a run is never lost quietly.
 
-use crate::config::Config;
+use crate::config::{Config, RUNTIME_TAG_KEYS};
 use crate::event::{Kind, Metadata, Span};
 use crate::ids::{new_id, now_nanos};
 use crate::read_cache::{self, ReadCache};
@@ -289,6 +289,8 @@ struct Journal {
     early_flake_detection: bool,
     efd_faulty: bool,
     test_management: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    runtime_tags: BTreeMap<String, String>,
     suites: Vec<SuiteEntry>,
     tests: Vec<TestEntry>,
 }
@@ -557,6 +559,7 @@ impl Member {
             early_flake_detection: self.context.early_flake_detection,
             efd_faulty: false,
             test_management: self.context.test_management,
+            runtime_tags: extract_runtime_tags(&self.context.common),
             suites: vec![self.suite_entry(self.start)],
             tests: Vec::new(),
         }
@@ -1165,6 +1168,7 @@ fn unreadable_journal() -> Journal {
         early_flake_detection: false,
         efd_faulty: false,
         test_management: false,
+        runtime_tags: BTreeMap::new(),
         suites: Vec::new(),
         tests: Vec::new(),
     }
@@ -1851,6 +1855,64 @@ fn keeps_writing(dir: &Path) -> bool {
         .any(|journal| writing(journal) && alive(journal))
 }
 
+fn extract_runtime_tags(common: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    RUNTIME_TAG_KEYS
+        .into_iter()
+        .filter_map(|key| common.get(key).map(|value| (key.to_string(), value.clone())))
+        .collect()
+}
+
+/// Tracks per-key agreement across the members of one folded container so each
+/// runtime tag is emitted only when every member agrees on its value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RuntimeTagAgreement {
+    observed: bool,
+    values: BTreeMap<String, Option<String>>,
+}
+
+impl RuntimeTagAgreement {
+    fn observe(&mut self, tags: &BTreeMap<String, String>) {
+        if !self.observed {
+            self.observed = true;
+            for key in RUNTIME_TAG_KEYS {
+                if let Some(value) = tags.get(key) {
+                    self.values.insert(key.to_string(), Some(value.clone()));
+                }
+            }
+            return;
+        }
+        for key in RUNTIME_TAG_KEYS {
+            let incoming = tags.get(key).map(String::as_str);
+            match self.values.get(key) {
+                Some(Some(current)) if incoming == Some(current.as_str()) => {}
+                Some(Some(_)) => {
+                    self.values.insert(key.to_string(), None);
+                }
+                Some(None) => {}
+                None => {
+                    if incoming.is_some() {
+                        self.values.insert(key.to_string(), None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply(&self, meta: &mut BTreeMap<String, String>) {
+        if !self.observed {
+            return;
+        }
+        for key in RUNTIME_TAG_KEYS {
+            meta.remove(key);
+        }
+        for (key, value) in &self.values {
+            if let Some(value) = value {
+                meta.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
 struct Folded {
     suites: Vec<FoldedSuite>,
     modules: Vec<FoldedContainer>,
@@ -1866,6 +1928,7 @@ struct FoldedSuite {
     source_file: Option<String>,
     codeowners: Option<String>,
     counts: Counts,
+    runtime_tags: RuntimeTagAgreement,
 }
 
 struct FoldedContainer {
@@ -1878,6 +1941,7 @@ struct FoldedContainer {
     early_flake_detection: bool,
     faulty: bool,
     test_management: bool,
+    runtime_tags: RuntimeTagAgreement,
 }
 
 /// The session of the process that finalizes the run, for when no journal can
@@ -1913,6 +1977,7 @@ fn fold(journals: &[Journal], own: OwnSession<'_>) -> Folded {
         early_flake_detection: false,
         faulty: false,
         test_management: false,
+        runtime_tags: RuntimeTagAgreement::default(),
     };
     let mut range: Option<(i64, i64)> = None;
     let mut modules: BTreeMap<String, FoldedContainer> = BTreeMap::new();
@@ -1943,6 +2008,7 @@ fn fold(journals: &[Journal], own: OwnSession<'_>) -> Folded {
         session.early_flake_detection |= journal.early_flake_detection;
         session.faulty |= journal.efd_faulty;
         session.test_management |= journal.test_management;
+        session.runtime_tags.observe(&journal.runtime_tags);
         let module = modules
             .entry(journal.module.clone())
             .or_insert_with(|| FoldedContainer {
@@ -1955,9 +2021,11 @@ fn fold(journals: &[Journal], own: OwnSession<'_>) -> Folded {
                 early_flake_detection: false,
                 faulty: false,
                 test_management: false,
+                runtime_tags: RuntimeTagAgreement::default(),
             });
         module.start = module.start.min(journal.start);
         module.end = module.end.max(end);
+        module.runtime_tags.observe(&journal.runtime_tags);
         for suite in &journal.suites {
             let suite_end = if marker { end } else { suite.end };
             let folded = suites
@@ -1971,9 +2039,11 @@ fn fold(journals: &[Journal], own: OwnSession<'_>) -> Folded {
                     source_file: suite.source_file.clone(),
                     codeowners: suite.codeowners.clone(),
                     counts: Counts::default(),
+                    runtime_tags: RuntimeTagAgreement::default(),
                 });
             folded.start = folded.start.min(suite.start);
             folded.end = folded.end.max(suite_end);
+            folded.runtime_tags.observe(&journal.runtime_tags);
             // From one process, so that the file of a suite never carries the owners
             // another process reported for another file.
             if folded.source_file.is_none() && suite.source_file.is_some() {
@@ -2077,6 +2147,7 @@ fn emit(run_id: &str, context: &Context, folded: &Folded) -> Vec<Span> {
         span.suite_id = derived_id(&[run_id, "suite", &suite.module, &suite.name]);
         span.duration = suite.end - suite.start;
         span.meta = common.clone();
+        suite.runtime_tags.apply(&mut span.meta);
         span.set("test.module", suite.module.clone());
         span.set("test.command", context.command.clone());
         span.set("test.working_directory", suite.working_directory.clone());
@@ -2106,6 +2177,7 @@ fn emit(run_id: &str, context: &Context, folded: &Folded) -> Vec<Span> {
         span.module_id = module_id(name);
         span.duration = module.end - module.start;
         span.meta = common.clone();
+        module.runtime_tags.apply(&mut span.meta);
         span.set("test.module", name);
         span.set("test.command", context.command.clone());
         span.set("test.working_directory", module.working_directory.clone());
@@ -2135,6 +2207,7 @@ fn emit(run_id: &str, context: &Context, folded: &Folded) -> Vec<Span> {
     span.session_id = session_id;
     span.duration = session.end - session.start;
     span.meta = common;
+    session.runtime_tags.apply(&mut span.meta);
     if let [module] = folded.modules.as_slice() {
         span.set("test.module", module.module.clone().unwrap_or_default());
     }
@@ -2395,6 +2468,7 @@ mod tests {
             early_flake_detection: false,
             efd_faulty: false,
             test_management: false,
+            runtime_tags: BTreeMap::new(),
             suites: vec![SuiteEntry {
                 name: suite.to_string(),
                 start: 10,
@@ -4182,5 +4256,142 @@ mod tests {
             .iter()
             .all(|batch| crate::event::encode_payload(&metadata, batch).len() <= limit));
         assert_eq!(small.iter().map(|batch| batch.len()).sum::<usize>(), spans.len());
+    }
+
+    #[test]
+    fn a_journal_keeps_its_effective_runtime_tags() {
+        let dir = temp_dir("journal-runtime-tags");
+        let mut entry = journal("fixture", "integration", "adds", Some(Status::Pass));
+        entry.runtime_tags = BTreeMap::from([
+            ("os.platform".to_string(), "custom-os".to_string()),
+            ("runtime.name".to_string(), "custom-rustc".to_string()),
+        ]);
+        write_json(&dir.join("j-adds.json"), &entry).unwrap();
+        let read = read_journals(&dir);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].runtime_tags, entry.runtime_tags);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn containers_emit_package_scoped_runtime_tags_regardless_of_order() {
+        let tags_a = BTreeMap::from([
+            ("os.platform".to_string(), "custom-a".to_string()),
+            ("os.architecture".to_string(), "x86_64".to_string()),
+            ("os.version".to_string(), "9.9.9".to_string()),
+            ("runtime.name".to_string(), "rustc".to_string()),
+            ("runtime.version".to_string(), "1.88.0".to_string()),
+        ]);
+        // pkg-b omits os.version to also verify present-vs-absent disagreement.
+        let tags_b = BTreeMap::from([
+            ("os.platform".to_string(), "linux".to_string()),
+            ("os.architecture".to_string(), "x86_64".to_string()),
+            ("runtime.name".to_string(), "rustc".to_string()),
+            ("runtime.version".to_string(), "1.88.0".to_string()),
+        ]);
+
+        let mut pkg_a = journal("pkg-a", "integration", "test_a", Some(Status::Pass));
+        pkg_a.runtime_tags = tags_a.clone();
+        let mut pkg_b = journal("pkg-b", "integration", "test_b", Some(Status::Pass));
+        pkg_b.runtime_tags = tags_b.clone();
+
+        for (journals, context_tags) in [
+            (vec![pkg_a.clone(), pkg_b.clone()], &tags_a),
+            (vec![pkg_b.clone(), pkg_a.clone()], &tags_a),
+            (vec![pkg_a.clone(), pkg_b.clone()], &tags_b),
+            (vec![pkg_b, pkg_a], &tags_b),
+        ] {
+            let mut ctx = context();
+            ctx.common.extend(context_tags.clone());
+            let folded = fold_run(&journals);
+            let spans = emit("run", &ctx, &folded);
+
+            let find = |kind: Kind, module: Option<&str>| {
+                spans
+                    .iter()
+                    .find(|s| {
+                        s.kind == kind
+                            && module.is_none_or(|m| s.meta.get("test.module").map(String::as_str) == Some(m))
+                    })
+                    .expect("expected span")
+            };
+
+            for kind in [Kind::Suite, Kind::Module] {
+                let span_a = find(kind, Some("pkg-a"));
+                assert_eq!(span_a.meta.get("os.platform").map(String::as_str), Some("custom-a"));
+                assert_eq!(span_a.meta.get("os.version").map(String::as_str), Some("9.9.9"));
+                assert_eq!(span_a.meta.get("os.architecture").map(String::as_str), Some("x86_64"));
+                assert_eq!(span_a.meta.get("runtime.name").map(String::as_str), Some("rustc"));
+                assert_eq!(span_a.meta.get("runtime.version").map(String::as_str), Some("1.88.0"));
+                assert_eq!(span_a.meta.get("language").map(String::as_str), Some("rust"));
+
+                let span_b = find(kind, Some("pkg-b"));
+                assert_eq!(span_b.meta.get("os.platform").map(String::as_str), Some("linux"));
+                assert!(!span_b.meta.contains_key("os.version"));
+                assert_eq!(span_b.meta.get("os.architecture").map(String::as_str), Some("x86_64"));
+                assert_eq!(span_b.meta.get("runtime.name").map(String::as_str), Some("rustc"));
+                assert_eq!(span_b.meta.get("runtime.version").map(String::as_str), Some("1.88.0"));
+                assert_eq!(span_b.meta.get("language").map(String::as_str), Some("rust"));
+            }
+
+            let session = find(Kind::Session, None);
+            assert!(!session.meta.contains_key("os.platform"));
+            assert!(!session.meta.contains_key("os.version"));
+            assert_eq!(session.meta.get("os.architecture").map(String::as_str), Some("x86_64"));
+            assert_eq!(session.meta.get("runtime.name").map(String::as_str), Some("rustc"));
+            assert_eq!(session.meta.get("runtime.version").map(String::as_str), Some("1.88.0"));
+            assert_eq!(session.meta.get("language").map(String::as_str), Some("rust"));
+        }
+    }
+
+    #[test]
+    fn containers_omit_conflicting_runtime_tags_within_same_module_or_suite() {
+        let mut s1_a = journal("pkg-a", "suite_1", "t1", Some(Status::Pass));
+        s1_a.runtime_tags = BTreeMap::from([
+            ("os.version".to_string(), "1.0".to_string()),
+            ("runtime.name".to_string(), "rustc".to_string()),
+        ]);
+        let mut s2 = journal("pkg-a", "suite_2", "t2", Some(Status::Pass));
+        s2.runtime_tags = BTreeMap::from([
+            ("os.version".to_string(), "2.0".to_string()),
+            ("runtime.name".to_string(), "rustc".to_string()),
+        ]);
+
+        let mut ctx = context();
+        ctx.common.insert("os.version".to_string(), "1.0".to_string());
+        ctx.common.insert("runtime.name".to_string(), "rustc".to_string());
+
+        let spans = emit("run", &ctx, &fold_run(&[s1_a.clone(), s2.clone()]));
+        let suite_1 = spans
+            .iter()
+            .find(|s| s.kind == Kind::Suite && s.meta.get("test.suite").map(String::as_str) == Some("suite_1"))
+            .unwrap();
+        let suite_2 = spans
+            .iter()
+            .find(|s| s.kind == Kind::Suite && s.meta.get("test.suite").map(String::as_str) == Some("suite_2"))
+            .unwrap();
+        let module = spans.iter().find(|s| s.kind == Kind::Module).unwrap();
+        let session = spans.iter().find(|s| s.kind == Kind::Session).unwrap();
+
+        assert_eq!(suite_1.meta.get("os.version").map(String::as_str), Some("1.0"));
+        assert_eq!(suite_2.meta.get("os.version").map(String::as_str), Some("2.0"));
+        assert!(!module.meta.contains_key("os.version"));
+        assert!(!session.meta.contains_key("os.version"));
+        assert_eq!(module.meta.get("runtime.name").map(String::as_str), Some("rustc"));
+        assert_eq!(session.meta.get("runtime.name").map(String::as_str), Some("rustc"));
+
+        // Conflicting members inside the same suite omit the conflicting key on the suite too.
+        let mut s1_b = journal("pkg-a", "suite_1", "t3", Some(Status::Pass));
+        s1_b.runtime_tags = BTreeMap::from([
+            ("os.version".to_string(), "3.0".to_string()),
+            ("runtime.name".to_string(), "rustc".to_string()),
+        ]);
+        let spans = emit("run", &ctx, &fold_run(&[s1_a, s1_b, s2]));
+        let suite_1 = spans
+            .iter()
+            .find(|s| s.kind == Kind::Suite && s.meta.get("test.suite").map(String::as_str) == Some("suite_1"))
+            .unwrap();
+        assert!(!suite_1.meta.contains_key("os.version"));
+        assert_eq!(suite_1.meta.get("runtime.name").map(String::as_str), Some("rustc"));
     }
 }
