@@ -47,6 +47,7 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "DD_SERVICE",
     "DD_ENV",
     "DD_TAGS",
+    "DD_TEST_OPTIMIZATION_RUNTIME_TAGS",
     "DD_TEST_SESSION_NAME",
     "DD_GIT_REPOSITORY_URL",
     "DD_GIT_COMMIT_SHA",
@@ -973,6 +974,249 @@ fn nextest_workspace_without_root_git_preserves_package_git_for_test_management(
     }
 }
 
+#[test]
+fn nextest_session_applies_runtime_tags_to_events_containers_and_requests() {
+    let dir = TempDir::new("nextest-runtime-tags");
+    let workspace = dir.path().join("ws-rt");
+    let pkg = workspace.join("pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    let cache = dir.path().join("cache");
+    let run_id = format!("{:016x}", new_id());
+    let recorded = Arc::new(Mutex::new(Recorded::default()));
+    let intake = serve(&recorded);
+    let mut parent = spawn_nextest_parent(dir.path());
+
+    let runtime_tags = r#"{"os.platform":"nx-os","os.architecture":"nx-arch","os.version":"7.7.7","runtime.name":"nx-rustc","runtime.version":"88.0.0","runtime.vendor":"ignored"}"#;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dd-test-wrapper"));
+    for var in SCRUBBED_ENV_VARS {
+        command.env_remove(var);
+    }
+    let mut child = command
+        .arg("agent")
+        .env("DD_API_KEY", "test-key")
+        .env("DD_CIVISIBILITY_AGENTLESS_URL", &intake)
+        .env("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "false")
+        .env("DD_TEST_READ_CACHE_DIR", &cache)
+        .env("DD_TAGS", "os.version:from-dd-tags,runtime.version:from-dd-tags")
+        .env("DD_TEST_OPTIMIZATION_RUNTIME_TAGS", runtime_tags)
+        .env("NEXTEST_EXECUTION_MODE", "process-per-test")
+        .env("NEXTEST_RUN_ID", &run_id)
+        .env("NEXTEST_BINARY_ID", "pkg::integration")
+        .env("NEXTEST_TEST_NAME", "test_one")
+        .env("NEXTEST_WORKSPACE_ROOT", &workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let replies = read_replies(child.stdout.take().unwrap());
+    send(&mut stdin, Message::Hello(hello(&pkg, "pkg", parent.id())));
+    assert!(matches!(reply(&replies), Message::Bootstrap(_)));
+    send(&mut stdin, Message::Test(test_record("test_one")));
+    send(&mut stdin, Message::Finish(Finish::default()));
+    drop(stdin);
+    assert!(matches!(reply(&replies), Message::Finished));
+
+    let mut agent = Process::new(child);
+    parent.stop();
+    let status = wait_for_exit(agent.child(), EXIT_TIMEOUT);
+    assert!(status.success(), "agent exited with {status}");
+
+    let recorded = recorded.lock().unwrap();
+    let expected = [
+        ("os.platform", "nx-os"),
+        ("os.architecture", "nx-arch"),
+        ("os.version", "7.7.7"),
+        ("runtime.name", "nx-rustc"),
+        ("runtime.version", "88.0.0"),
+    ];
+
+    assert!(!recorded.settings_requests.is_empty());
+    assert!(!recorded.known_tests_requests.is_empty());
+    for req in [&recorded.settings_requests[0], &recorded.known_tests_requests[0]] {
+        let configurations = &req["data"]["attributes"]["configurations"];
+        for (key, value) in expected {
+            assert_eq!(configurations[key], value, "configurations[{key}]");
+        }
+        assert!(configurations.get("runtime.vendor").is_none());
+    }
+
+    for kind in ["test", "test_suite_end", "test_module_end", "test_session_end"] {
+        let events: Vec<&Value> = recorded
+            .events
+            .iter()
+            .filter(|e| e["type"].as_str() == Some(kind))
+            .collect();
+        assert!(!events.is_empty(), "expected {kind} event");
+        for event in events {
+            let meta = event["content"]["meta"].as_object().unwrap();
+            for (key, value) in expected {
+                assert_eq!(meta.get(key).and_then(Value::as_str), Some(value), "{kind} meta[{key}]");
+            }
+            assert!(!meta.contains_key("runtime.vendor"), "{kind}");
+        }
+    }
+}
+
+#[test]
+fn nextest_session_preserves_package_scoped_runtime_tags_regardless_of_startup_order() {
+    let override_json = r#"{"os.platform":"pkg-a-os","os.version":"9.9.9"}"#;
+
+    for pkg_a_first in [true, false] {
+        let dir = TempDir::new("nextest-pkg-runtime-tags");
+        let workspace = dir.path().join("ws-pkg-rt");
+        let pkg_a = workspace.join("pkg-a");
+        let pkg_b = workspace.join("pkg-b");
+        std::fs::create_dir_all(&pkg_a).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        let cache = dir.path().join("cache");
+        let run_id = format!("{:016x}", new_id());
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let intake = serve(&recorded);
+        let mut parent = spawn_nextest_parent(dir.path());
+        let parent_pid = parent.id();
+
+        let order: Vec<(&str, &Path, &str, Option<&str>)> = if pkg_a_first {
+            vec![
+                ("pkg-a", &pkg_a, "test_a", Some(override_json)),
+                ("pkg-b", &pkg_b, "test_b", None),
+            ]
+        } else {
+            vec![
+                ("pkg-b", &pkg_b, "test_b", None),
+                ("pkg-a", &pkg_a, "test_a", Some(override_json)),
+            ]
+        };
+
+        let mut agents = Vec::new();
+        for (module, pkg_dir, test_name, runtime_tags) in order {
+            let mut command = agent_command(&cache, &workspace, &intake, &run_id, module, test_name, false);
+            command.current_dir(pkg_dir);
+            if let Some(value) = runtime_tags {
+                command.env("DD_TEST_OPTIMIZATION_RUNTIME_TAGS", value);
+            }
+            let mut child = command.spawn().expect("agent starts");
+            let mut stdin = child.stdin.take().unwrap();
+            let replies = read_replies(child.stdout.take().unwrap());
+
+            send(&mut stdin, Message::Hello(hello(pkg_dir, module, parent_pid)));
+            assert!(matches!(reply(&replies), Message::Bootstrap(_)));
+            send(&mut stdin, Message::Test(test_record(test_name)));
+            send(&mut stdin, Message::Finish(Finish::default()));
+            drop(stdin);
+            assert!(matches!(reply(&replies), Message::Finished));
+            agents.push(Process::new(child));
+        }
+
+        parent.stop();
+        for agent in &mut agents {
+            let status = wait_for_exit(agent.child(), EXIT_TIMEOUT);
+            assert!(status.success(), "agent exited with {status}");
+        }
+
+        let recorded = recorded.lock().unwrap();
+
+        let find_event = |kind: &str, module: Option<&str>| -> &Value {
+            recorded
+                .events
+                .iter()
+                .find(|e| {
+                    e["type"].as_str() == Some(kind)
+                        && module.is_none_or(|m| e["content"]["meta"]["test.module"].as_str() == Some(m))
+                })
+                .unwrap_or_else(|| panic!("missing {kind} for {module:?} (pkg_a_first={pkg_a_first})"))
+        };
+
+        let pkg_b_test_meta = find_event("test", Some("pkg-b"))["content"]["meta"]
+            .as_object()
+            .unwrap();
+        let pkg_b_os_platform = pkg_b_test_meta
+            .get("os.platform")
+            .and_then(Value::as_str)
+            .expect("pkg-b test must carry detected os.platform");
+        assert_ne!(
+            pkg_b_os_platform, "pkg-a-os",
+            "pkg-b must keep its detected os.platform (pkg_a_first={pkg_a_first})"
+        );
+        let pkg_b_os_version = pkg_b_test_meta.get("os.version").and_then(Value::as_str);
+        assert_ne!(
+            pkg_b_os_version,
+            Some("9.9.9"),
+            "pkg-b must keep its detected os.version (pkg_a_first={pkg_a_first})"
+        );
+        let agreed_arch = pkg_b_test_meta
+            .get("os.architecture")
+            .and_then(Value::as_str)
+            .expect("os.architecture");
+
+        for kind in ["test", "test_suite_end", "test_module_end"] {
+            let meta_a = find_event(kind, Some("pkg-a"))["content"]["meta"].as_object().unwrap();
+            assert_eq!(
+                meta_a.get("os.platform").and_then(Value::as_str),
+                Some("pkg-a-os"),
+                "{kind} pkg-a os.platform (pkg_a_first={pkg_a_first})"
+            );
+            assert_eq!(
+                meta_a.get("os.version").and_then(Value::as_str),
+                Some("9.9.9"),
+                "{kind} pkg-a os.version (pkg_a_first={pkg_a_first})"
+            );
+            assert_eq!(meta_a.get("os.architecture").and_then(Value::as_str), Some(agreed_arch));
+            assert_eq!(meta_a.get("runtime.name").and_then(Value::as_str), Some("rustc"));
+            assert_eq!(meta_a.get("runtime.version").and_then(Value::as_str), Some("1.88.0"));
+
+            let meta_b = find_event(kind, Some("pkg-b"))["content"]["meta"].as_object().unwrap();
+            assert_eq!(
+                meta_b.get("os.platform").and_then(Value::as_str),
+                Some(pkg_b_os_platform),
+                "{kind} pkg-b os.platform (pkg_a_first={pkg_a_first})"
+            );
+            assert_eq!(
+                meta_b.get("os.version").and_then(Value::as_str),
+                pkg_b_os_version,
+                "{kind} pkg-b os.version (pkg_a_first={pkg_a_first})"
+            );
+            assert_eq!(meta_b.get("os.architecture").and_then(Value::as_str), Some(agreed_arch));
+            assert_eq!(meta_b.get("runtime.name").and_then(Value::as_str), Some("rustc"));
+            assert_eq!(meta_b.get("runtime.version").and_then(Value::as_str), Some("1.88.0"));
+        }
+
+        let session_meta = find_event("test_session_end", None)["content"]["meta"]
+            .as_object()
+            .unwrap();
+        assert!(
+            !session_meta.contains_key("os.platform"),
+            "session must omit conflicting os.platform (pkg_a_first={pkg_a_first})"
+        );
+        assert!(
+            !session_meta.contains_key("os.version"),
+            "session must omit conflicting os.version (pkg_a_first={pkg_a_first})"
+        );
+        assert_eq!(
+            session_meta.get("os.architecture").and_then(Value::as_str),
+            Some(agreed_arch)
+        );
+        assert_eq!(session_meta.get("runtime.name").and_then(Value::as_str), Some("rustc"));
+        assert_eq!(
+            session_meta.get("runtime.version").and_then(Value::as_str),
+            Some("1.88.0")
+        );
+
+        let settings_platforms: Vec<&str> = recorded
+            .settings_requests
+            .iter()
+            .filter_map(|req| req["data"]["attributes"]["configurations"]["os.platform"].as_str())
+            .collect();
+        assert!(
+            settings_platforms.contains(&"pkg-a-os") && settings_platforms.contains(&pkg_b_os_platform),
+            "expected settings requests for both packages' configurations, got {settings_platforms:?}"
+        );
+    }
+}
+
 fn hello(dir: &Path, module: &str, parent_pid: u32) -> Hello {
     Hello {
         module: module.to_string(),
@@ -1163,6 +1407,8 @@ impl Drop for TempDir {
 #[derive(Default)]
 struct Recorded {
     events: Vec<Value>,
+    settings_requests: Vec<Value>,
+    known_tests_requests: Vec<Value>,
     tm_repo_urls: Vec<String>,
     fail_test_management: bool,
 }
@@ -1197,10 +1443,16 @@ fn handle(mut stream: TcpStream, recorded: &Arc<Mutex<Recorded>>) {
     };
     let response = match path.as_str() {
         "/api/v2/libraries/tests/services/setting" => {
+            if let Ok(req) = serde_json::from_slice::<Value>(&body) {
+                recorded.lock().unwrap().settings_requests.push(req);
+            }
             r#"{"data":{"attributes":{"flaky_test_retries_enabled":true,"known_tests_enabled":true,"early_flake_detection":{"enabled":true,"faulty_session_threshold":30,"slow_test_retries":{"5s":3}},"test_management":{"enabled":true,"attempt_to_fix_retries":5}}}}"#
                 .to_string()
         }
         "/api/v2/ci/libraries/tests" => {
+            if let Ok(req) = serde_json::from_slice::<Value>(&body) {
+                recorded.lock().unwrap().known_tests_requests.push(req);
+            }
             r#"{"data":{"attributes":{"tests":{"pkg":{"integration":["known"]}}}}}"#.to_string()
         }
         "/api/v2/test/libraries/test-management/tests" => {

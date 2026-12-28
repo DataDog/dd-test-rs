@@ -5,6 +5,16 @@ use dd_test_core::env::parse_bool;
 use std::collections::BTreeMap;
 use std::env;
 
+/// The `os.*` and `runtime.*` tag keys reported by this library that
+/// `DD_TEST_OPTIMIZATION_RUNTIME_TAGS` may override.
+pub const RUNTIME_TAG_KEYS: [&str; 5] = [
+    "os.platform",
+    "os.architecture",
+    "os.version",
+    "runtime.name",
+    "runtime.version",
+];
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Empty when `DD_API_KEY` is not set.
@@ -17,6 +27,10 @@ pub struct Config {
     pub session_name: Option<String>,
     /// `DD_TAGS`, added to every event.
     pub tags: BTreeMap<String, String>,
+    /// `DD_TEST_OPTIMIZATION_RUNTIME_TAGS`, overriding detected `os.*` and `runtime.*` tags.
+    pub runtime_tags: BTreeMap<String, String>,
+    /// Warning emitted when `DD_TEST_OPTIMIZATION_RUNTIME_TAGS` is malformed.
+    pub runtime_tags_warning: Option<String>,
     pub flaky_retry_enabled: bool,
     pub flaky_retry_count: u32,
     pub total_flaky_retry_count: u32,
@@ -38,6 +52,10 @@ impl Config {
         let flag = |key: &str, default: bool| non_empty(key).and_then(|v| parse_bool(&v)).unwrap_or(default);
         let count = |key: &str| non_empty(key).and_then(|v| v.parse::<u32>().ok());
 
+        let (runtime_tags, runtime_tags_warning) = non_empty("DD_TEST_OPTIMIZATION_RUNTIME_TAGS")
+            .map(|v| parse_runtime_tags(&v))
+            .unwrap_or_default();
+
         Config {
             api_key: non_empty("DD_API_KEY").unwrap_or_default(),
             site: non_empty("DD_SITE").unwrap_or_else(|| "datadoghq.com".to_string()),
@@ -46,6 +64,8 @@ impl Config {
             env: non_empty("DD_ENV"),
             session_name: non_empty("DD_TEST_SESSION_NAME"),
             tags: non_empty("DD_TAGS").map(|v| parse_tags(&v)).unwrap_or_default(),
+            runtime_tags,
+            runtime_tags_warning,
             flaky_retry_enabled: flag("DD_CIVISIBILITY_FLAKY_RETRY_ENABLED", true),
             flaky_retry_count: count("DD_CIVISIBILITY_FLAKY_RETRY_COUNT").unwrap_or(5),
             total_flaky_retry_count: count("DD_CIVISIBILITY_TOTAL_FLAKY_RETRY_COUNT").unwrap_or(1000),
@@ -70,6 +90,40 @@ fn parse_tags(value: &str) -> BTreeMap<String, String> {
             (!key.is_empty()).then(|| (key.to_string(), value.trim().to_string()))
         })
         .collect()
+}
+
+/// Parses `DD_TEST_OPTIMIZATION_RUNTIME_TAGS` as a JSON object mapping accepted
+/// `os.*`/`runtime.*` tag keys to non-empty trimmed string values.
+fn parse_runtime_tags(value: &str) -> (BTreeMap<String, String>, Option<String>) {
+    let parsed: serde_json::Value = match serde_json::from_str(value) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return (
+                BTreeMap::new(),
+                Some(format!("ignoring invalid DD_TEST_OPTIMIZATION_RUNTIME_TAGS: {error}")),
+            );
+        }
+    };
+    let Some(map) = parsed.as_object() else {
+        return (
+            BTreeMap::new(),
+            Some("ignoring DD_TEST_OPTIMIZATION_RUNTIME_TAGS: expected a JSON object".to_string()),
+        );
+    };
+    let mut overrides = BTreeMap::new();
+    for (key, val) in map {
+        if !RUNTIME_TAG_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let Some(text) = val.as_str() else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            overrides.insert(key.clone(), trimmed.to_string());
+        }
+    }
+    (overrides, None)
 }
 
 #[cfg(test)]
@@ -119,5 +173,96 @@ mod tests {
             [pair("flag", ""), pair("team", "ci"), pair("url", "http://x:1")]
         );
         assert!(config(&[]).tags.is_empty());
+    }
+
+    #[test]
+    fn runtime_tags_unset_empty_or_whitespace_sets_no_override_or_warning() {
+        for c in [
+            config(&[]),
+            config(&[("DD_TEST_OPTIMIZATION_RUNTIME_TAGS", "")]),
+            config(&[("DD_TEST_OPTIMIZATION_RUNTIME_TAGS", "   \t\n  ")]),
+        ] {
+            assert!(c.runtime_tags.is_empty());
+            assert!(c.runtime_tags_warning.is_none());
+        }
+    }
+
+    #[test]
+    fn runtime_tags_parses_all_supported_keys_and_trims_values() {
+        let c = config(&[(
+            "DD_TEST_OPTIMIZATION_RUNTIME_TAGS",
+            r#"{
+                "os.platform": "  linux-custom ",
+                "os.architecture": "\tx86_64-custom\n",
+                "os.version": " 6.12.0 ",
+                "runtime.name": " rustc-custom ",
+                "runtime.version": " 1.99.0 "
+            }"#,
+        )]);
+        assert!(c.runtime_tags_warning.is_none());
+        assert_eq!(
+            c.runtime_tags.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("os.architecture".to_string(), "x86_64-custom".to_string()),
+                ("os.platform".to_string(), "linux-custom".to_string()),
+                ("os.version".to_string(), "6.12.0".to_string()),
+                ("runtime.name".to_string(), "rustc-custom".to_string()),
+                ("runtime.version".to_string(), "1.99.0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn runtime_tags_ignores_unknown_unreported_empty_and_non_string_values() {
+        let c = config(&[(
+            "DD_TEST_OPTIMIZATION_RUNTIME_TAGS",
+            r#"{
+                "os.version": "6.12.0",
+                "os.platform": "   ",
+                "os.architecture": "",
+                "runtime.name": null,
+                "runtime.version": 188,
+                "runtime.vendor": "ignored-unreported",
+                "runtime.architecture": "ignored-unreported",
+                "os.name": "ignored-unknown",
+                "custom.key": "ignored",
+                "bool_key": true,
+                "arr_key": ["a"],
+                "obj_key": {"k": "v"}
+            }"#,
+        )]);
+        assert!(c.runtime_tags_warning.is_none());
+        assert_eq!(
+            c.runtime_tags.into_iter().collect::<Vec<_>>(),
+            vec![("os.version".to_string(), "6.12.0".to_string())]
+        );
+    }
+
+    #[test]
+    fn runtime_tags_duplicate_keys_use_last_value() {
+        let c = config(&[(
+            "DD_TEST_OPTIMIZATION_RUNTIME_TAGS",
+            r#"{"os.version":"1.0","os.version":"2.0","runtime.name":"a","runtime.name":"","runtime.version":"1.80","runtime.version":123}"#,
+        )]);
+        assert!(c.runtime_tags_warning.is_none());
+        assert_eq!(
+            c.runtime_tags.into_iter().collect::<Vec<_>>(),
+            vec![("os.version".to_string(), "2.0".to_string())]
+        );
+    }
+
+    #[test]
+    fn runtime_tags_warns_on_invalid_json_or_non_object() {
+        for raw in ["{broken", "[]", "\"text\"", "42", "true", "null"] {
+            let c = config(&[("DD_TEST_OPTIMIZATION_RUNTIME_TAGS", raw)]);
+            assert!(c.runtime_tags.is_empty(), "raw={raw}");
+            assert!(
+                c.runtime_tags_warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains("DD_TEST_OPTIMIZATION_RUNTIME_TAGS")),
+                "expected warning for raw={raw}, got {:?}",
+                c.runtime_tags_warning
+            );
+        }
     }
 }

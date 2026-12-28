@@ -20,6 +20,7 @@ use dd_test_core::{debug, warn};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -81,6 +82,7 @@ pub struct SharedState {
     client: OnceLock<Result<Arc<SharedClient>, String>>,
     repos: Mutex<HashMap<RepoKey, Arc<CachedRepo>>>,
     telemetry: Mutex<HashMap<TelemetryKey, Option<Arc<Telemetry>>>>,
+    warned_runtime_tags: AtomicBool,
 }
 
 impl SharedState {
@@ -97,6 +99,7 @@ impl SharedState {
             client: OnceLock::new(),
             repos: Mutex::new(HashMap::new()),
             telemetry: Mutex::new(HashMap::new()),
+            warned_runtime_tags: AtomicBool::new(false),
         }
     }
 
@@ -283,6 +286,9 @@ pub struct AgentSession {
 
 impl AgentSession {
     pub fn start(hello: &Hello, config: Config) -> (AgentSession, Bootstrap) {
+        if let Some(warning) = &config.runtime_tags_warning {
+            warn!("{warning}");
+        }
         let working_dir = canonical(Path::new(&hello.working_dir));
         let provider_tags = ci::provider_tags(&ProcessEnv);
         let nextest_run_id = std::env::var("NEXTEST_RUN_ID").ok();
@@ -323,6 +329,11 @@ impl AgentSession {
     /// Starts a session reusing the daemon's shared transport, telemetry, and
     /// cached git/CODEOWNERS discovery.
     pub fn start_shared(hello: &Hello, shared: &SharedState) -> (AgentSession, Bootstrap) {
+        if let Some(warning) = &shared.config.runtime_tags_warning {
+            if !shared.warned_runtime_tags.swap(true, Ordering::AcqRel) {
+                warn!("{warning}");
+            }
+        }
         let working_dir = canonical(Path::new(&hello.working_dir));
         let cache = shared.cache(&hello.library_version);
         let repo = shared.repo_for(&working_dir, cache.as_ref());
@@ -379,6 +390,9 @@ impl AgentSession {
         }
         configurations.insert("runtime.name".to_string(), "rustc".to_string());
         configurations.insert("runtime.version".to_string(), hello.rustc_version.clone());
+        for (key, value) in &config.runtime_tags {
+            configurations.insert(key.clone(), value.clone());
+        }
 
         let mut common = config.tags.clone();
         common.extend(tags.clone());
@@ -1810,5 +1824,89 @@ mod tests {
             "missing shared run coordination must fall back to the current attempt result"
         );
         session.finish(Some(Finish::default()));
+    }
+
+    #[test]
+    fn runtime_tags_override_common_tags_precede_dd_tags_and_warn_once_in_shared_state() {
+        let hello = Hello {
+            module: "m".into(),
+            crate_name: "c".into(),
+            binary: "b".into(),
+            rustc_version: "1.88.0".into(),
+            library_version: "0.0.0".into(),
+            command: "cargo test".into(),
+            working_dir: std::env::temp_dir()
+                .join(format!("dd-test-session-rt-{:x}", new_id()))
+                .to_string_lossy()
+                .to_string(),
+            parent_pid: None,
+        };
+        let (url, _) = poisoning_server();
+        let config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_CIVISIBILITY_AGENTLESS_URL" => Some(url.clone()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("false".into()),
+            "DD_TAGS" => Some("os.version:from-dd-tags,runtime.version:from-dd-tags,team:ci".into()),
+            "DD_TEST_OPTIMIZATION_RUNTIME_TAGS" => {
+                Some(r#"{"os.version":"6.12.0","runtime.name":"custom-rustc","runtime.vendor":"ignored"}"#.into())
+            }
+            _ => None,
+        });
+        let (mut session, _) = AgentSession::start(&hello, config);
+        assert_eq!(session.common.get("os.version").map(String::as_str), Some("6.12.0"));
+        assert_eq!(
+            session.common.get("runtime.name").map(String::as_str),
+            Some("custom-rustc")
+        );
+        // Unspecified keys keep their auto-detected values (and still take precedence over DD_TAGS).
+        assert_eq!(
+            session.common.get("os.platform").map(String::as_str),
+            Some(os_platform())
+        );
+        assert_eq!(
+            session.common.get("os.architecture").map(String::as_str),
+            Some(std::env::consts::ARCH)
+        );
+        assert_eq!(
+            session.common.get("runtime.version").map(String::as_str),
+            Some("1.88.0")
+        );
+        assert_eq!(
+            session.common.get("test.framework_version").map(String::as_str),
+            Some("1.88.0")
+        );
+        assert_eq!(session.common.get("team").map(String::as_str), Some("ci"));
+        assert!(!session.common.contains_key("runtime.vendor"));
+        session.finish(Some(Finish::default()));
+
+        // Malformed DD_TEST_OPTIMIZATION_RUNTIME_TAGS warns once per SharedState via warn_sink.
+        let bad_config = Config::from_lookup(|key| match key {
+            "DD_API_KEY" => Some("k".into()),
+            "DD_CIVISIBILITY_AGENTLESS_URL" => Some(url.clone()),
+            "DD_INSTRUMENTATION_TELEMETRY_ENABLED" => Some("false".into()),
+            "DD_TEST_OPTIMIZATION_RUNTIME_TAGS" => Some("{invalid".into()),
+            _ => None,
+        });
+        let shared = SharedState::new(bad_config, None);
+        let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_warnings = Arc::clone(&warnings);
+        let sink: dd_test_core::log::WarnSink = Arc::new(move |msg: &str| {
+            sink_warnings.lock().unwrap().push(msg.to_string());
+        });
+        dd_test_core::log::with_warn_sink(Some(sink), || {
+            let (mut s1, _) = AgentSession::start_shared(&hello, &shared);
+            let (mut s2, _) = AgentSession::start_shared(&hello, &shared);
+            assert_eq!(s1.common.get("runtime.name").map(String::as_str), Some("rustc"));
+            s1.finish(Some(Finish::default()));
+            s2.finish(Some(Finish::default()));
+        });
+        let rt_warnings: Vec<_> = warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|w| w.contains("DD_TEST_OPTIMIZATION_RUNTIME_TAGS"))
+            .cloned()
+            .collect();
+        assert_eq!(rt_warnings.len(), 1, "expected exactly one warning: {rt_warnings:?}");
     }
 }

@@ -53,6 +53,7 @@ struct Recorded {
     test_management: Option<&'static str>,
     paths: Vec<String>,
     settings_requests: Vec<Value>,
+    known_tests_requests: Vec<Value>,
     events: Vec<Value>,
     session_names: Vec<String>,
     telemetry: Vec<Value>,
@@ -113,6 +114,11 @@ fn handle(stream: TcpStream, recorded: &Mutex<Recorded>) {
         recorded.paths.push(path.clone());
         if path == "/api/v2/libraries/tests/services/setting" {
             recorded.settings_requests.push(serde_json::from_slice(&body).unwrap());
+        }
+        if path == "/api/v2/ci/libraries/tests" {
+            recorded
+                .known_tests_requests
+                .push(serde_json::from_slice(&body).unwrap());
         }
         if path == "/api/v2/apmtelemetry" {
             recorded.telemetry.push(serde_json::from_slice(&body).unwrap());
@@ -279,6 +285,7 @@ fn command_in(
         .env_remove("RUSTC_WRAPPER")
         // The fixture proves a retry does not see a variable the run did not set.
         .env_remove("DD_TEST_E2E_ENV_ADDED")
+        .env_remove("DD_TEST_OPTIMIZATION_RUNTIME_TAGS")
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2351,4 +2358,125 @@ fn falls_back_to_probing_when_a_compiler_launcher_overrides_the_rustc_version() 
             .iter()
             .any(|event| meta(event, "test.status") == "pass")
     });
+}
+
+#[test]
+fn runtime_tags_override_events_and_requests_without_changing_telemetry() {
+    let run = run_fixture(
+        &["test", "--quiet", "--test", "integration", "--", "--exact", "adds"],
+        &[
+            (
+                "DD_TAGS",
+                "team:ci,os.version:from-dd-tags,runtime.version:from-dd-tags,os.platform:from-dd-tags",
+            ),
+            (
+                "DD_TEST_OPTIMIZATION_RUNTIME_TAGS",
+                r#"{
+                    "os.platform": " custom-os ",
+                    "os.architecture": " custom-arch ",
+                    "os.version": " 9.9.9 ",
+                    "runtime.name": " custom-rustc ",
+                    "runtime.version": " 99.0.0 ",
+                    "runtime.vendor": "ignored-vendor",
+                    "os.name": "ignored-os-name",
+                    "unknown.key": "ignored"
+                }"#,
+            ),
+        ],
+    );
+    assert!(
+        run.output.status.success(),
+        "cargo test failed:\n{}",
+        String::from_utf8_lossy(&run.output.stderr)
+    );
+    wait_until(&run, "telemetry payload", |recorded| !recorded.telemetry.is_empty());
+
+    let recorded = run.recorded.lock().unwrap();
+    let expected = [
+        ("os.platform", "custom-os"),
+        ("os.architecture", "custom-arch"),
+        ("os.version", "9.9.9"),
+        ("runtime.name", "custom-rustc"),
+        ("runtime.version", "99.0.0"),
+    ];
+
+    assert!(!recorded.settings_requests.is_empty(), "expected settings request");
+    assert!(
+        !recorded.known_tests_requests.is_empty(),
+        "expected known tests request"
+    );
+    for (label, requests) in [
+        ("settings", &recorded.settings_requests),
+        ("known_tests", &recorded.known_tests_requests),
+    ] {
+        let configurations = &requests[0]["data"]["attributes"]["configurations"];
+        for (key, value) in expected {
+            assert_eq!(configurations[key], value, "{label} configurations[{key}]");
+        }
+        assert!(configurations.get("runtime.vendor").is_none(), "{label}");
+        assert!(configurations.get("os.name").is_none(), "{label}");
+        assert!(configurations.get("unknown.key").is_none(), "{label}");
+    }
+
+    for kind in ["test", "test_suite_end", "test_module_end", "test_session_end"] {
+        let events = events_of(&recorded.events, kind);
+        assert!(!events.is_empty(), "expected {kind} events");
+        for event in events {
+            for (key, value) in expected {
+                assert_eq!(meta(event, key), value, "{kind} meta[{key}]");
+            }
+            assert_eq!(meta(event, "team"), "ci", "{kind}");
+            assert_ne!(
+                meta(event, "test.framework_version"),
+                "99.0.0",
+                "{kind} test.framework_version should remain detected rustc version"
+            );
+            let event_meta = event.pointer("/content/meta").and_then(Value::as_object).unwrap();
+            assert!(!event_meta.contains_key("runtime.vendor"), "{kind}");
+            assert!(!event_meta.contains_key("os.name"), "{kind}");
+            assert!(!event_meta.contains_key("unknown.key"), "{kind}");
+        }
+    }
+
+    // Telemetry host and application runtime fields must stay auto-detected, never overridden.
+    assert!(!recorded.telemetry.is_empty(), "expected telemetry requests");
+    for payload in &recorded.telemetry {
+        if let Some(host) = payload.get("host").and_then(Value::as_object) {
+            assert_ne!(host.get("os").and_then(Value::as_str), Some("custom-os"));
+            assert_ne!(host.get("os_version").and_then(Value::as_str), Some("9.9.9"));
+            assert_ne!(host.get("architecture").and_then(Value::as_str), Some("custom-arch"));
+        }
+        if let Some(app) = payload.get("application").and_then(Value::as_object) {
+            assert_ne!(
+                app.get("language_version").and_then(Value::as_str),
+                Some("99.0.0"),
+                "telemetry language_version must remain auto-detected"
+            );
+            assert_eq!(app.get("language_name").and_then(Value::as_str), Some("rust"));
+        }
+    }
+}
+
+#[test]
+fn invalid_runtime_tags_warns_and_keeps_detected_values() {
+    for raw in ["{not-valid-json", r#"["os.version"]"#] {
+        let run = run_fixture(
+            &["test", "--quiet", "--test", "integration", "--", "--exact", "adds"],
+            &[("DD_TEST_OPTIMIZATION_RUNTIME_TAGS", raw)],
+        );
+        let stderr = String::from_utf8_lossy(&run.output.stderr);
+        assert!(run.output.status.success(), "raw={raw} stderr:\n{stderr}");
+        assert!(
+            stderr.contains("[dd-test warn]") && stderr.contains("DD_TEST_OPTIMIZATION_RUNTIME_TAGS"),
+            "expected warning for raw={raw}, got stderr:\n{stderr}"
+        );
+        let recorded = run.recorded.lock().unwrap();
+        let configurations = &recorded.settings_requests[0]["data"]["attributes"]["configurations"];
+        assert_eq!(configurations["runtime.name"], "rustc");
+        assert_eq!(configurations["os.architecture"], std::env::consts::ARCH);
+        for event in events_of(&recorded.events, "test") {
+            assert_eq!(meta(event, "runtime.name"), "rustc");
+            assert_eq!(meta(event, "os.architecture"), std::env::consts::ARCH);
+        }
+    }
 }
