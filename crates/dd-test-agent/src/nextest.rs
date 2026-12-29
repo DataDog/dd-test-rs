@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const JOURNAL_VERSION: u32 = 2;
@@ -1898,16 +1899,16 @@ impl RuntimeTagAgreement {
         }
     }
 
-    fn apply(&self, meta: &mut BTreeMap<String, String>) {
+    fn apply(&self, span: &mut Span) {
         if !self.observed {
             return;
         }
         for key in RUNTIME_TAG_KEYS {
-            meta.remove(key);
+            span.remove(key);
         }
         for (key, value) in &self.values {
             if let Some(value) = value {
-                meta.insert(key.clone(), value.clone());
+                span.set(key, value.clone());
             }
         }
     }
@@ -2130,6 +2131,7 @@ fn emit(run_id: &str, context: &Context, folded: &Folded) -> Vec<Span> {
     let session_id = derived_id(&[run_id, "session"]);
     let mut common = context.common.clone();
     common.remove("span.kind");
+    let common = Arc::new(common);
     let module_id = |module: &str| derived_id(&[run_id, "module", module]);
     let mut spans = Vec::with_capacity(folded.suites.len() + folded.modules.len() + 1);
 
@@ -2146,8 +2148,8 @@ fn emit(run_id: &str, context: &Context, folded: &Folded) -> Vec<Span> {
         span.module_id = module_id(&suite.module);
         span.suite_id = derived_id(&[run_id, "suite", &suite.module, &suite.name]);
         span.duration = suite.end - suite.start;
-        span.meta = common.clone();
-        suite.runtime_tags.apply(&mut span.meta);
+        span.set_common(Arc::clone(&common));
+        suite.runtime_tags.apply(&mut span);
         span.set("test.module", suite.module.clone());
         span.set("test.command", context.command.clone());
         span.set("test.working_directory", suite.working_directory.clone());
@@ -2176,8 +2178,8 @@ fn emit(run_id: &str, context: &Context, folded: &Folded) -> Vec<Span> {
         span.session_id = session_id;
         span.module_id = module_id(name);
         span.duration = module.end - module.start;
-        span.meta = common.clone();
-        module.runtime_tags.apply(&mut span.meta);
+        span.set_common(Arc::clone(&common));
+        module.runtime_tags.apply(&mut span);
         span.set("test.module", name);
         span.set("test.command", context.command.clone());
         span.set("test.working_directory", module.working_directory.clone());
@@ -2206,8 +2208,8 @@ fn emit(run_id: &str, context: &Context, folded: &Folded) -> Vec<Span> {
     );
     span.session_id = session_id;
     span.duration = session.end - session.start;
-    span.meta = common;
-    session.runtime_tags.apply(&mut span.meta);
+    span.set_common(common);
+    session.runtime_tags.apply(&mut span);
     if let [module] = folded.modules.as_slice() {
         span.set("test.module", module.module.clone().unwrap_or_default());
     }
@@ -2764,13 +2766,13 @@ mod tests {
         let session = spans.last().unwrap();
         assert_eq!(session.kind, Kind::Session);
         assert_eq!(session.resource, "libtest.test_session.cargo-nextest nextest run");
-        assert_eq!(session.meta["test.status"], "fail");
-        assert_eq!(session.meta["test.early_flake.enabled"], "true");
-        assert!(!session.meta.contains_key("span.kind"));
+        assert_eq!(session.tag("test.status"), Some("fail"));
+        assert_eq!(session.tag("test.early_flake.enabled"), Some("true"));
+        assert!(session.tag("span.kind").is_none());
         assert!(spans.iter().all(|span| span.session_id == session.session_id));
         let module = spans.iter().find(|span| span.kind == Kind::Module).unwrap();
-        assert_eq!(module.meta["test.module"], "fixture");
-        assert!(!module.meta.contains_key("error.message"));
+        assert_eq!(module.tag("test.module"), Some("fixture"));
+        assert!(module.tag("error.message").is_none());
     }
 
     #[test]
@@ -4318,29 +4320,29 @@ mod tests {
 
             for kind in [Kind::Suite, Kind::Module] {
                 let span_a = find(kind, Some("pkg-a"));
-                assert_eq!(span_a.meta.get("os.platform").map(String::as_str), Some("custom-a"));
-                assert_eq!(span_a.meta.get("os.version").map(String::as_str), Some("9.9.9"));
-                assert_eq!(span_a.meta.get("os.architecture").map(String::as_str), Some("x86_64"));
-                assert_eq!(span_a.meta.get("runtime.name").map(String::as_str), Some("rustc"));
-                assert_eq!(span_a.meta.get("runtime.version").map(String::as_str), Some("1.88.0"));
-                assert_eq!(span_a.meta.get("language").map(String::as_str), Some("rust"));
+                assert_eq!(span_a.tag("os.platform"), Some("custom-a"));
+                assert_eq!(span_a.tag("os.version"), Some("9.9.9"));
+                assert_eq!(span_a.tag("os.architecture"), Some("x86_64"));
+                assert_eq!(span_a.tag("runtime.name"), Some("rustc"));
+                assert_eq!(span_a.tag("runtime.version"), Some("1.88.0"));
+                assert_eq!(span_a.tag("language"), Some("rust"));
 
                 let span_b = find(kind, Some("pkg-b"));
-                assert_eq!(span_b.meta.get("os.platform").map(String::as_str), Some("linux"));
-                assert!(!span_b.meta.contains_key("os.version"));
-                assert_eq!(span_b.meta.get("os.architecture").map(String::as_str), Some("x86_64"));
-                assert_eq!(span_b.meta.get("runtime.name").map(String::as_str), Some("rustc"));
-                assert_eq!(span_b.meta.get("runtime.version").map(String::as_str), Some("1.88.0"));
-                assert_eq!(span_b.meta.get("language").map(String::as_str), Some("rust"));
+                assert_eq!(span_b.tag("os.platform"), Some("linux"));
+                assert!(span_b.tag("os.version").is_none());
+                assert_eq!(span_b.tag("os.architecture"), Some("x86_64"));
+                assert_eq!(span_b.tag("runtime.name"), Some("rustc"));
+                assert_eq!(span_b.tag("runtime.version"), Some("1.88.0"));
+                assert_eq!(span_b.tag("language"), Some("rust"));
             }
 
             let session = find(Kind::Session, None);
-            assert!(!session.meta.contains_key("os.platform"));
-            assert!(!session.meta.contains_key("os.version"));
-            assert_eq!(session.meta.get("os.architecture").map(String::as_str), Some("x86_64"));
-            assert_eq!(session.meta.get("runtime.name").map(String::as_str), Some("rustc"));
-            assert_eq!(session.meta.get("runtime.version").map(String::as_str), Some("1.88.0"));
-            assert_eq!(session.meta.get("language").map(String::as_str), Some("rust"));
+            assert!(session.tag("os.platform").is_none());
+            assert!(session.tag("os.version").is_none());
+            assert_eq!(session.tag("os.architecture"), Some("x86_64"));
+            assert_eq!(session.tag("runtime.name"), Some("rustc"));
+            assert_eq!(session.tag("runtime.version"), Some("1.88.0"));
+            assert_eq!(session.tag("language"), Some("rust"));
         }
     }
 
@@ -4373,12 +4375,12 @@ mod tests {
         let module = spans.iter().find(|s| s.kind == Kind::Module).unwrap();
         let session = spans.iter().find(|s| s.kind == Kind::Session).unwrap();
 
-        assert_eq!(suite_1.meta.get("os.version").map(String::as_str), Some("1.0"));
-        assert_eq!(suite_2.meta.get("os.version").map(String::as_str), Some("2.0"));
-        assert!(!module.meta.contains_key("os.version"));
-        assert!(!session.meta.contains_key("os.version"));
-        assert_eq!(module.meta.get("runtime.name").map(String::as_str), Some("rustc"));
-        assert_eq!(session.meta.get("runtime.name").map(String::as_str), Some("rustc"));
+        assert_eq!(suite_1.tag("os.version"), Some("1.0"));
+        assert_eq!(suite_2.tag("os.version"), Some("2.0"));
+        assert!(module.tag("os.version").is_none());
+        assert!(session.tag("os.version").is_none());
+        assert_eq!(module.tag("runtime.name"), Some("rustc"));
+        assert_eq!(session.tag("runtime.name"), Some("rustc"));
 
         // Conflicting members inside the same suite omit the conflicting key on the suite too.
         let mut s1_b = journal("pkg-a", "suite_1", "t3", Some(Status::Pass));
@@ -4389,9 +4391,9 @@ mod tests {
         let spans = emit("run", &ctx, &fold_run(&[s1_a, s1_b, s2]));
         let suite_1 = spans
             .iter()
-            .find(|s| s.kind == Kind::Suite && s.meta.get("test.suite").map(String::as_str) == Some("suite_1"))
+            .find(|s| s.kind == Kind::Suite && s.tag("test.suite") == Some("suite_1"))
             .unwrap();
-        assert!(!suite_1.meta.contains_key("os.version"));
-        assert_eq!(suite_1.meta.get("runtime.name").map(String::as_str), Some("rustc"));
+        assert!(suite_1.tag("os.version").is_none());
+        assert_eq!(suite_1.tag("runtime.name"), Some("rustc"));
     }
 }

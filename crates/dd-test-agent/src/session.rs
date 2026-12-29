@@ -262,7 +262,7 @@ pub struct AgentSession {
     codeowners: Option<Arc<Codeowners>>,
     codeowners_cache: HashMap<String, Option<String>>,
     metadata: Metadata,
-    common: Tags,
+    common: Arc<Tags>,
     session_id: u64,
     module_id: u64,
     start: i64,
@@ -502,7 +502,7 @@ impl AgentSession {
             codeowners,
             codeowners_cache: HashMap::new(),
             metadata,
-            common,
+            common: Arc::new(common),
             session_id: new_id(),
             module_id: new_id(),
             start: now_nanos(),
@@ -535,7 +535,7 @@ impl AgentSession {
             early_flake_detection: self.early_flake_detection,
             test_management: self.test_management,
             has_codeowner,
-            common: self.common.clone(),
+            common: (*self.common).clone(),
         };
         let Some(run) = nextest::join(
             hello,
@@ -596,7 +596,7 @@ impl AgentSession {
         span.session_id = self.session_id;
         span.module_id = self.module_id;
         span.duration = record.duration;
-        span.meta = self.common.clone();
+        span.set_common(Arc::clone(&self.common));
         span.set("test.module", self.module.clone());
         span.set("test.command", self.command.clone());
         span.set("test.working_directory", self.working_directory.clone());
@@ -632,7 +632,7 @@ impl AgentSession {
                 }
             }
         }
-        span.meta.extend(record.tags);
+        span.extend_meta(record.tags);
         if let Some(error) = record.error {
             span.error = true;
             span.set("error.type", error.kind);
@@ -784,8 +784,8 @@ impl AgentSession {
         let mut span = Span::new(kind, name, resource, &self.service, self.start);
         span.session_id = self.session_id;
         span.module_id = self.module_id;
-        span.meta = self.common.clone();
-        span.meta.remove("span.kind");
+        span.set_common(Arc::clone(&self.common));
+        span.remove("span.kind");
         span.set("test.module", self.module.clone());
         span.set("test.command", self.command.clone());
         span.set("test.working_directory", self.working_directory.clone());
